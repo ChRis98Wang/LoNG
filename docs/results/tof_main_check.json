@@ -1,7 +1,12 @@
 {
+  "width": 288,
+  "height": 190,
+  "num_envs": 1,
+  "shots": 6,
+  "rays": 328320,
   "flat": {
-    "valid": 1656,
-    "max_error_m": 5.245208740234375e-06
+    "valid": 29952,
+    "max_error_m": 7.62939453125e-06
   },
   "mount": {
     "offset_m": [
@@ -14,26 +19,26 @@
       2.9802322387695312e-08,
       -0.13052630424499512
     ],
-    "first_ground_x_m": 0.8188783526420593
+    "first_ground_x_m": 0.8100922107696533
   },
   "post": {
-    "valid": 2114,
-    "max_error_m": 5.245208740234375e-06
+    "valid": 38313,
+    "max_error_m": 8.106231689453125e-06
   },
   "l_wall": {
-    "valid": 3024,
-    "max_error_m": 4.708766937255859e-06
+    "valid": 54720,
+    "max_error_m": 6.735324859619141e-06
   },
   "u_wall": {
-    "valid": 3024,
-    "max_error_m": 2.205371856689453e-06
+    "valid": 54720,
+    "max_error_m": 5.066394805908203e-06
   },
   "stairs": {
-    "valid": 1656,
-    "max_error_m": 5.7220458984375e-06
+    "valid": 29952,
+    "max_error_m": 8.106231689453125e-06
   },
   "mixed": {
-    "valid": 2550,
-    "max_error_m": 3.337860107421875e-06
+    "valid": 46187,
+    "max_error_m": 5.7220458984375e-06
   }
 }

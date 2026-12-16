@@ -1,14 +1,23 @@
 """Recurrent, two-horizon PPO on the fixed-camera T1 course."""
 import argparse
+import time
 from contextlib import closing
 from pathlib import Path
-import time
 
 import torch
 
 from .ppo import PPOConfig, update
-from .run import (add_phase_args, load_config, make_model, on_device,
-                  phase_overrides, save, setup, write_json)
+from .run import (
+    add_phase_args,
+    load_config,
+    make_model,
+    on_device,
+    phase_overrides,
+    save,
+    setup,
+    upgrade_tof,
+    write_json,
+)
 from .task import Curriculum
 from .terrain import SCENES
 
@@ -94,6 +103,11 @@ def main(argv=None, *, isaac=False):
     backend = "isaaclab" if isaac else "mujoco"
     if ckpt and cfg.get("backend", "mujoco") != backend:
         raise ValueError("Use the original training backend for --resume.")
+    if ckpt:
+        upgrade_tof(cfg)
+    elif a.config:
+        # Keep an intentionally selected 72x42 raster on subsequent loads.
+        cfg["explicit_tof_resolution"] = True
     cfg["backend"] = backend
     if isaac:
         if not ckpt and not a.config:
@@ -145,12 +159,14 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
     latest = out / "latest.pt"
     physics = "MuJoCo-CPU"
     if cfg["backend"] == "isaaclab":
-        physics = "IsaacLab/" + cfg["isaac"]["physics"] + " camera=tof_main"
+        physics = "IsaacLab/" + cfg["isaac"]["physics"]
+    camera = cfg["camera"]
     if ckpt:
         env.curriculum = Curriculum(**ckpt["curriculum"])
     out.mkdir(exist_ok=True, parents=True)
     write_json(out / f"settings_{start:07d}.json", cfg)
-    print(f"device={device} physics={physics} n={n} H={steps} hidden={model.hidden} "
+    print(f"device={device} physics={physics} camera=tof_main "
+          f"resolution={camera['width']}x{camera['height']} n={n} H={steps} hidden={model.hidden} "
           f"parameters={sum(p.numel() for p in model.parameters()):,}", flush=True)
     obs = on_device(env.reset(), device)
     state = model.initial_state(n)

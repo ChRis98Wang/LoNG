@@ -26,6 +26,17 @@ def camera(n=1, **kw):
     return CameraBatch(n, width=1, height=1, xyz=[0.025, 0.025, 0.0], pitch_deg=45, **kw)
 
 
+def test_default_camera_uses_full_tof_frame():
+    models, datas, pose = fixture()
+    cam = CameraBatch(1)
+    grid, timing = cam.step(models, datas, np.array([0]), pose)
+    assert cam.sensor.rays.shape == (190, 288, 3)
+    assert cam._depth.shape == (1, 190, 288)
+    assert grid.shape == (1, 2, 40, 30)
+    assert grid[0, 1].sum().item() == 468
+    assert timing.tolist() == [[0., 1.]]
+
+
 def test_real_plane_ignore_robot_geometry_and_capture_once(monkeypatch):
     models, datas, pose = fixture()
     cam = camera()

@@ -6,7 +6,14 @@ from pathlib import Path
 
 import torch
 
-from ..run import add_phase_args, make_model, phase_overrides, setup, write_json
+from ..run import (
+    add_phase_args,
+    make_model,
+    phase_overrides,
+    setup,
+    upgrade_tof,
+    write_json,
+)
 from ..terrain import SCENES
 from .launcher import launch
 
@@ -29,6 +36,7 @@ def evaluate(
         raise ValueError("expected a .json result file")
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
+    upgrade_tof(cfg)
     if cfg.get("backend") != "isaaclab":
         raise ValueError("expected an Isaac Lab checkpoint")
     cfg["train"].update(device=device, num_envs=episodes)
@@ -42,7 +50,7 @@ def evaluate(
     with launch(cfg, seed) as env:
         obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
-        initial = env.goals.tolist()
+        initial = env.command_manager.get_command("goal").tolist()
         while len(rows) < episodes:
             action, state = model.act(obs["policy"], state)
             obs, _, term, trunc, extras = env.step(action)
@@ -78,6 +86,7 @@ def evaluate(
                 seed=seed,
                 scene=scene,
                 isaac=cfg["isaac"],
+                camera=cfg["camera"],
                 phase=cfg["phase"],
                 summary=summary,
                 initial_phase=cfg["robot"]["initial_phase"],

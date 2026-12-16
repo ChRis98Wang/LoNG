@@ -1,9 +1,10 @@
 """Shared run settings and checkpoint helpers."""
-from dataclasses import asdict
 import json
 import os
-from pathlib import Path
 import tomllib
+import warnings
+from dataclasses import asdict
+from pathlib import Path
 
 import torch
 
@@ -32,6 +33,23 @@ def load_config(path=None):
             path = package.parent / "configs" / "t1.toml"
     with open(path, "rb") as f:
         return tomllib.load(f)
+
+
+def upgrade_tof(cfg: dict) -> None:
+    """Migrate only the old default raster in a loaded checkpoint.
+
+    Both backends project the depth frame onto the same 40 x 30 grid, so
+    saved network and optimizer tensors remain compatible.
+    """
+    camera = cfg["camera"]
+    if cfg.get("explicit_tof_resolution") or (camera["width"], camera["height"]) != (72, 42):
+        return
+    warnings.warn(
+        "Using 288x190 for tof_main in place of the checkpoint's legacy 72x42 resolution. "
+        "The policy grid stays 40x30.",
+        stacklevel=2,
+    )
+    camera.update(width=288, height=190)
 
 
 def setup(device, threads, seed):

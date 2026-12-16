@@ -4,12 +4,11 @@ All positions use the same environment-local frame in metres, with z up. Box
 rows contain (x, y, half_x, half_y, top_z), padded to a common K with top_z=0.
 The scene IDs follow flat, post, l_wall, u_wall, stairs, mixed in that order.
 """
-from functools import lru_cache
 import math
+from functools import lru_cache
 
 import torch
 from torch import Tensor
-
 
 DT = 0.02
 
@@ -139,9 +138,9 @@ def lift_bias(swing: Tensor, height: float) -> Tensor:
     return (angles(z - swing * height) - angles(z)).flatten(1)
 
 
-def reward(*, robot, distance, heading, speed, tilt, angular, force, slip, gap,
+def reward_rates(*, robot, distance, heading, speed, tilt, angular, force, slip, gap,
            phase, action, previous, older, gate, near, failed, standing):
-    """Per-step [stability, navigation] rewards and mean absolute contact error.
+    """Per-second [stability, navigation] rates and mean absolute contact error.
 
     Scalar state and boolean gate tensors have shape [N]. The caller owns the
     arrival latch, physical termination, timeout and continuous hold counters.
@@ -166,4 +165,10 @@ def reward(*, robot, distance, heading, speed, tilt, angular, force, slip, gap,
     navigation = (gate * position + near * yaw
                   + 2 * standing * kernel(speed, .12) - 100 * failed
                   - .05 * accel - .005 * size)
-    return DT * torch.stack((stability, navigation), -1), match_error
+    return torch.stack((stability, navigation), -1), match_error
+
+
+def reward(**kwargs):
+    """Per-step rewards for standalone tensor checks at the reference control rate."""
+    rates, error = reward_rates(**kwargs)
+    return DT * rates, error

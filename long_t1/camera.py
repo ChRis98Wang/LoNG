@@ -20,7 +20,7 @@ class CameraBatch:
     """
 
     def __init__(
-        self, n: int, *, width=72, height=42, xyz=(0.286, 0.0, -0.014),
+        self, n: int, *, width=288, height=190, xyz=(0.286, 0.0, -0.014),
         pitch_deg=7.5, fov_x=87.0, fov_y=58.0, body_name="BASELINK",
         nominal_height=0.40, min_depth=0.1, max_depth=5.0, max_age=0.30,
         noise_std=0.0, drop_prob=0.0, delay_steps=0, seed=0,

@@ -25,11 +25,11 @@ class PPOAdapter:
 
     @property
     def curriculum(self):
-        return self.env.curriculum
+        return self.env.command_manager.get_term("goal").state.curriculum
 
     @curriculum.setter
     def curriculum(self, value):
-        self.env.curriculum = value
+        self.env.command_manager.get_term("goal").state.curriculum = value
 
     def reset(self):
         obs, _ = self.env.reset()

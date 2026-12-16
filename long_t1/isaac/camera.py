@@ -1,15 +1,19 @@
 """Isaac Lab's ray-cast camera on the single T1 head optical frame."""
 
 import math
+from dataclasses import MISSING
 
 import isaaclab.sim as sim_utils
 import numpy as np
-import torch
 import trimesh
+from isaaclab.assets import AssetBaseCfg
 from isaaclab.sensors import RayCasterCameraCfg
 from isaaclab.sensors.ray_caster.base_ray_caster import BaseRayCaster
 from isaaclab.sensors.ray_caster.patterns import PinholeCameraPatternCfg
-from pxr import UsdGeom
+from isaaclab.utils import configclass
+from pxr import Usd, UsdGeom
+
+from .world import courses
 
 _MESH_PATH = "/World/ToFMesh"
 _MOUNT_PATH = "/Robot/BASELINK/tof_main"
@@ -68,11 +72,35 @@ def attach(camera_cfg: dict, depth_mode: str = "axial") -> RayCasterCameraCfg:
     )
 
 
-def mesh_scene(origins: torch.Tensor, offsets: torch.Tensor, boxes: torch.Tensor, count: int) -> None:
-    """Mirror all static colliders into one ray target after cloning and before sim.reset()."""
+@configclass
+class RayMeshCfg(sim_utils.SpawnerCfg):
+    """Geometry shared by all ToF cameras. Clone count is resolved at spawn time."""
+
+    scene_name: str = MISSING
+    layout_seed: int = MISSING
+
+
+def ray_mesh_cfg(scene_name: str, layout_seed: int) -> AssetBaseCfg:
+    """Declare one world-space, non-physical ray target in the interactive scene."""
+    return AssetBaseCfg(
+        prim_path=_MESH_PATH,
+        cloning_contexts=(),
+        spawn=RayMeshCfg(func=spawn_ray_mesh, visible=False, scene_name=scene_name, layout_seed=layout_seed),
+    )
+
+
+def spawn_ray_mesh(prim_path: str, cfg: RayMeshCfg, translation=None, orientation=None) -> Usd.Prim:
+    """Use the final clone plan, including any num_envs override from parse_env_cfg."""
+    sim = sim_utils.SimulationContext.instance()
+    plan = sim.get_clone_plan()
+    if plan is None or plan.positions is None:
+        raise RuntimeError("The T1 ToF mesh requires an InteractiveScene clone plan.")
+    origins = np.asarray(plan.positions, dtype=np.float32)
+    offsets, boxes, count = courses(cfg.scene_name, cfg.layout_seed)
+
     # A closed scene can remain referenced when the next scene is created
     # in the same process. Invalidate only our own (path, device) entry.
-    BaseRayCaster.meshes.pop((_MESH_PATH, str(origins.device)), None)
+    BaseRayCaster.meshes.pop((prim_path, str(sim.device)), None)
     floor = trimesh.creation.box(extents=(23.0, 16.0 * count, 0.1))
     parts = [floor.apply_translation((0.0, 0.0, -0.05))]
     # Single-course tasks retain their original row in the padded course table.
@@ -86,12 +114,13 @@ def mesh_scene(origins: torch.Tensor, offsets: torch.Tensor, boxes: torch.Tensor
     local = trimesh.util.concatenate(parts)
     vertices = np.asarray(local.vertices, dtype=np.float32)
     faces = np.asarray(local.faces, dtype=np.int32)
-    points = vertices[None] + origins.detach().cpu().numpy()[:, None, :]
+    points = vertices[None] + origins[:, None, :]
     starts = np.arange(len(origins), dtype=np.int32) * len(vertices)
     indices = faces[None] + starts[:, None, None]
-    mesh = UsdGeom.Mesh.Define(sim_utils.get_current_stage(), _MESH_PATH)
+    mesh = UsdGeom.Mesh.Define(sim_utils.get_current_stage(), prim_path)
     mesh.CreatePointsAttr(points.reshape(-1, 3))
     mesh.CreateFaceVertexCountsAttr(np.full(indices.size // 3, 3, dtype=np.int32))
     mesh.CreateFaceVertexIndicesAttr(indices.ravel())
     mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
     mesh.CreateVisibilityAttr(UsdGeom.Tokens.invisible)
+    return mesh.GetPrim()

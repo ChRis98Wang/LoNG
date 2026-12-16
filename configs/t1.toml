@@ -53,8 +53,8 @@ sync_limit = 0.01
 sync_window = 0.12
 
 [camera]
-width = 72
-height = 42
+width = 288
+height = 190
 # The native Isaac Lab mount lives in the USD. Regenerate it with scripts/build_usd.py after edits.
 xyz = [0.286, 0.0, -0.014]
 pitch_deg = 7.5

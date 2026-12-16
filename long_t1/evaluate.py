@@ -6,7 +6,15 @@ from pathlib import Path
 import torch
 
 from .env import LEGS, T1Env
-from .run import add_phase_args, make_model, on_device, phase_overrides, setup, write_json
+from .run import (
+    add_phase_args,
+    make_model,
+    on_device,
+    phase_overrides,
+    setup,
+    upgrade_tof,
+    write_json,
+)
 from .terrain import SCENES
 
 
@@ -19,6 +27,7 @@ def evaluate(checkpoint, episodes=8, seed=2029, scene="flat", device="cpu", *, o
         raise ValueError("use a separate .json file for evaluation")
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
+    upgrade_tof(cfg)
     cfg["task"]["scene"] = scene
     phase_overrides(cfg, overrides)
     setup(device, 1, seed)
@@ -56,7 +65,7 @@ def evaluate(checkpoint, episodes=8, seed=2029, scene="flat", device="cpu", *, o
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)
-        write_json(path, dict(scene=scene, iteration=data["iteration"], phase=cfg["phase"],
+        write_json(path, dict(scene=scene, iteration=data["iteration"], phase=cfg["phase"], camera=cfg["camera"],
                               initial_phase=cfg["robot"]["initial_phase"], summary=stats, episodes=rows))
     return stats
 

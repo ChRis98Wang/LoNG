@@ -1,11 +1,17 @@
-"""Isaac Lab 3.0 direct workflow configuration for the QYRO T1."""
+"""Isaac Lab 3.0 manager-based workflow configuration for the QYRO T1."""
 
 from dataclasses import field
 
 import isaaclab.sim as sim_utils
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
-from isaaclab.envs import DirectRLEnvCfg
+from isaaclab.envs import ManagerBasedRLEnvCfg
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
+from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import RewardTermCfg as RewTerm
+from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg, RayCasterCameraCfg
 from isaaclab.utils import configclass
@@ -16,7 +22,8 @@ from isaaclab_physx.sim.schemas import PhysxArticulationCfg
 
 from ..run import load_config
 from ..task import BUDGET_S
-from .camera import attach
+from . import mdp
+from .camera import attach, ray_mesh_cfg
 from .world import ASSET, WHEELS, courses, specification
 
 
@@ -62,6 +69,7 @@ class T1SceneCfg(InteractiveSceneCfg):
         prim_path="{ENV_REGEX_NS}/Robot/[^/]*",
         update_period=0.0,
     )
+    ray_mesh: AssetBaseCfg | None = None
     tof_main: RayCasterCameraCfg | None = None
 
     def configure_course(self, scene_name: str, seed: int):
@@ -94,23 +102,86 @@ def newton_physics(cuda: bool):
 
 
 @configclass
-class T1EnvCfg(DirectRLEnvCfg):
+class CommandsCfg:
+    goal = mdp.NavigationGoalCfg()
+
+
+@configclass
+class ActionsCfg:
+    joint_pos = mdp.T1JointPositionActionCfg(asset_name="robot")
+
+
+@configclass
+class ObservationsCfg:
+    """Preserve named modalities and image axes instead of flattening the inputs."""
+
+    @configclass
+    class PolicyCfg(ObsGroup):
+        proprio = ObsTerm(func=mdp.snapshot, params={"key": "proprio"})
+        goal = ObsTerm(func=mdp.snapshot, params={"key": "goal"})
+        phase = ObsTerm(func=mdp.snapshot, params={"key": "phase"})
+        grid = ObsTerm(func=mdp.snapshot, params={"key": "grid"})
+        timing = ObsTerm(func=mdp.snapshot, params={"key": "timing"})
+
+        def __post_init__(self):
+            self.concatenate_terms = False
+            self.enable_corruption = True
+
+    @configclass
+    class CriticCfg(ObsGroup):
+        clean_proprio = ObsTerm(func=mdp.snapshot, params={"key": "clean_proprio"})
+        clean_goal = ObsTerm(func=mdp.snapshot, params={"key": "clean_goal"})
+        terrain = ObsTerm(func=mdp.snapshot, params={"key": "terrain"})
+        wide = ObsTerm(func=mdp.snapshot, params={"key": "wide"})
+        feet = ObsTerm(func=mdp.snapshot, params={"key": "feet"})
+        contact = ObsTerm(func=mdp.snapshot, params={"key": "contact"})
+        remaining = ObsTerm(func=mdp.snapshot, params={"key": "remaining"})
+
+        def __post_init__(self):
+            self.concatenate_terms = False
+            self.enable_corruption = False
+
+    policy: PolicyCfg = PolicyCfg()
+    critic: CriticCfg = CriticCfg()
+
+
+@configclass
+class EventsCfg:
+    reset_robot = EventTerm(func=mdp.reset_robot, mode="reset")
+
+
+@configclass
+class RewardsCfg:
+    stability = RewTerm(func=mdp.stability, weight=1.0)
+    navigation = RewTerm(func=mdp.navigation, weight=1.0)
+
+
+@configclass
+class TerminationsCfg:
+    failure = DoneTerm(func=mdp.failure)
+    success = DoneTerm(func=mdp.success, time_out=True)
+    time_out = DoneTerm(func=mdp.time_out, time_out=True)
+
+
+@configclass
+class CurriculumCfg:
+    terrain_level = CurrTerm(func=mdp.terrain_level)
+
+
+@configclass
+class T1EnvCfg(ManagerBasedRLEnvCfg):
     """50 Hz policy. Height truth and contacts are reserved for the critics."""
 
     decimation = 8
     episode_length_s = max(BUDGET_S.values())
     compute_final_obs = True
-    action_space = 12
-    observation_space = {"proprio": 47, "goal": 5, "phase": 8, "grid": [2, 40, 30], "timing": 2}
-    state_space = {
-        "clean_proprio": 47,
-        "clean_goal": 5,
-        "terrain": [1, 40, 30],
-        "wide": [1, 32, 32],
-        "feet": [4, 36],
-        "contact": 4,
-        "remaining": 1,
-    }
+    commands: CommandsCfg = CommandsCfg()
+    actions: ActionsCfg = ActionsCfg()
+    observations: ObservationsCfg = ObservationsCfg()
+    events: EventsCfg = EventsCfg()
+    rewards: RewardsCfg = RewardsCfg()
+    terminations: TerminationsCfg = TerminationsCfg()
+    curriculum: CurriculumCfg = CurriculumCfg()
     seed = 2026
     sim: sim_utils.SimulationCfg = sim_utils.SimulationCfg(
         dt=1 / 400,
@@ -140,6 +211,10 @@ class T1EnvCfg(DirectRLEnvCfg):
         self.episode_length_s = (
             max(BUDGET_S.values()) if task["scene"] == "curriculum" else BUDGET_S[task["scene"]]
         )
+        self.actions.joint_pos.interpolate = hz != 500
+        self.actions.joint_pos.action_scale = tuple(r["action_scale"])
+        self.actions.joint_pos.lift_bias_m = r["lift_bias_m"]
+        self.scene.ray_mesh = ray_mesh_cfg(task["scene"], lab["layout_seed"])
         self.scene.lazy_sensor_update = True
         self.scene.tof_main = attach(self.settings["camera"], depth_mode=lab["depth_mode"])
         self.scene.robot = t1_robot_cfg(r["kp"], r["kd"])

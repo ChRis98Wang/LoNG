@@ -27,19 +27,20 @@ def capture(settings: dict, device: str = "cpu") -> tuple[dict, dict]:
     setup(device, 1, seed)
     frames, stats = {}, {}
     with launch(cfg, seed) as env:
+        state = env.command_manager.get_term("goal").state
         reference = TensorToF(cfg, 1, device)
         for i, scene in enumerate(SCENES):
-            env.curriculum.level = i
+            state.curriculum.level = i
             env.reset()
             robot = env.scene["robot"].data.root_link_pose_w.torch
-            pos, quat = robot[:, :3] - env.origin, robot[:, 3:]
+            pos, quat = robot[:, :3] - state.origin, robot[:, 3:]
             data = env.scene["tof_main"].data
             rotation = matrix_from_quat(quat)[0].T
             optical = rotation @ matrix_from_quat(data.quat_w_ros.torch)[0]
             offset = rotation @ (data.pos_w.torch[0] - robot[0, :3])
             torch.testing.assert_close(offset, reference.offset, atol=1.0e-5, rtol=0)
             torch.testing.assert_close(optical, reference.optical, atol=1.0e-5, rtol=0)
-            expected, _ = reference._analytic_depth(pos, quat.roll(1, -1), env.boxes)
+            expected, _ = reference._analytic_depth(pos, quat.roll(1, -1), state.boxes)
             actual = data.output[env.cfg.scene.tof_main.data_types[0]].torch[..., 0]
 
             def valid(depth):

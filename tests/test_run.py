@@ -1,11 +1,13 @@
 """Short CPU rollout with real physics, truncation bootstrap, resume and evaluation."""
+import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from long_t1.env import T1Env
 from long_t1.evaluate import evaluate
-from long_t1.run import load_config, make_model, setup
+from long_t1.run import load_config, make_model, setup, upgrade_tof
 from long_t1.train import collect, main
 
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/t1.toml'
@@ -52,9 +54,43 @@ def test_train_resume_evaluate(tmp_path, monkeypatch):
     saved = torch.load(checkpoint, weights_only=True)
     assert saved["iteration"] == 2
     assert saved["config"]["phase"]["hind_shift"] == .025
+    assert saved["config"]["explicit_tof_resolution"]
     from long_t1.env import BUDGET_S
     monkeypatch.setitem(BUDGET_S, "flat", .12)
     metrics = evaluate(checkpoint, episodes=2, seed=60, output=out / "eval.json")
     assert metrics == evaluate(checkpoint, episodes=2, seed=60)
     assert metrics["timeout_rate"] == 1
-    assert (out / "eval.json").is_file()
+    assert json.loads((out / "eval.json").read_text())["camera"] == saved["config"]["camera"]
+
+
+@pytest.mark.parametrize("width,height,explicit", [(72, 42, True), (72, 48, False), (288, 190, False)])
+def test_preserve_selected_tof_resolution(width, height, explicit):
+    cfg = {"camera": {"width": width, "height": height}, "explicit_tof_resolution": explicit}
+    upgrade_tof(cfg)
+    assert cfg["camera"] == {"width": width, "height": height}
+
+
+def test_legacy_tof_resume_and_evaluate(tmp_path, monkeypatch, capsys):
+    from long_t1.env import BUDGET_S
+
+    main(["--hidden", "32", "--num-envs", "2", "--iterations", "1", "--epochs", "1",
+          "--minibatches", "1", "--steps", "2", "--out", str(tmp_path)])
+    saved = torch.load(tmp_path / "latest.pt", weights_only=True)
+    legacy = tmp_path / "legacy.pt"
+    saved["config"]["camera"].update(width=72, height=42)
+    torch.save(saved, legacy)
+    capsys.readouterr()
+
+    monkeypatch.setitem(BUDGET_S, "flat", .12)
+    result = tmp_path / "legacy_eval.json"
+    with pytest.warns(UserWarning, match="288x190.*72x42"):
+        evaluate(legacy, episodes=1, output=result)
+    expected = dict(saved["config"]["camera"], width=288, height=190)
+    assert json.loads(result.read_text())["camera"] == expected
+
+    out = tmp_path / "resume"
+    with pytest.warns(UserWarning, match="288x190.*72x42"):
+        main(["--resume", str(legacy), "--iterations", "1", "--out", str(out)])
+    assert "resolution=288x190" in capsys.readouterr().out
+    assert torch.load(out / "latest.pt", weights_only=True)["config"]["camera"] == expected
+    assert torch.load(legacy, weights_only=True)["config"]["camera"]["width"] == 72

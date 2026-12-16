@@ -1,0 +1,235 @@
+"""Per-environment sensor snapshots shared across Isaac Lab manager terms."""
+
+from __future__ import annotations
+
+import torch
+from isaaclab.envs import ManagerBasedRLEnv
+from isaaclab.utils.math import matrix_from_quat
+
+from ...phase import PhaseClock, PhaseConfig
+from ...task import BUDGET_S, Curriculum
+from ...terrain import SCENES
+from ..camera import validate_mount
+from ..env import rotate
+from ..task import DT, goal_features, ground_clearance, terrain_targets
+from ..tof import TensorToF
+from ..world import FEET, WHEELS, courses, specification
+
+
+def task_state(env: ManagerBasedRLEnv) -> T1State:
+    """The navigation command owns one state per scene, never a global cache."""
+    return env.command_manager.get_term("goal").state
+
+
+def indices(env, env_ids) -> torch.Tensor:
+    if env_ids is None or isinstance(env_ids, slice):
+        return torch.arange(env.num_envs, device=env.device)[env_ids if env_ids is not None else slice(None)]
+    return env_ids.long()
+
+
+class T1State:
+    """Cache a single physical transition for all observation, reward and termination queries."""
+
+    def __init__(self, env: ManagerBasedRLEnv):
+        self.env = env
+        self.device, self.num_envs = env.device, env.num_envs
+        cfg = env.cfg
+        settings = cfg.settings
+        self.scene = env.scene
+        validate_mount(self.scene.env_prim_paths[0], settings["camera"])
+        offsets, boxes, _ = courses(settings["task"]["scene"], settings["isaac"]["layout_seed"])
+        self.offsets = offsets.to(self.device)
+        self._courses = boxes.to(self.device)
+        self._robot = self.scene["robot"]
+        self._contact_sensor = self.scene["contact_sensor"]
+        self._tof_main = self.scene["tof_main"]
+        self._depth_key = cfg.scene.tof_main.data_types[0]
+        device, n = self.device, self.num_envs
+        names, home, limits = specification()
+        self.home = self._courses.new_tensor(home)
+        self.lo, self.hi = self._courses.new_tensor(limits).T
+        legs, _ = self._robot.find_joints(names, preserve_order=True)
+        wheels, _ = self._robot.find_joints(WHEELS, preserve_order=True)
+        feet, _ = self._robot.find_bodies(FEET, preserve_order=True)
+        soles, _ = self._contact_sensor.find_sensors(FEET, preserve_order=True)
+        sensors = self._contact_sensor.sensor_names
+        if "BASELINK" not in sensors or len(self._robot.joint_names) != 14:
+            raise RuntimeError(f"Unexpected T1 articulation or contact sensor names {sensors}")
+        others = [i for i, name in enumerate(sensors) if name not in FEET]
+        self.legs, self.wheels, self.feet, self.soles, self.others = (
+            torch.tensor(ids, device=device, dtype=torch.long) for ids in (legs, wheels, feet, soles, others)
+        )
+        self.origin = self.scene.env_origins.clone()
+        self._obs = None
+        self._reset_ids = None
+        self.last_tick = -1
+        self.pending_transition = False
+        self.auto_reset = False
+        self.episode_length_buf = env.episode_length_buf
+        self.robot_cfg, self.task = settings["robot"], settings["task"]
+        self.scene_name = self.task["scene"]
+        self.warmup = settings["isaac"]["warmup"]
+        self.h0 = settings["camera"]["nominal_height"]
+        self.curriculum = Curriculum(self.task["window"], self.task["promote"], self.task["demote"])
+        self.clock = PhaseClock(n, PhaseConfig(**settings["phase"]), dt=DT, device=device)
+        self.camera = TensorToF(settings, n, device)
+        self.corrupt = cfg.observations.policy.enable_corruption
+        if not self.corrupt:
+            self.camera.drop = self.camera.noise = 0.0
+        self.camera.rng.manual_seed(cfg.seed + 1)
+        self.rng = torch.Generator(device=device).manual_seed(cfg.seed)
+        self.hold_ticks = round(self.task["hold_s"] / DT)
+        if self.hold_ticks < 1:
+            raise ValueError("hold_s must be at least one policy step")
+        self.budgets = torch.tensor([round(BUDGET_S[k] / DT) for k in SCENES], device=device)
+        self.levels, self.hold, self.limit = torch.zeros(3, n, dtype=torch.long, device=device)
+        self.arrived, self.captured = torch.zeros(2, n, dtype=torch.bool, device=device)
+        self._actions = torch.zeros(n, 12, device=device)
+        self.prev = torch.zeros_like(self._actions)
+        self.older = torch.zeros_like(self._actions)
+        self.stats = torch.zeros(n, 4, device=device)
+        self.goals = torch.zeros(n, 3, device=device)
+        self.down = self.home.new_tensor([0.0, 0.0, -1.0]).expand(n, 3)
+        self.centres = torch.zeros(n, 4, 3, device=device)
+        self.centres[:, 2, 1], self.centres[:, 3, 1] = -0.025, 0.025
+        self.radius = self.home.new_tensor([0.022, 0.022, 0.07, 0.07]).view(1, 4, 1)
+
+        # The observation manager probes all terms for their shapes before
+        # the first reset. Never take an exposure during this dry run.
+        self.limit.fill_(1)
+        self.boxes = self._courses[self.levels]
+        self._obs = self._observe(advance=False)
+
+    def _read_tof(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read the mounted sensor once per exposure. Save its optical pose with the pixels."""
+        data = self._tof_main.data
+        depth = data.output[self._depth_key].torch[..., 0]
+        camera = torch.eye(4, device=self.device).repeat(self.num_envs, 1, 1)
+        camera[:, :3, 3] = data.pos_w.torch - self.origin
+        camera[:, :3, :3] = matrix_from_quat(data.quat_w_ros.torch)
+        return depth, camera
+
+    def observation(self, key: str) -> torch.Tensor:
+        # Same-step auto reset requests terminal observations before querying
+        # the new episode. Surviving rows must keep the same measurement noise.
+        if self._reset_ids is not None:
+            ids = self._reset_ids
+            obs = self._observe(reset_ids=ids, advance=self._obs is None)
+            if self._obs is not None and ids.numel() < self.num_envs:
+                for field, value in obs.items():
+                    combined = self._obs[field].clone()
+                    combined[ids] = value[ids]
+                    obs[field] = combined
+            self._obs = obs
+            self._reset_ids = None
+        return self._obs[key]
+
+    def _observe(self, reset_ids=None, advance=True):
+        data = self._robot.data
+        root = data.root_link_pose_w.torch
+        pos, quat = root[:, :3] - self.origin, root[:, 3:]
+        x, y, z, w = quat.unbind(-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        c, s = yaw.cos(), yaw.sin()
+        delta = self.goals[:, :2] - pos[:, :2]
+        dx, dy = delta.unbind(-1)
+        xy = torch.stack((c * dx + s * dy, -s * dx + c * dy), -1)
+        self.distance = delta.norm(dim=-1)
+        h = self.goals[:, 2] - yaw
+        self.heading = torch.atan2(h.sin(), h.cos())
+        gravity = rotate(quat, self.down, inverse=True)
+        self.tilt = 1.0 + gravity[:, 2]
+        self.outside = (pos[:, 0].abs() > 6.0) | (pos[:, 1].abs() > 4.0)
+        vel = data.root_link_vel_w.torch
+        self.speed = vel[:, :2].norm(dim=-1)
+        self.angular = rotate(quat, vel[:, 3:], inverse=True)
+        linear = rotate(quat, vel[:, :3], inverse=True)
+
+        # Sensor and articulation ordering are independent. Net normal force
+        # approximates the load. Rolling speed uses the velocity of the bottom
+        # point, including the wheel link's angular velocity and lateral offset.
+        contact = self._contact_sensor.data.net_normal_forces_w.torch.clone()
+        if reset_ids is not None:
+            contact[reset_ids] = 0.0
+        normals = contact[:, self.soles]
+        self.force = normals.norm(dim=-1)
+        self.bad = (contact[:, self.others].norm(dim=-1) > 5).any(-1)
+        pose = data.body_link_pose_w.torch[:, self.feet]
+        foot_vel = data.body_link_vel_w.torch[:, self.feet]
+        offset = rotate(pose[..., 3:], self.centres)
+        feet = pose[..., :3] + offset - self.origin[:, None]
+        unit = normals / self.force[..., None].clamp_min(1.0e-6)
+        vc = foot_vel[..., :3] + torch.linalg.cross(foot_vel[..., 3:], offset - unit * self.radius)
+        tangential = vc - (vc * unit).sum(-1, keepdim=True) * unit
+        self.slip = tangential.norm(dim=-1) * (self.force > 5)
+        self.height, self.gap = ground_clearance(self.boxes, pos, feet)
+
+        q = data.joint_pos.torch[:, self.legs]
+        v = data.joint_vel.torch
+        clean = torch.cat(
+            (
+                linear,
+                self.angular,
+                gravity,
+                q - self.home,
+                0.05 * v[:, self.legs],
+                0.05 * v[:, self.wheels],
+                self._actions,
+            ),
+            -1,
+        )
+        noisy, xy_n = clean, xy
+        if self.corrupt:
+            noisy = clean.clone()
+            noisy[:, :35] += (
+                torch.randn((self.num_envs, 35), generator=self.rng, device=self.device)
+                * self.robot_cfg["proprio_noise"]
+            )
+            xy_n = (
+                xy
+                + torch.randn(xy.shape, device=self.device, generator=self.rng)
+                * self.robot_cfg["goal_noise_m"]
+            )
+        if advance:
+            # Convert Isaac Lab XYZW to WXYZ only at the ToF projection boundary.
+            grid, timing = self.camera.update(pos, quat.roll(1, dims=-1), self.boxes, source=self._read_tof)
+        else:
+            # A reset row waits for the next global exposure. There is no need
+            # to reproject the entire 288 x 190 image batch for a second time.
+            grid = pos.new_zeros(self.num_envs, 2, 40, 30)
+            timing = pos.new_zeros(self.num_envs, 2)
+            timing[:, 0] = self.camera.sensor.max_age
+        return dict(
+            proprio=noisy,
+            clean_proprio=clean,
+            goal=goal_features(xy_n, self.heading),
+            clean_goal=goal_features(xy, self.heading),
+            phase=self.clock.observe().features,
+            grid=grid,
+            timing=timing,
+            contact=self.force / 100,
+            remaining=(1.0 - self.episode_length_buf / self.limit).clamp_min(0)[:, None],
+            **terrain_targets(self.boxes, pos, yaw, feet, self.h0),
+        )
+
+    def transition(self):
+        """Advance contact phase, camera and goal dwell once per policy tick."""
+        if self.last_tick == self.env.common_step_counter:
+            return self
+        self.last_tick = self.env.common_step_counter
+        self.pending_transition = True
+        self._obs = self._observe()
+        self.phase = self.clock.step(self.moving, self.force > 5)
+        self._obs["phase"] = self.phase.features
+        self.near = self.distance <= self.task["pos_tol_m"]
+        self.failed = self.bad | (self.tilt > 0.5) | (self.height < 0.21) | self.outside
+        pose = self.near & (self.heading.abs() <= self.task["yaw_tol_rad"]) & ~self.failed
+        self.arrived |= self.near
+        self.captured |= pose
+        self.stopped = pose & (self.speed < 0.15) & (self.angular[:, 2].abs() < 0.3)
+        self.hold = torch.where(self.stopped, self.hold + 1, 0)
+        self.success = self.hold >= self.hold_ticks
+        error = ((self.force > 5).float() - self.phase.stance).abs().mean(-1)
+        self.stats[:, :3] += torch.stack((self.slip.mean(-1), error, self.tilt), -1)
+        self.stats[:, 3] = torch.maximum(self.stats[:, 3], self.force.amax(-1))
+        return self
