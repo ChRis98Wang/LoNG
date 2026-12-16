@@ -1,0 +1,77 @@
+# CPU physics, device controls the PyTorch network only.
+[train]
+num_envs = 8
+steps = 64
+iterations = 100
+hidden = 512
+epochs = 5
+minibatches = 4
+lr = 0.0001
+initial_std = 0.23
+save_every = 10
+seed = 2026
+device = "cpu"
+threads = 1
+workers = 0
+
+[ppo]
+gamma = [0.95, 0.997]
+lam = [0.95, 0.97]
+clip = 0.2
+value_clip = 0.5
+entropy = 0.015
+reconstruction = 2.0
+symmetry = 0.5
+max_grad_norm = 1.0
+target_kl = 0.03
+
+[robot]
+kp = 80.0
+kd = 4.0
+action_scale = [0.20, 0.28, 0.32] # radians per unit bounded action
+initial_phase = 0.05
+# 0 = direct joint targets around home. Optional phase-only in-place lift bias.
+lift_bias_m = 0.0
+proprio_noise = 0.01
+goal_noise_m = 0.01
+clearance_m = 0.055
+contact_weight = 0.60
+clearance_weight = 0.35
+
+[phase]
+frequency_hz = 1.65
+duty = 0.60
+offsets = [0.0, 0.5, 0.5, 0.0] # FL FR RL RR
+hind_shift = 0.0
+right_shift = 0.0
+trim = [0.0, 0.0, 0.0, 0.0]
+transition = 0.04
+ramp_s = 0.12
+sync_gain = 0.0
+sync_limit = 0.01
+sync_window = 0.12
+
+[camera]
+width = 72
+height = 42
+xyz = [0.286, 0.0, -0.014]
+pitch_deg = 7.5
+fov_x = 87.0
+fov_y = 58.0
+min_depth = 0.25
+max_depth = 5.0
+nominal_height = 0.40
+max_age = 0.30
+noise_std = 0.008
+drop_prob = 0.02
+delay_steps = 1
+
+[task]
+scene = "curriculum"
+window = 64
+promote = 0.65
+demote = 0.2
+pos_tol_m = 0.50
+yaw_tol_rad = 0.10
+# Delayed reward, no dense term for reducing straight-line distance.
+hold_s = 2.0

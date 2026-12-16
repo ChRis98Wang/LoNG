@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "long-t1"
+version = "0.1.0"
+description = "Quadruped T1 fixed-ToF navigation using recurrent horizon-split PPO"
+requires-python = ">=3.11"
+dependencies = ["torch>=2.4", "numpy>=1.26,<3", "mujoco==4.1.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["long_t1", "long_t1.assets"]
+
+[tool.setuptools.package-data]
+long_t1 = ["assets/*.xml", "assets/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

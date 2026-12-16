@@ -1,0 +1,4 @@
+split,checkpoint,scene,episodes,seed,frequency_hz,duty,hind_shift,success_rate,failure_rate,timeout_rate,mean_distance_m,slip_m_s,phase_mae,mean_duration_s,min_success,meets_min_success
+search,runs/finalcheck/latest.pt,flat,2,2029,1.65,0.6,-0.02,0.0,0.0,1.0,1.378414476314353,0.0018518776383291329,0.3965646778792143,8.0,0.5,False
+search,runs/finalcheck/latest.pt,flat,2,2029,1.65,0.6,0.0,0.0,0.0,1.0,1.3784145370510636,0.0018518919176395946,0.39690889351069925,8.0,0.5,False
+search,runs/finalcheck/latest.pt,flat,2,2029,1.65,0.6,0.02,0.0,0.0,1.0,1.3784142611229933,0.0018520473969959764,0.3972235079854727,8.0,0.5,False

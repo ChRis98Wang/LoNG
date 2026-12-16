@@ -1,0 +1,127 @@
+"""Horizon-split PPO. The last channel always orders stability before navigation."""
+
+from dataclasses import dataclass
+
+import torch
+from torch.nn import functional as F
+
+from .model import mirror_action
+
+
+@dataclass(frozen=True)
+class PPOConfig:
+    epochs: int = 5
+    minibatches: int = 4
+    gamma: tuple[float, float] = (0.95, 0.997)
+    lam: tuple[float, float] = (0.95, 0.97)
+    clip: float = 0.2
+    value_clip: float = 0.5
+    entropy: float = 0.015
+    reconstruction: float = 2.0
+    symmetry: float = 0.5
+    max_grad_norm: float = 1.0
+    target_kl: float = 0.03
+
+
+@torch.no_grad()
+def gae(rewards, values, next_values, terminated, truncated, cfg=PPOConfig()):
+    """[T,B,2] values, [T,B] flags. next_values must use the pre-reset observation."""
+    if rewards.shape != values.shape or next_values.shape != values.shape or (
+        values.shape != (*terminated.shape, 2) or truncated.shape != terminated.shape
+    ):
+        raise ValueError("expected [T,B,2] returns and [T,B] episode flags")
+    gamma = rewards.new_tensor(cfg.gamma)
+    trace = gamma * rewards.new_tensor(cfg.lam)
+    delta = rewards + gamma * next_values.masked_fill(terminated[..., None], 0) - values
+    end = (terminated | truncated)[..., None]
+    carry = torch.zeros_like(delta[0])
+    adv = torch.empty_like(delta)
+    for t in reversed(range(len(delta))):
+        carry = delta[t] + trace * carry.masked_fill(end[t], 0)
+        adv[t] = carry
+    return adv, adv + values
+
+
+def clipped_policy(ratio, advantages, clip):
+    """Clip the two objectives before summing, even when their signs disagree."""
+    r = ratio[..., None]
+    loss = torch.maximum(-r * advantages, -r.clamp(1 - clip, 1 + clip) * advantages)
+    return loss.mean(dim=(0, 1))
+
+
+def terrain_loss(predicted, terrain):
+    """Supervise even occluded cells from terrain truth. Edge weights are T1 choices."""
+    target = terrain[..., 0, :27, 5:25]
+    heights = F.smooth_l1_loss(predicted, target, beta=0.05, reduction="none")
+    error = (heights * (1 + (target.abs() > 0.05).float())).mean()
+    for axis in (-2, -1):
+        diff = target.diff(dim=axis)
+        edges = F.smooth_l1_loss(predicted.diff(dim=axis), diff, beta=0.025, reduction="none")
+        error = error + 0.5 * (edges * (1 + (diff.abs() > 0.02).float())).mean()
+    return error
+
+
+def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
+           terminated, truncated, cfg=PPOConfig()):
+    """Use whole environments as minibatch units, never shuffled time steps.
+
+    Inputs are detached rollout data in [time, env, ...] order except the initial
+    recurrent state [8, env, hidden]. Raw policy samples must precede actuator clipping.
+    """
+    if cfg.epochs < 1 or cfg.minibatches < 1:
+        raise ValueError("epochs and minibatches must be positive")
+    if logp.shape != terminated.shape or actions.shape != (*logp.shape, 12):
+        raise ValueError("expected logp [T,B] and raw actions [T,B,12]")
+    adv, returns = gae(rewards, values, next_values, terminated, truncated, cfg)
+    done = terminated | truncated
+    n = actions.size(1)
+    groups = {key: [] for key in ("actor", "decoder", "stability", "navigation")}
+    for name, p in m.named_parameters():
+        prefix = name.split(".", 1)[0]
+        groups[prefix if prefix in groups else "actor"].append(p)
+
+    totals = []
+    stop = False
+    for _ in range(cfg.epochs):
+        order = torch.randperm(n, device=actions.device)
+        for ids in order.tensor_split(min(n, cfg.minibatches)):
+            batch = {k: v[:, ids] for k, v in obs.items()}
+            out, prediction, mirrored = m.sequence(batch, state0[:, ids].detach(), done[:, ids])
+            a = adv[:, ids]
+            if a.size(0) * a.size(1) > 1:
+                a = (a - a.mean((0, 1))) / (a.std((0, 1), unbiased=False) + 1e-8)
+            new_logp = out.dist.log_prob(actions[:, ids])
+            logratio = new_logp - logp[:, ids]
+            ratio = logratio.exp()
+            # Reject extra passes after the policy moves too far from this rollout.
+            kl = (ratio.detach() - 1 - logratio.detach()).mean()
+            if not torch.isfinite(kl):
+                raise FloatingPointError("non-finite PPO ratio")
+            if totals and cfg.target_kl > 0 and kl.item() > cfg.target_kl:
+                stop = True
+                break
+            policy = clipped_policy(ratio, a, cfg.clip)
+            old, target = values[:, ids], returns[:, ids]
+            limited = old + (out.value - old).clamp(-cfg.value_clip, cfg.value_clip)
+            value = torch.maximum((out.value - target).square(), (limited - target).square())
+            value = 0.5 * value.mean((0, 1))
+            rec = terrain_loss(prediction, batch["terrain"])
+            sym = F.mse_loss(mirrored, mirror_action(out.mean.detach()))
+            entropy = out.dist.entropy().mean()
+            loss = (policy.sum() + value.sum() - cfg.entropy * entropy
+                    + cfg.reconstruction * rec + cfg.symmetry * sym)
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            for params in groups.values():
+                torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
+            optimizer.step()
+            with torch.no_grad():
+                clip_fraction = ((ratio - 1).abs() > cfg.clip).float().mean()
+                totals.append(torch.stack((loss, *policy, *value, rec, sym, entropy,
+                                           kl, clip_fraction)))
+        if stop:
+            break
+    keys = ("loss", "policy_stab", "policy_nav", "value_stab", "value_nav",
+            "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction")
+    return dict(zip(keys, torch.stack(totals).mean(0).tolist()), optimizer_steps=len(totals), kl_stop=stop)
