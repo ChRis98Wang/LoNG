@@ -1,0 +1,126 @@
+{
+  "iteration": 16,
+  "seed": 3029,
+  "scene": "flat",
+  "isaac": {
+    "physics": "newton_mjwarp",
+    "physics_hz": 400,
+    "layout_seed": 3029,
+    "camera_name": "tof_main",
+    "depth_mode": "axial",
+    "warmup": false
+  },
+  "phase": {
+    "frequency_hz": 1.65,
+    "duty": 0.6,
+    "offsets": [
+      0.0,
+      0.5,
+      0.5,
+      0.0
+    ],
+    "hind_shift": 0.0,
+    "right_shift": 0.0,
+    "trim": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "transition": 0.04,
+    "ramp_s": 0.12,
+    "sync_gain": 0.0,
+    "sync_limit": 0.01,
+    "sync_window": 0.12
+  },
+  "summary": {
+    "success_rate": 0.0,
+    "failure_rate": 0.0,
+    "timeout_rate": 1.0,
+    "capture_rate": 0.0,
+    "mean_distance_m": 1.466050237417221,
+    "mean_duration_s": 8.0,
+    "phase_mae": 0.39933149337768553,
+    "slip_m_s": 0.003394908085465431,
+    "mean_peak_sampled_n": 62.8468713760376
+  },
+  "initial_phase": 0.05,
+  "episodes": [
+    {
+      "goal": [
+        1.8664531707763672,
+        0.046949684619903564,
+        0.07998654991388321
+      ],
+      "env": 0,
+      "scene": "flat",
+      "reason": "timeout",
+      "captured": false,
+      "duration_s": 8.0,
+      "distance_m": 1.9033725261688232,
+      "yaw_error_rad": 0.08422254025936127,
+      "slip_m_s": 0.0035006025433540343,
+      "phase_mae": 0.3994259262084961,
+      "tilt": 0.0008811433613300323,
+      "peak_sampled_n": 62.898990631103516,
+      "warmup": false
+    },
+    {
+      "goal": [
+        1.8243439197540283,
+        -0.04088148474693298,
+        0.1815209686756134
+      ],
+      "env": 1,
+      "scene": "flat",
+      "reason": "timeout",
+      "captured": false,
+      "duration_s": 8.0,
+      "distance_m": 1.861377239227295,
+      "yaw_error_rad": 0.18487073481082916,
+      "slip_m_s": 0.003297937512397766,
+      "phase_mae": 0.4012839889526367,
+      "tilt": 0.0008814746141433716,
+      "peak_sampled_n": 62.86008071899414,
+      "warmup": false
+    },
+    {
+      "goal": [
+        0.8518916964530945,
+        -0.24756354093551636,
+        -0.16111230850219727
+      ],
+      "env": 2,
+      "scene": "flat",
+      "reason": "timeout",
+      "captured": false,
+      "duration_s": 8.0,
+      "distance_m": 0.923709511756897,
+      "yaw_error_rad": 0.15784266591072083,
+      "slip_m_s": 0.0033873844146728514,
+      "phase_mae": 0.3991446304321289,
+      "tilt": 0.0008819304406642914,
+      "peak_sampled_n": 62.7863655090332,
+      "warmup": false
+    },
+    {
+      "goal": [
+        1.1184061765670776,
+        0.22647690773010254,
+        0.136366069316864
+      ],
+      "env": 3,
+      "scene": "flat",
+      "reason": "timeout",
+      "captured": false,
+      "duration_s": 8.0,
+      "distance_m": 1.1757416725158691,
+      "yaw_error_rad": 0.1401277780532837,
+      "slip_m_s": 0.003393707871437073,
+      "phase_mae": 0.39747142791748047,
+      "tilt": 0.000880056619644165,
+      "peak_sampled_n": 62.84204864501953,
+      "warmup": false
+    }
+  ]
+}

@@ -2,11 +2,25 @@
 
 给 T1 一个平面目标和终点朝向。固定 ToF 提供地形，50 Hz 循环策略输出 12 个腿部位置目标，两个后轮只施加阻尼。训练同时优化接触稳定和目标到达，四足相位可独立调节。
 
-**当前状态**　MuJoCo 仿真、训练、存档、续训、无图形评估和相位扫描已经跑通。首轮短训只验证链路，6 次平地评估均超时。仓库不含可部署权重或真机驱动。
+**训练入口已切到 Isaac Lab 3.0。** 只使用头部中央的 `tof_main`。CPU 已完成 16 轮完整网络训练和独立评估，4 个平地评估回合均超时。尚无可部署策略。先读 [Isaac Lab 训练与技术可行性](docs/IsaacLab.md)。
 
 [开发与复现说明](docs/LoNG_T1.md) · [四足相位调参](docs/phase.md) · [相机与训练配置](configs/t1.toml) · [仿真模型来源](long_t1/assets/README.md) · [LoNG 论文](https://arxiv.org/abs/2612.15247)
 
-## 1. 安装和预检
+## Isaac Lab 3.0 训练
+
+在已有 Isaac Lab 3.0 的 Python 3.12 环境运行。默认使用 Newton + MJWarp，无需图形界面。已包含 [T1 USD](long_t1/assets/t1.usda) 及全部障碍物生成代码。
+
+```bash
+git clone https://github.com/ChRis98Wang/LoNG.git
+cd LoNG
+CUDA_VISIBLE_DEVICES=0 python -m long_t1.isaac.train \
+  --device cuda:0 --scene curriculum --num-envs 128 --steps 64 \
+  --hidden 512 --minibatches 8 --iterations 1000 --out runs/lab_base
+```
+
+先在新机器做 32 环境小测，再增大批次。评估、续训、CPU 复跑、预热和相位对照见 [IsaacLab.md](docs/IsaacLab.md)。各进程请分开输出目录。下方保留早期独立 MuJoCo 的复核指令。
+
+## 1. 独立 MuJoCo 基线安装和预检
 
 Linux，建议 Python 3.12。私有仓库需先在开发机上配置有读取权限的 GitHub 账户。仓库已包含独立的简化 T1-V2 MJCF，无需原始 STL、ROS 或外部数据集。
 
@@ -27,7 +41,7 @@ NVIDIA 服务器将安装 CPU 版 PyTorch 的命令换为下行。先用 4 个�
 python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 ```
 
-## 2. 训练与续训
+## 2. 独立 MuJoCo 训练与续训
 
 以下第一条命令使用小网络检查完整流程。后面的对照组使用默认宽度 512。所有命令从仓库根目录运行。
 
@@ -52,7 +66,7 @@ python -m long_t1.train --resume runs/base/latest.pt --out runs/base --iteration
 - `latest.pt` 每 10 轮和正常结束时原子替换。每个实验用独立目录。
 - 选用固定场景时加 `--scene flat`、`post`、`l_wall`、`u_wall`、`stairs` 或 `mixed`。默认按成功率升降级。
 
-## 3. 评估与调相
+## 3. 独立 MuJoCo 评估与调相
 
 ```bash
 python -m long_t1.evaluate --checkpoint runs/smoke/latest.pt \
@@ -67,8 +81,8 @@ python -m long_t1.sweep --checkpoint runs/base/frozen.pt \
 
 只在已经会行走的策略上解释扫描结果。所有候选都低于 50% 停稳成功率时，扫描器不推荐参数。平地过关后再用 U 形墙和台阶复测。可用 `--initial-phase 0.55` 交换首先进入摆动的对角组。
 
-## 4. 首次测试
+## 4. 早期独立 MuJoCo 测试
 
-本地 Python 3.12、MuJoCo 4.1.0、PyTorch 2.8.0 CPU 完成 57 项测试及 512 维网络两轮更新。[参考步态复测](docs/results/phase_recheck.csv) 用 4 个独立起相，各走 8 秒。后腿相位 −0.03 周期可减少支撑误差，伴随横向漂移增加。此结论仅适用于直线 IK 诊断。[短训策略](docs/results/early_policy.csv) 尚无法到达终点。详见 [开发记录与差异](docs/LoNG_T1.md)。
+本地 Python 3.12、MuJoCo 4.1.0、PyTorch 2.8.0 CPU 完成 57 项测试及 512 维网络两轮更新。[参考步态复测](docs/results/phase_recheck.csv) 用 4 个独立起相，各走 8 秒。后腿相位 −0.03 周期可减少支撑误差，伴随横向漂移增加。[加入策略限幅后](docs/results/phase_clipped.csv) 排名反转，当前默认后腿零偏置。[短训策略](docs/results/early_policy.csv) 尚无法到达终点。详见 [开发记录与差异](docs/LoNG_T1.md)。
 
 本项目参考 [Fan Yang 等人的 LoNG](https://long-humanoid.github.io/)，独立实现针对四足 T1 的实验版本。仿真状态估计、ToF 外参、执行器响应和接触几何仍需硬件标定。

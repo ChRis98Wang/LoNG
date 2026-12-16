@@ -97,3 +97,16 @@ def test_preview_is_read_only_and_matches_next_tick():
     future = clock.preview(desired)
     torch.testing.assert_close(old, clock.observe())
     torch.testing.assert_close(future, clock.step(desired))
+
+
+def test_duty_changes_actor_input_without_changing_clock():
+    def sample(duty, enabled=True):
+        clock = PhaseClock(1, PhaseConfig(duty=duty, encode_duty=enabled))
+        clock.reset(phase=.31, activity=1.)
+        return clock.observe()
+
+    torch.testing.assert_close(sample(.60).features, sample(.60, False).features)
+    a, b = sample(.56), sample(.64)
+    torch.testing.assert_close(a.phase, b.phase)
+    assert not torch.allclose(a.features, b.features)
+    assert torch.isfinite(a.features).all()

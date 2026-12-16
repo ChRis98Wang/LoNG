@@ -36,7 +36,7 @@ def reference(phase, cfg, speed):
     return np.stack([np.zeros(4), pitch, knee], axis=-1).ravel()
 
 
-def trial(settings, shift, start=.05, duration=4.0):
+def trial(settings, shift, start=.05, duration=4.0, *, policy_limits=False):
     robot = settings["robot"]
     cfg = PhaseConfig(**{**settings["phase"], "hind_shift": shift, "sync_gain": 0.0})
     clock = PhaseClock(1, cfg)
@@ -51,9 +51,18 @@ def trial(settings, shift, start=.05, duration=4.0):
     contact = np.ones(4, dtype=bool)
     errors = [[] for _ in LEGS]
     history = []
+    clips = 0
+    home = m.key_ctrl[0]
+    scale = np.tile(robot["action_scale"], 4)
+    if policy_limits and robot["lift_bias_m"]:
+        raise ValueError("policy limits require lift_bias_m=0")
     for step in range(round(duration / DT)):
         signal = clock.step(True)
         desired = reference(signal, cfg, min(.20, (step + 1)*DT))
+        if policy_limits:
+            clips += int(np.any(np.abs(desired-home) > scale))
+            desired = np.clip(desired, home-scale, home+scale)
+            desired = np.clip(desired, *m.actuator_ctrlrange.T)
         begin = d.ctrl.copy()
         for fraction in (.25, .5, .75, 1.):
             d.ctrl[:] = begin + fraction * (desired - begin)
@@ -79,6 +88,8 @@ def trial(settings, shift, start=.05, duration=4.0):
                seconds=round(d.time, 5), forward_m=float(d.qpos[0]), lateral_m=float(d.qpos[1]),
                phase_mae=series[:, 0].mean(), slip_m_s=series[:, 1].mean(),
                peak_sampled_n=series[:, 2].max(), mean_tilt=series[:, 3].mean())
+    if policy_limits:
+        row["clipped_fraction"] = clips/(step+1)
     for leg, x in zip(LEGS, errors):
         row["touches_" + leg] = len(x)
         row["median_error_" + leg] = float(np.median(x)) if x else None
@@ -92,13 +103,14 @@ def main():
     p.add_argument("--initial-phase", nargs="+", type=float, default=[.05, .55])
     p.add_argument("--seconds", type=float, default=4.)
     p.add_argument("--csv", type=Path, default=Path("runs/calibration.csv"))
+    p.add_argument("--policy-limits", action="store_true", help="clip the reference to policy action limits")
     args = p.parse_args()
     if not .5 < args.seconds <= 60 or args.csv.suffix.lower() != ".csv":
         p.error("use 0.5 < seconds <= 60 and a .csv output path")
     torch.set_num_threads(1)
     settings = load_config(args.config)
     args.csv.parent.mkdir(parents=True, exist_ok=True)
-    rows = [trial(settings, h, start, args.seconds)
+    rows = [trial(settings, h, start, args.seconds, policy_limits=args.policy_limits)
             for h in args.hind_shift for start in args.initial_phase]
     with args.csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n")

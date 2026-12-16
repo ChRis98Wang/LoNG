@@ -1,11 +1,12 @@
 """Recurrent, two-horizon PPO on the fixed-camera T1 course."""
 import argparse
+from contextlib import closing
 from pathlib import Path
 import time
 
 import torch
 
-from .env import T1Env
+from .isaac.env import IsaacT1Env
 from .ppo import PPOConfig, update
 from .run import (add_phase_args, load_config, make_model, on_device,
                   phase_overrides, save, setup, write_json)
@@ -34,15 +35,15 @@ def collect(env, model, state, obs, steps, device):
         timeout.append(trunc)
         state = out.state
         done = term | trunc
-        if trunc.any():
+        if info and any(row["reason"] != "failure" for row in info):
             # Snapshot *before* resetting both the environment and recurrent state.
             idx = trunc.nonzero().flatten()
             final = on_device({k: v[idx] for k, v in next_obs.items()}, device)
             ids = idx.to(device)
             finals.append((tick, ids, model.values(final, state[:, ids])))
-        if done.any():
+        if info:
             state = state.masked_fill(done.to(device)[None, :, None], 0)
-            next_obs = env.reset(done.numpy())
+            next_obs = env.reset(done)
         obs = on_device(next_obs, device)
     value = torch.stack(values)
     future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
@@ -55,10 +56,10 @@ def collect(env, model, state, obs, steps, device):
     return args, state, obs, records
 
 
-def parse(argv=None):
+def parse(argv=None, *, isaac=False):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", type=Path, help="default configs/t1.toml, or checkpoint on resume")
-    p.add_argument("--out", type=Path, default=Path("runs/t1"))
+    p.add_argument("--out", type=Path, default=Path("runs/lab" if isaac else "runs/t1"))
     p.add_argument("--resume", type=Path)
     p.add_argument("--scene", choices=["curriculum", *SCENES])
     p.add_argument("--device")
@@ -66,12 +67,17 @@ def parse(argv=None):
                 "minibatches", "save-every", "seed"):
         p.add_argument("--" + arg, type=int)
     p.add_argument("--lr", type=float)
+    if isaac:
+        p.add_argument("--physics", choices=("newton_mjwarp", "isaacsim_physx"))
+        p.add_argument("--physics-hz", type=int, choices=(200, 400, 1000))
+        p.add_argument("--layout-seed", type=int)
+        p.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None)
     add_phase_args(p)
     return p.parse_args(argv)
 
 
-def main(argv=None):
-    a = parse(argv)
+def main(argv=None, *, isaac=False):
+    a = parse(argv, isaac=isaac)
     args = vars(a)
     out = a.out
     latest = out / "latest.pt"
@@ -82,6 +88,20 @@ def main(argv=None):
         raise ValueError("resume reads settings from checkpoint; use CLI overrides")
     cfg = ckpt["config"] if ckpt else load_config(a.config or "configs/t1.toml")
     train = cfg["train"]
+    backend = "isaaclab" if isaac else "mujoco"
+    if ckpt and cfg.get("backend", "mujoco") != backend:
+        raise ValueError("Use the original training backend for --resume.")
+    cfg["backend"] = backend
+    if isaac:
+        if not ckpt and not a.config:
+            train.update(num_envs=128, device="cuda:0", minibatches=8)
+        if "isaac" not in cfg or cfg["isaac"]["camera_name"] != "tof_main":
+            raise ValueError("Isaac Lab requires the single head-mounted tof_main configuration")
+        for k in ("physics", "physics_hz", "warmup", "layout_seed"):
+            if args.get(k) is not None:
+                cfg["isaac"][k] = args[k]
+        if a.workers:
+            raise ValueError("Isaac Lab uses one batched scene, omit --workers")
     for key in train:
         if args.get(key) is not None:
             train[key] = args[key]
@@ -92,7 +112,7 @@ def main(argv=None):
                                "epochs", "minibatches", "lr")) <= 0 or train["workers"] < 0:
         raise ValueError("expected positive training parameters and nonnegative workers")
     start = ckpt["iteration"] if ckpt else 0
-    n, steps, device = train["num_envs"], train["steps"], train["device"]
+    n, device = train["num_envs"], train["device"]
     seed = train["seed"] + start
     setup(device, train["threads"], seed)
     ppo = PPOConfig(epochs=train["epochs"], minibatches=train["minibatches"], **cfg["ppo"])
@@ -103,44 +123,62 @@ def main(argv=None):
         optimizer.load_state_dict(ckpt["optimizer"])
         for group in optimizer.param_groups:
             group["lr"] = train["lr"]
-    env = T1Env(cfg, n, seed, workers=train["workers"])
+    if isaac:
+        from .isaac.world import launch
+        with launch(cfg) as world:
+            env = IsaacT1Env(cfg, world, seed)
+            run(env, cfg, model, optimizer, ppo, out, start, ckpt)
+    else:
+        from .env import T1Env
+        with closing(T1Env(cfg, n, seed, workers=train["workers"])) as env:
+            run(env, cfg, model, optimizer, ppo, out, start, ckpt)
+
+
+def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
+    train = cfg["train"]
+    n, steps, device = train["num_envs"], train["steps"], train["device"]
+    latest = out / "latest.pt"
+    physics = "MuJoCo-CPU"
+    if cfg["backend"] == "isaaclab":
+        physics = "IsaacLab/" + cfg["isaac"]["physics"] + " camera=tof_main"
     if ckpt:
         env.curriculum = Curriculum(**ckpt["curriculum"])
     out.mkdir(exist_ok=True, parents=True)
     write_json(out / f"settings_{start:07d}.json", cfg)
-    print(f"device={device} physics=MuJoCo-CPU n={n} H={steps} hidden={model.hidden} "
+    print(f"device={device} physics={physics} n={n} H={steps} hidden={model.hidden} "
           f"parameters={sum(p.numel() for p in model.parameters()):,}", flush=True)
-    try:
-        obs = on_device(env.reset(), device)
-        state = model.initial_state(n)
-        end = start + train["iterations"]
-        for it in range(start + 1, end + 1):
-            t0 = time.perf_counter()
-            batch, state, obs, records = collect(env, model, state, obs, steps, device)
-            t1 = time.perf_counter()
-            metrics = update(model, optimizer, *batch, cfg=ppo)
-            t2 = time.perf_counter()
-            metrics.update(iteration=it, samples=n*steps, episodes=len(records),
-                           level=env.curriculum.level, collect_s=round(t1-t0, 4),
-                           update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
-                           reward_stab=batch[5][..., 0].mean().item(),
-                           reward_nav=batch[5][..., 1].mean().item(),
-                           visible_fraction=batch[0]["grid"][:, :, 1].mean().item())
-            if torch.device(device).type == "cuda":
-                metrics["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)
-            if records:
-                for reason in ("success", "failure", "timeout"):
-                    metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)
-                for key in ("slip_m_s", "phase_mae", "distance_m", "peak_sampled_n"):
-                    metrics[key] = sum(r[key] for r in records)/len(records)
-                for record in records:
-                    write_json(out / "episodes.jsonl", dict(iteration=it, **record), append=True)
-            print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
-            if it % train["save_every"] == 0 or it == end:
-                save(latest, cfg, it, model, optimizer, env.curriculum)
-            del batch
-    finally:
-        env.close()
+    obs = on_device(env.reset(), device)
+    state = model.initial_state(n)
+    end = start + train["iterations"]
+    for it in range(start + 1, end + 1):
+        t0 = time.perf_counter()
+        batch, state, obs, records = collect(env, model, state, obs, steps, device)
+        if torch.device(device).type == "cuda":
+            torch.cuda.synchronize(device)
+        t1 = time.perf_counter()
+        metrics = update(model, optimizer, *batch, cfg=ppo)
+        t2 = time.perf_counter()
+        metrics.update(iteration=it, samples=n*steps, episodes=len(records),
+                       level=env.curriculum.level, collect_s=round(t1-t0, 4),
+                       update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
+                       reward_stab=batch[5][..., 0].mean().item(),
+                       reward_nav=batch[5][..., 1].mean().item(),
+                       visible_fraction=batch[0]["grid"][:, :, 1].mean().item(),
+                       new_frame_fraction=batch[0]["timing"][..., 1].mean().item(),
+                       positive_nav_fraction=(batch[5][..., 1] > 0).float().mean().item())
+        if torch.device(device).type == "cuda":
+            metrics["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)
+        if records:
+            for reason in ("success", "failure", "timeout"):
+                metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)
+            for key in ("slip_m_s", "phase_mae", "distance_m", "peak_sampled_n"):
+                metrics[key] = sum(r[key] for r in records)/len(records)
+            for record in records:
+                write_json(out / "episodes.jsonl", dict(iteration=it, **record), append=True)
+        print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
+        if it % train["save_every"] == 0 or it == end:
+            save(latest, cfg, it, model, optimizer, env.curriculum)
+        del batch
 
 
 if __name__ == "__main__":

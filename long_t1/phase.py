@@ -20,6 +20,7 @@ def _four(values, name: str) -> LegValues:
 class PhaseConfig:
     frequency_hz: float = 1.65
     duty: float | LegValues = 0.60
+    encode_duty: bool = False
     offsets: LegValues = (0.0, 0.5, 0.5, 0.0)
     hind_shift: float = 0.0
     right_shift: float = 0.0
@@ -169,7 +170,14 @@ class PhaseClock:
     def _signals(self, base, activity):
         p = (base[:, None] + self._offsets).remainder(1.0)
         gate = activity[:, None]
-        angle = math.tau * p
+        # At the nominal 60% duty cycle the original observation is unchanged.
+        # Otherwise rescale stance and swing separately so the actor can see a
+        # change in duty even with the optional IK action bias disabled.
+        encoded = p
+        if self.cfg.encode_duty and self.cfg.duties != (0.60,) * 4:
+            d = self._duty
+            encoded = torch.where(p < d, .60*p/d, .60 + .40*(p-d)/(1-d))
+        angle = math.tau * encoded
         features = torch.stack((angle.sin(), angle.cos()), dim=-1).flatten(1) * gate
         # Signed circular distance to the nearer stance boundary. Smoothstep is
         # periodic at p=0 and has zero slope at each edge of the transition band.
