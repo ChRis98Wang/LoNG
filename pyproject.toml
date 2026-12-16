@@ -11,12 +11,17 @@ dependencies = ["torch>=2.4", "numpy>=1.26,<3", "mujoco>=3.12,<5"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
-lab = ["isaaclab==3.0.0", "mujoco~=3.12.0", "mujoco-warp~=3.12.0"]
+plot = ["matplotlib>=3.7"]
+lab = ["isaaclab==3.0.0", "trimesh>=4", "mujoco~=3.12.0", "mujoco-warp~=3.12.0"]
 
 [tool.setuptools]
-packages = ["long_t1", "long_t1.assets", "long_t1.isaac"]
+packages = ["long_t1", "long_t1.assets", "long_t1.isaac", "long_t1.configs"]
+
+[tool.setuptools.package-dir]
+"long_t1.configs" = "configs"
 
 [tool.setuptools.package-data]
+"long_t1.configs" = ["t1.toml"]
 long_t1 = ["assets/*.xml", "assets/*.usda", "assets/*.md"]
 
 [tool.pytest.ini_options]

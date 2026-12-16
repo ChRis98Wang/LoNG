@@ -6,7 +6,6 @@ import time
 
 import torch
 
-from .isaac.env import IsaacT1Env
 from .ppo import PPOConfig, update
 from .run import (add_phase_args, load_config, make_model, on_device,
                   phase_overrides, save, setup, write_json)
@@ -18,6 +17,7 @@ from .terrain import SCENES
 def collect(env, model, state, obs, steps, device):
     """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
     state0 = state
+    autoreset = getattr(env, "autoreset", False)
     observations = []
     actions, logps, values, rewards, terminal, timeout = [], [], [], [], [], []
     finals, records = [], []
@@ -38,12 +38,14 @@ def collect(env, model, state, obs, steps, device):
         if info and any(row["reason"] != "failure" for row in info):
             # Snapshot *before* resetting both the environment and recurrent state.
             idx = trunc.nonzero().flatten()
-            final = on_device({k: v[idx] for k, v in next_obs.items()}, device)
+            terminal_obs = env.final_obs if autoreset else next_obs
+            final = on_device({k: v[idx] for k, v in terminal_obs.items()}, device)
             ids = idx.to(device)
             finals.append((tick, ids, model.values(final, state[:, ids])))
         if info:
             state = state.masked_fill(done.to(device)[None, :, None], 0)
-            next_obs = env.reset(done)
+            if not autoreset:
+                next_obs = env.reset(done)
         obs = on_device(next_obs, device)
     value = torch.stack(values)
     future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
@@ -69,7 +71,8 @@ def parse(argv=None, *, isaac=False):
     p.add_argument("--lr", type=float)
     if isaac:
         p.add_argument("--physics", choices=("newton_mjwarp", "isaacsim_physx"))
-        p.add_argument("--physics-hz", type=int, choices=(200, 400, 1000))
+        p.add_argument("--physics-hz", type=int, choices=(200, 400, 500, 1000),
+                       help="500 holds a 50 Hz target. Other rates interpolate targets at 200 Hz.")
         p.add_argument("--layout-seed", type=int)
         p.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None)
     add_phase_args(p)
@@ -86,7 +89,7 @@ def main(argv=None, *, isaac=False):
     ckpt = torch.load(a.resume, map_location="cpu", weights_only=True) if a.resume else None
     if ckpt and a.config:
         raise ValueError("resume reads settings from checkpoint; use CLI overrides")
-    cfg = ckpt["config"] if ckpt else load_config(a.config or "configs/t1.toml")
+    cfg = ckpt["config"] if ckpt else load_config(a.config)
     train = cfg["train"]
     backend = "isaaclab" if isaac else "mujoco"
     if ckpt and cfg.get("backend", "mujoco") != backend:
@@ -124,9 +127,11 @@ def main(argv=None, *, isaac=False):
         for group in optimizer.param_groups:
             group["lr"] = train["lr"]
     if isaac:
-        from .isaac.world import launch
-        with launch(cfg) as world:
-            env = IsaacT1Env(cfg, world, seed)
+        from .isaac.env import PPOAdapter
+        from .isaac.launcher import launch
+
+        with launch(cfg, seed) as raw:
+            env = PPOAdapter(raw)
             run(env, cfg, model, optimizer, ppo, out, start, ckpt)
     else:
         from .env import T1Env

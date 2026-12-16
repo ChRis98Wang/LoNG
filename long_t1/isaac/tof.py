@@ -3,23 +3,36 @@
 All poses and terrain coordinates are relative to the same environment origin.
 Only the floor and static, axis-aligned boxes are visible to this sensor.
 """
-from collections import deque
+
 import math
+from collections import deque
+from collections.abc import Callable
 
 import torch
 from torch import Tensor
 
 from ..tof import ToFGrid
 
+DepthSource = Callable[[], tuple[Tensor, Tensor]]
+
 
 def _rotation(quat: Tensor) -> Tensor:
     """World from body. Invalid rotations invalidate the exposure, not other rows."""
     w, x, y, z = (quat / quat.norm(dim=-1, keepdim=True)).unbind(-1)
-    return torch.stack((
-        1 - 2*(y*y + z*z), 2*(x*y - w*z), 2*(x*z + w*y),
-        2*(x*y + w*z), 1 - 2*(x*x + z*z), 2*(y*z - w*x),
-        2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x*x + y*y),
-    ), dim=-1).view(-1, 3, 3)
+    return torch.stack(
+        (
+            1 - 2 * (y * y + z * z),
+            2 * (x * y - w * z),
+            2 * (x * z + w * y),
+            2 * (x * y + w * z),
+            1 - 2 * (x * x + z * z),
+            2 * (y * z - w * x),
+            2 * (x * z - w * y),
+            2 * (y * z + w * x),
+            1 - 2 * (x * x + y * y),
+        ),
+        dim=-1,
+    ).view(-1, 3, 3)
 
 
 def _ranges(origin: Tensor, direction: Tensor, boxes: Tensor) -> Tensor:
@@ -61,6 +74,7 @@ class TensorToF:
     observe can be called again at that tick after a partial reset. It preserves
     the fresh flag for surviving rows and never captures or delivers packets.
     """
+
     _budget = 1 << 21  # Bound temporary [batch, rays, boxes, xyz] storage.
 
     def __init__(self, cfg: dict, num_envs: int, device: str):
@@ -74,7 +88,7 @@ class TensorToF:
         self.width, self.height = c["width"], c["height"]
         fx, fy = c["fov_x"], c["fov_y"]
         self.delay = c.get("delay_steps", 0)
-        self.noise, self.drop = c.get("noise_std", 0.), c.get("drop_prob", 0.)
+        self.noise, self.drop = c.get("noise_std", 0.0), c.get("drop_prob", 0.0)
         if not (0 < fx < 180 and 0 < fy < 180):
             raise ValueError("camera FOVs must be in (0, 180)")
         if not isinstance(self.delay, int) or self.delay < 0:
@@ -88,21 +102,35 @@ class TensorToF:
         self.offset = torch.tensor(c["xyz"], device=device, dtype=torch.float32)
         pitch = math.radians(c["pitch_deg"])
         s, co = math.sin(pitch), math.cos(pitch)
-        self.optical = torch.tensor([[0, -s, co], [-1, 0, 0], [0, -co, -s]],
-                                    device=device, dtype=torch.float32)
+        self.optical = torch.tensor(
+            [[0, -s, co], [-1, 0, 0], [0, -co, -s]], device=device, dtype=torch.float32
+        )
         self.sensor = ToFGrid(
-            self.n, self.height, self.width,
+            self.n,
+            self.height,
+            self.width,
             self.width / (2 * math.tan(math.radians(fx / 2))),
             self.height / (2 * math.tan(math.radians(fy / 2))),
-            (self.width - 1) / 2, (self.height - 1) / 2, device=device,
-            nominal_height=c["nominal_height"], min_depth=c["min_depth"],
-            max_depth=c["max_depth"], max_age=c["max_age"], depth_mode=self.depth_mode,
+            (self.width - 1) / 2,
+            (self.height - 1) / 2,
+            device=device,
+            nominal_height=c["nominal_height"],
+            min_depth=c["min_depth"],
+            max_depth=c["max_depth"],
+            max_age=c["max_age"],
+            depth_mode=self.depth_mode,
         )
         self.rays = self.sensor.rays.view(-1, 3)
         self._tick = -1
         self._now = torch.zeros((), device=device, dtype=torch.float64)
         self._fresh = torch.zeros(self.n, device=device, dtype=torch.float32)
         self._queue = deque()
+
+    def restart(self):
+        """Reset the global exposure clock only for an explicit full environment reset."""
+        self._tick = -1
+        self._now.zero_()
+        self._queue.clear()
 
     @torch.inference_mode()
     def reset(self, ids: Tensor) -> None:
@@ -114,7 +142,8 @@ class TensorToF:
         for _, _, _, valid in self._queue:
             valid.index_fill_(0, ids, False)
 
-    def _capture(self, pos: Tensor, quat: Tensor, boxes: Tensor):
+    def _analytic_depth(self, pos: Tensor, quat: Tensor, boxes: Tensor) -> tuple[Tensor, Tensor]:
+        """Independent reference for testing the ray-cast camera without Isaac Lab."""
         rotation = _rotation(quat)
         camera = torch.eye(4, device=self.device, dtype=torch.float32).repeat(self.n, 1, 1)
         camera[:, :3, :3] = rotation @ self.optical
@@ -125,13 +154,22 @@ class TensorToF:
             sl = slice(start, start + chunk)
             directions = self.rays @ camera[sl, :3, :3].transpose(1, 2)
             distance = _ranges(camera[sl, :3, 3], directions, boxes[sl])
-            if self.noise:
-                noise = torch.randn(distance.shape, device=self.device, dtype=torch.float32,
-                                    generator=self.rng)
-                distance.add_(noise, alpha=self.noise)
             depth[sl] = distance
+        return depth.view(self.n, self.height, self.width), camera
+
+    def _capture(self, pos: Tensor, quat: Tensor, boxes: Tensor, source: DepthSource | None):
+        if source is None:
+            depth, camera = self._analytic_depth(pos, quat, boxes)
+        else:
+            depth, camera = source()
+            # The native camera reuses its output buffers. Snapshot the exposure
+            # before adding noise or delaying delivery to the controller.
+            depth, camera = depth.clone(), camera.clone()
+        if self.noise:
+            noise = torch.randn(depth.shape, device=self.device, dtype=depth.dtype, generator=self.rng)
+            depth.add_(noise, alpha=self.noise)
         valid = torch.rand(self.n, device=self.device, generator=self.rng) >= self.drop
-        self._queue.append((self._tick, depth.view(self.n, self.height, self.width), camera, valid))
+        self._queue.append((self._tick, depth, camera, valid))
 
     def _project(self, pos: Tensor, quat: Tensor) -> tuple[Tensor, Tensor]:
         # Use only current yaw here, but the complete exposure orientation above.
@@ -145,19 +183,21 @@ class TensorToF:
         return self.sensor.observe(body, self._now)
 
     @torch.no_grad()
-    def update(self, pos: Tensor, quat: Tensor, boxes: Tensor) -> tuple[Tensor, Tensor]:
+    def update(
+        self, pos: Tensor, quat: Tensor, boxes: Tensor, *, source: DepthSource | None = None
+    ) -> tuple[Tensor, Tensor]:
         """pos [N,3], quat [N,4] wxyz, boxes [N,K,5] x,y,hx,hy,top (0 = padding)."""
         if pos.shape != (self.n, 3) or quat.shape != (self.n, 4):
             raise ValueError("expected pos [N,3] and quat [N,4] (wxyz)")
         if boxes.ndim != 3 or boxes.shape[0] != self.n or boxes.shape[2] != 5:
             raise ValueError("expected boxes [N,K,5]")
         self._tick += 1
-        self._now.fill_(self._tick * .02)
+        self._now.fill_(self._tick * 0.02)
         if self._tick % 5 == 0:
-            self._capture(pos.float(), quat.float(), boxes.float())
+            self._capture(pos.float(), quat.float(), boxes.float(), source)
         if self._queue and self._queue[0][0] + self.delay <= self._tick:
             step, depth, camera, valid = self._queue.popleft()
-            stamp = self._now.new_full((), step * .02)
+            stamp = self._now.new_full((), step * 0.02)
             self.sensor.push(depth, camera, stamp, valid)
         grid, timing = self._project(pos, quat)
         self._fresh.copy_(timing[:, 1])

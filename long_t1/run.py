@@ -23,7 +23,13 @@ def phase_overrides(cfg, options):
             cfg["robot" if key == "initial_phase" else "phase"][key] = options[key]
 
 
-def load_config(path):
+def load_config(path=None):
+    """Use the bundled TOML in a wheel or the shared config in a checkout."""
+    if path is None:
+        package = Path(__file__).resolve().parent
+        path = package / "configs" / "t1.toml"
+        if not path.is_file():
+            path = package.parent / "configs" / "t1.toml"
     with open(path, "rb") as f:
         return tomllib.load(f)
 

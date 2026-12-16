@@ -2,9 +2,17 @@
 
 给 T1 一个平面目标和终点朝向。固定 ToF 提供地形，50 Hz 循环策略输出 12 个腿部位置目标，两个后轮只施加阻尼。训练同时优化接触稳定和目标到达，四足相位可独立调节。
 
-**训练入口已切到 Isaac Lab 3.0。** 只使用头部中央的 `tof_main`。CPU 已完成 16 轮完整网络训练和独立评估，4 个平地评估回合均超时。尚无可部署策略。先读 [Isaac Lab 训练与技术可行性](docs/IsaacLab.md)。
+**Isaac Lab 3.0 任务** `LoNG-Navigation-T1-Direct-v0` 采用官方 ANYmal C Direct 样例的环境结构。训练与评估共用一个环境，保留 LoNG 双时间尺度 PPO。当前仅完成 CPU 短训和接口复测，尚无可部署策略。详见 [Isaac Lab 训练与技术可行性](docs/IsaacLab.md)。
 
 [开发与复现说明](docs/LoNG_T1.md) · [四足相位调参](docs/phase.md) · [相机与训练配置](configs/t1.toml) · [仿真模型来源](long_t1/assets/README.md) · [LoNG 论文](https://arxiv.org/abs/2612.15247)
+
+## 头部主 ToF
+
+仅启用 `BASELINK/tof_main`。在当前模型中，光心相对机身原点前移 286 mm、左右居中、下移 14 mm，向正前方下俯 7.5°。水平站立时，最近一排像素约在机身原点前 0.819 m 看到地面。前足正下方需要依赖历史信息。图示采用仿真参数，实机外参与视场仍需标定。
+
+![主 ToF 的侧视、俯视与平地盲区](docs/figures/tof_main.svg)
+
+[查看六个场景的原生深度帧](docs/figures/T1_tof_depth.png) · [相机定义](long_t1/isaac/camera.py) · [场景配置](long_t1/isaac/t1_env_cfg.py) · [DirectRLEnv](long_t1/isaac/t1_env.py)
 
 ## Isaac Lab 3.0 训练
 

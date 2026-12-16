@@ -1,18 +1,28 @@
 """One independent evaluation episode per parallel Isaac Lab world."""
+
 import argparse
 import json
 from pathlib import Path
+
 import torch
 
-from .env import IsaacT1Env
-from .world import launch
 from ..run import add_phase_args, make_model, phase_overrides, setup, write_json
 from ..terrain import SCENES
+from .launcher import launch
 
 
 @torch.no_grad()
-def evaluate(checkpoint, *, episodes=8, scene="flat", device="cuda:0", seed=3029,
-             output=None, layout_seed=None, **overrides):
+def evaluate(
+    checkpoint,
+    *,
+    episodes=8,
+    scene="flat",
+    device="cuda:0",
+    seed=3029,
+    output=None,
+    layout_seed=None,
+    **overrides,
+):
     if episodes < 1 or scene not in SCENES:
         raise ValueError("select a fixed scene and positive episode count")
     if output and Path(output).suffix.lower() != ".json":
@@ -29,35 +39,51 @@ def evaluate(checkpoint, *, episodes=8, scene="flat", device="cuda:0", seed=3029
     model = make_model(cfg, device).eval()
     model.load_state_dict(data["model"])
     rows = {}
-    with launch(cfg) as world:
-        env = IsaacT1Env(cfg, world, seed)
-        obs = env.reset()
+    with launch(cfg, seed) as env:
+        obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
         initial = env.goals.tolist()
         while len(rows) < episodes:
-            action, state = model.act(obs, state)
-            obs, _, term, trunc, finished = env.step(action)
+            action, state = model.act(obs["policy"], state)
+            obs, _, term, trunc, extras = env.step(action)
+            finished = extras["episodes"]
             for row in finished:
                 idx = row["env"]
                 if idx not in rows:
                     rows[idx] = dict(goal=initial[idx], **row)
             if finished and len(rows) < episodes:
                 done = term | trunc
-                state = state.masked_fill(done[None, :, None], 0.)
-                obs = env.reset(done)
+                state = state.masked_fill(done[None, :, None], 0.0)
     results = [rows[i] for i in range(episodes)]
-    summary = {name + "_rate": sum(r["reason"] == name for r in results) / episodes
-               for name in ("success", "failure", "timeout")}
-    for metric, field in [("capture_rate", "captured"), ("mean_distance_m", "distance_m"),
-                          ("mean_duration_s", "duration_s"), ("phase_mae", "phase_mae"),
-                          ("slip_m_s", "slip_m_s"), ("mean_peak_sampled_n", "peak_sampled_n")]:
-        summary[metric] = sum(r[field] for r in results)/episodes
+    summary = {
+        name + "_rate": sum(r["reason"] == name for r in results) / episodes
+        for name in ("success", "failure", "timeout")
+    }
+    for metric, field in [
+        ("capture_rate", "captured"),
+        ("mean_distance_m", "distance_m"),
+        ("mean_duration_s", "duration_s"),
+        ("phase_mae", "phase_mae"),
+        ("slip_m_s", "slip_m_s"),
+        ("mean_peak_sampled_n", "peak_sampled_n"),
+    ]:
+        summary[metric] = sum(r[field] for r in results) / episodes
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)
-        write_json(path, dict(iteration=data["iteration"], seed=seed, scene=scene,
-                              isaac=cfg["isaac"], phase=cfg["phase"], summary=summary,
-                              initial_phase=cfg["robot"]["initial_phase"], episodes=results))
+        write_json(
+            path,
+            dict(
+                iteration=data["iteration"],
+                seed=seed,
+                scene=scene,
+                isaac=cfg["isaac"],
+                phase=cfg["phase"],
+                summary=summary,
+                initial_phase=cfg["robot"]["initial_phase"],
+                episodes=results,
+            ),
+        )
     return summary
 
 

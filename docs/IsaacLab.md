@@ -2,6 +2,66 @@
 
 本版的训练入口是 `python -m long_t1.isaac.train`，使用 Isaac Lab 3.0、Newton + MJWarp、头部单路 `tof_main` 和双时间尺度 PPO。原论文用 G1 与 Isaac Lab / PhysX。当前目标是验证 T1 能否通过相同的分时间尺度学习方法，在无速度指令时自己起步、选路和停稳。
 
+## 头部相机的安装和视野
+
+[侧视与俯视图](figures/tof_main.svg) 由 [plot_tof.py](../scripts/plot_tof.py) 读取 T1 的 USD 光学坐标系和 MJCF 站姿绘制。以下数值对应当前模型，实机需要复测。
+
+| 项目 | 数值与约定 |
+| --- | --- |
+| 机身坐标 | `BASELINK` 的 +X 向前、+Y 向左、+Z 向上 |
+| 光心位置 | 相对机身 (0.286, 0, −0.014) m。机身水平、原点高 0.400 m 时，光心离地 0.386 m |
+| 光轴方向 | 机身坐标下的单位向量 (0.991445, 0, −0.130526)。朝正前方，下俯 7.5°，偏航和横滚均为 0° |
+| 图像和深度 | 单路 72×42，10 Hz。暂取水平 87°、垂直 58°，轴向深度 0.25 至 5 m。径向模式使用 `depth_mode = "radial"` |
+| 近地盲区 | 下视场边界的俯角为 36.5°，与平地交于 x = 0.286 + 0.386 / tan(36.5°) ≈ 0.808 m。最下排像素中心对应 x ≈ 0.819 m。两个距离都从机身原点算起 |
+| 覆盖范围 | 无噪平地首帧直接覆盖 40×30 网格中的 346 格。较高的立面可以在更近处入镜。身体俯仰、离地高度和地形坡度都会改变可见区域 |
+
+[相机配置](../long_t1/isaac/camera.py) 在已有的 `{ENV_REGEX_NS}/Robot/BASELINK/tof_main` 上挂载原生 `RayCasterCameraCfg`。USD 已含安装位姿。相机使用 `spawn=None` 与 `OffsetCfg(convention="ros")` 的零位移和单位旋转，光学轴为右、下、前。禁止再叠加 286 mm 或 7.5°。采集时同步读取深度、光心和 ROS 光学姿态，用曝光时刻的位姿补偿延迟。调整安装参数后，用 [build_usd.py](../scripts/build_usd.py) 重建 USD，运行时会校验两者一致。
+
+每个环境的地面和障碍物用相同布局生成物理碰撞体与一张静态射线网格。网格没有碰撞属性，不会向物理场景重复添加接触。启用延迟更新，`update_period=0` 表示在访问时刷新，取帧由 50 Hz 整数步控制，依次在第 0、5、10 步曝光。默认延迟一步，帧在第 1、6、11 步可用。其余策略步只重投影上一张可用深度图。没有 RGB、侧面或足底相机。解析射线模型只用于独立核验。
+
+![Isaac Lab 原生主 ToF 六场景站姿深度图](figures/T1_tof_depth.png)
+
+六幅图共用同一对数色标，近处偏黄，远处偏紫，灰色为无效像素。起点正对墙壁时，L 墙和 U 墙几乎都只显示一整面近墙，单帧无法可靠判断侧面开口。应另测转身观察、回看和记忆消融。图像采自原生传感器，检查时关闭噪声、延迟与丢帧。[逐场核验](results/tof_main_check.json) 对比了六场共 18,144 条射线，全部深度有效性判断一致，有效像素的最大轴向深度差约 0.006 mm。这个数值只表示两种仿真计算的一致性。
+
+```bash
+python -m long_t1.isaac.inspect_tof --device cpu
+# 输出六帧图时还需 matplotlib，可用 python -m pip install -e '.[plot]'
+python -m long_t1.isaac.inspect_tof --device cpu --output runs/tof_check.png
+python -m pytest -q tests/test_main_camera_geometry.py tests/test_isaac_backend.py
+```
+
+## 与官方 Direct 工作流的对应关系
+
+依据 [Isaac Lab 3.0.0 ANYmal C Direct 样例](https://github.com/isaac-sim/IsaacLab/tree/v3.0.0/source/isaaclab_tasks/isaaclab_tasks/contrib/anymal_c_direct) 和 [DirectRLEnv 接口](https://isaac-sim.github.io/IsaacLab/v3.0.0/source/api/lab/isaaclab.envs.html#isaaclab.envs.DirectRLEnv) 组织环境。环境、配置和启动器分别独立，优化器仍使用本项目的双时间尺度 PPO。
+
+| 文件 | 责任 |
+| --- | --- |
+| [__init__.py](../long_t1/isaac/__init__.py) | Gymnasium 注册 `LoNG-Navigation-T1-Direct-v0` 与 `env_cfg_entry_point` |
+| [t1_env_cfg.py](../long_t1/isaac/t1_env_cfg.py) | 用 `@configclass` 声明 `T1SceneCfg(InteractiveSceneCfg)` 和 `T1EnvCfg(DirectRLEnvCfg)`，配置机器人、执行器、地面、障碍、主相机及接触传感器 |
+| [t1_env.py](../long_t1/isaac/t1_env.py) | `T1Env(DirectRLEnv)` 通过标准回调实现动作、观测、奖励、终止及按行重置。物理时间步和自动重置由父类推进 |
+| [launcher.py](../long_t1/isaac/launcher.py) | 训练和评估共用 `launch_simulation`、`gym.make` 与关闭逻辑 |
+| [env.py](../long_t1/isaac/env.py) | `PPOAdapter` 将 LoNG 训练所需的两个回报与终止前状态转给采样器。保留标准标量 reward 和分开的 policy、critic 观测 |
+
+`policy` 包含本体 47、相对目标 5、相位 8、ToF 地形和有效掩码 2×40×30、帧龄和新帧标志 2。`critic` 额外提供干净本体与目标、地形真值、足端邻域、接触及剩余时间。动作维数为 12。自动重置时使用 `compute_final_obs=True` 保存终止前的观测。PPO 从 `extras["reward_channels"]` 取稳定与导航回报，成功和超时从 `extras["final_obs"]` 估计后续价值。重置行会丢弃旧图像和待送达的帧，其他行保留同一时刻的观测。
+
+下面的最小示例可在已安装 `isaaclab_tasks` 的 Isaac Lab 3.0 环境中独立运行。
+
+```python
+import gymnasium as gym
+import torch
+from isaaclab.app import launch_simulation
+from isaaclab_tasks.utils import parse_env_cfg
+from long_t1.isaac import TASK_ID
+
+cfg = parse_env_cfg(TASK_ID, device="cpu", num_envs=2)
+with launch_simulation(cfg, launcher_args={"device": "cpu", "device_explicit": True}):
+    with gym.make(TASK_ID, cfg=cfg) as env:
+        obs, _ = env.reset(seed=42)
+        action = torch.zeros((2, 12), device=env.unwrapped.device)
+        obs, reward, terminated, truncated, extras = env.step(action)
+        print(obs["policy"]["grid"].shape, extras["reward_channels"].shape)
+```
+
 ## 服务器第一次运行
 
 在已激活的 Isaac Lab **3.0** Python 3.12 环境中，从仓库根目录执行。若服务器已经安装 Isaac Lab 3.0，直接沿用该环境的 Torch、Newton、Warp 和 MuJoCo。在开发机先配置这个私有仓库的读取权限。
@@ -55,7 +115,7 @@ CUDA_VISIBLE_DEVICES=0 python -m long_t1.isaac.evaluate \
 
 | 模块 | 已有实现与判断 | 下一步验证 |
 | --- | --- | --- |
-| T1-V2 | 独立 USDA，17 个刚体，12 路腿 PD 80/4，腿矩上限 32 N·m，两个被动后轮阻尼 0.5。默认 400 Hz 积分、200 Hz 目标插值、50 Hz 策略 | 当前为简化碰撞体，训练关闭自碰撞。对齐实机电机限幅、延迟、轮胎摩擦和质量。用 `--physics-hz 1000` 复核时间步灵敏度 |
+| T1-V2 | 独立 USDA，17 个刚体，12 路腿 PD 80/4，腿矩上限 32 N·m，两个被动后轮阻尼 0.5。默认 400 Hz 积分、200 Hz 目标插值、50 Hz 策略。可选 `--physics-hz 500` 让 50 Hz 目标保持 10 个物理步 | 当前为简化碰撞体，训练关闭自碰撞。对齐实机电机限幅、延迟、轮胎摩擦和质量。用 `--physics-hz 1000` 复核时间步灵敏度 |
 | 主 ToF | 仅头部中央窗口，BASELINK 向前 0.286 m、竖直 −0.014 m、下俯 7.5°。[外参依据](https://github.com/ChRis98Wang/forget-me-not/blob/main/forget_me_not/t1/depth.py)。光轴深度默认 72×42，视场暂取 87°×58°，延迟 20 ms，整帧丢失 2%，噪声标准差 8 mm | 用标定板或已知平面校内外参、时间偏移和深度定义。射线只与地面和场景盒体相交，未建模机体遮挡、多径与反光。没有额外相机或相机转动自由度 |
 | 近足与记忆 | 单帧投影至 40×30 高度和有效掩码，5 cm 格距。站立无噪时最近可见地面约在原点前 0.82 m，足端下方当帧不可见 | 以 0.2 m/s 直行估算，最后一次直接观测到前足与后轮通过约隔 3.2 s、5 s。64 步 BPTT 为 1.28 s。先测掩蔽、延迟和转身回看，必要时引入带置信度的短期局部地图 |
 | 位姿 | 运动补偿和相对目标使用仿真位姿，本体叠加噪声。Actor 只拿本体、目标、相位、主 ToF 格和帧时序 | 实机需要速度与里程计估计，比较不同里程计漂移下的成功率。不能从本项目推出单相机可独立定位 |
@@ -65,7 +125,20 @@ CUDA_VISIBLE_DEVICES=0 python -m long_t1.isaac.evaluate \
 
 详见 [LoNG 方法与附录](https://arxiv.org/html/2612.15247v1)、[Isaac Lab 后端说明](https://isaac-sim.github.io/IsaacLab/v3.0.0/source/concepts/backends_and_presets.html) 和 [3.0 迁移说明](https://isaac-sim.github.io/IsaacLab/v3.0.0/source/isaaclab/migrating.html)。更早的 [网络与奖励笔记](LoNG_T1.md) 记录了独立 MuJoCo 基线和参考步态实验。
 
-## 本次 CPU 训练和独立复测
+## Direct 环境的 CPU 验证
+
+```bash
+python -m long_t1.isaac.train --device cpu --num-envs 4 --steps 64 --iterations 2 \
+  --epochs 2 --minibatches 2 --scene curriculum --out runs/direct_v3
+python -m long_t1.isaac.evaluate --checkpoint runs/direct_v3/latest.pt --episodes 2 \
+  --device cpu --output runs/direct_v3/eval.json
+```
+
+使用原生主 ToF 的 [两轮训练](results/direct_updates.jsonl) 共采样 512 个控制步，执行 8 次 Adam 更新。[两回合独立评估](results/direct_eval.json) 均在 8 秒超时。另已从旧版第 16 轮存档续训一轮，及用 500 Hz 物理、50 Hz 保持目标完成一次短训。当前证据支持接口、检查点和数据流可运行，尚未验证导航能力、GPU 吞吐或实机行为。
+
+## 迁移前的 CPU 训练和独立复测
+
+下方是迁移到 Direct 环境前的历史基线，使用解析射线计算深度。若用当前代码复跑相同命令，会使用原生射线相机。
 
 实际使用 Python 3.12、Isaac Lab 3.0.0、Newton 1.6.1、Warp 1.17.0、MuJoCo 及 MuJoCo Warp 3.12.0。测试机器沿用 PyTorch 2.8.0 CPU，只安装本次无图形训练需要的模块。官方 3.0.0 wheel 声明的 PyTorch 是 2.11.0，GPU 环境应以官方安装为准。CPU 测得每轮吞吐量中位数 38.6 控制步/秒，不能用于估计 GPU 性能。
 
