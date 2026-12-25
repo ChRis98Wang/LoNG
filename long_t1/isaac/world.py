@@ -5,12 +5,13 @@ from xml.etree import ElementTree as ET
 
 import torch
 
-from ..terrain import SCENES, layout
+from ..terrain import MAX_TOY_BOXES, SCENES, layout
 
 ASSET = Path(__file__).resolve().parents[1] / "assets" / "t1.usda"
 LEGS = ("FL", "FR", "RL", "RR")
 FEET = [leg + "_FOOT_Link" for leg in LEGS]
 WHEELS = [leg + "_FOOT_Joint" for leg in LEGS[2:]]
+MAX_BOXES = MAX_TOY_BOXES
 
 
 def specification():
@@ -27,15 +28,17 @@ def specification():
 
 
 def courses(scene, seed):
-    """Each level has its own lane. Resets can move between lanes without rebuilding."""
+    """Each level has its own lane with up to 96 obstacle slots. Resets move between lanes without rebuilding."""
     if scene not in (*SCENES, "curriculum"):
         raise ValueError(f"unknown scene {scene}")
     names = SCENES if scene == "curriculum" else (scene,)
     offsets = torch.zeros(len(SCENES), 3)
-    boxes = torch.zeros(len(SCENES), 5, 5)
+    boxes = torch.zeros(len(SCENES), MAX_BOXES, 5)
     for i, name in enumerate(names):
         j = SCENES.index(name)
         offsets[j, 1] = (i - (len(names) - 1) / 2) * 16.0
         row = torch.as_tensor(layout(name, seed + j), dtype=torch.float32)
-        boxes[j, : len(row)] = row
+        count = min(len(row), MAX_BOXES)
+        if count > 0:
+            boxes[j, :count] = row[:count]
     return offsets, boxes, len(names)
