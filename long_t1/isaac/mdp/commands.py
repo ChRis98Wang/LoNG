@@ -12,7 +12,8 @@ from .state import T1State
 class NavigationGoal(CommandTerm):
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        self.state = T1State(env)
+        state_cls = getattr(env.cfg, "state_cls", T1State)
+        self.state = state_cls(env)
 
     @property
     def command(self) -> torch.Tensor:
