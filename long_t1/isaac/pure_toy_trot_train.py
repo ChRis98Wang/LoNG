@@ -6,42 +6,95 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
-from .toy_train import load_settings, resolve_long_train_entry
+import torch
+
+from .. import train as long_train
+from ..ppo import PPOConfig
+from ..run import load_config, make_model, setup
+from .toy_train import load_settings
 from . import pure_toy_trot_register  # noqa: F401 - registers LoNG-Pure-Toy-Trot-T1-v0
 
 
+def _deep_merge(dst: dict, src: dict) -> dict:
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+    return dst
+
+
+def _build_ppo_cfg(cfg: dict) -> PPOConfig:
+    train = cfg["train"]
+    ppo_raw = dict(cfg["ppo"])
+    if "gamma" in ppo_raw and not isinstance(ppo_raw["gamma"], tuple):
+        ppo_raw["gamma"] = tuple(float(v) for v in ppo_raw["gamma"])
+    if "lam" in ppo_raw and not isinstance(ppo_raw["lam"], tuple):
+        ppo_raw["lam"] = tuple(float(v) for v in ppo_raw["lam"])
+    allowed = set(PPOConfig.__dataclass_fields__.keys())
+    filtered = {k: v for k, v in ppo_raw.items() if k in allowed}
+    filtered["epochs"] = int(train["epochs"])
+    filtered["minibatches"] = int(train["minibatches"])
+    return PPOConfig(**filtered)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains + toy foothold + universal trot)")
+    parser = argparse.ArgumentParser(description="Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains + universal trot)")
     parser.add_argument("--config", type=Path, default=Path("configs/t1_pure_toy_trot.toml"))
+    parser.add_argument("--out", type=Path, default=Path("runs/long_pure_toy_trot"))
+    parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--scene", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
+    parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--iterations", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args(argv)
 
-    settings = load_settings(args.config)
-    train_cfg = settings.setdefault("train", {})
+    ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    if ckpt is not None:
+        cfg = ckpt["config"]
+    else:
+        cfg = _deep_merge(load_config(None), load_settings(args.config))
+        cfg["backend"] = "isaaclab"
+
+    train = cfg["train"]
+    if args.scene is not None:
+        cfg["task"]["scene"] = args.scene
     if args.seed is not None:
-        train_cfg["seed"] = args.seed
+        train["seed"] = args.seed
     if args.num_envs is not None:
-        train_cfg["num_envs"] = args.num_envs
+        train["num_envs"] = args.num_envs
+    if args.steps is not None:
+        train["steps"] = args.steps
     if args.iterations is not None:
-        train_cfg["iterations"] = args.iterations
+        train["iterations"] = args.iterations
     if args.device is not None:
-        train_cfg["device"] = args.device
+        train["device"] = args.device
     if args.smoke:
-        train_cfg["num_envs"] = min(int(train_cfg.get("num_envs", 16)), 16)
-        train_cfg["iterations"] = min(int(train_cfg.get("iterations", 3)), 3)
+        train["num_envs"] = min(int(train.get("num_envs", 16)), 16)
+        train["steps"] = min(int(train.get("steps", 16)), 16)
+        train["iterations"] = min(int(train.get("iterations", 3)), 3)
+        train["minibatches"] = min(int(train.get("minibatches", 2)), 2)
+
+    start = int(ckpt["iteration"]) if ckpt is not None else 0
+    device = str(train["device"])
+    seed = int(train["seed"]) + start
+    setup(device, int(train.get("threads", 1)), seed)
+    ppo = _build_ppo_cfg(cfg)
+    model = make_model(cfg, device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=float(train["lr"]))
+    if ckpt is not None:
+        model.load_state_dict(ckpt["model"], strict=False)
+        optimizer.load_state_dict(ckpt["optimizer"])
 
     from .env import PPOAdapter
     from .pure_toy_trot_register import launch_pure_toy_trot
 
-    train_fn = resolve_long_train_entry()
-    seed = int(train_cfg.get("seed", 2026))
-    with launch_pure_toy_trot(settings, seed) as env:
-        adapter = PPOAdapter(env)
-        train_fn(adapter, settings)
+    with launch_pure_toy_trot(cfg, seed) as raw:
+        env = PPOAdapter(raw)
+        long_train.run(env, cfg, model, optimizer, ppo, args.out, start, ckpt)
 
 
 if __name__ == "__main__":
