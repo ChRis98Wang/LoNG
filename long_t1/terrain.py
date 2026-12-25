@@ -1,4 +1,4 @@
-"""Seeded T1 courses (6 original LoNG terrains + 7th precision-foothold 'toy' terrain)."""
+"""Seeded T1 courses (6 original LoNG terrains + 7th precision-foothold 'toy' terrain up to 96 toys)."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -8,7 +8,45 @@ import mujoco
 import numpy as np
 
 SCENES = ("flat", "post", "l_wall", "u_wall", "stairs", "mixed", "toy")
+MAX_TOY_BOXES = 96
 _MJCF = Path(__file__).with_name("assets") / "t1.xml"
+
+
+def _toy_layout(seed: int, max_boxes: int = MAX_TOY_BOXES) -> np.ndarray:
+    """Jittered grid placement of up to 96 non-overlapping low-profile toys (2.5-6.7 cm)
+    with guaranteed 0.55 m start/goal clearance and a passable foothold corridor."""
+    rng = np.random.default_rng(seed)
+    u = rng.uniform
+    # Target density between 24 and max_boxes (up to 96)
+    target = int(rng.integers(min(24, max_boxes), max_boxes + 1))
+    # 16 x 8 cell grid covering x in [0.45, 3.05], y in [-0.55, 0.55] -> 128 cells >= 96
+    xs = np.linspace(0.53, 2.97, 16)
+    ys = np.linspace(-0.48, 0.48, 8)
+    cells = [(float(cx), float(cy)) for cx in xs for cy in ys]
+    rng.shuffle(cells)
+
+    # Reserve a gentle sinusoidal foothold corridor (half-width 0.12 m) so path is always solvable
+    phase = float(u(0.0, 2.0 * np.pi))
+    amp = float(u(0.08, 0.24))
+
+    boxes: list[tuple[float, float, float, float, float]] = []
+    for cx, cy in cells:
+        if len(boxes) >= target:
+            break
+        x = cx + float(u(-0.045, 0.045))
+        y = cy + float(u(-0.035, 0.035))
+        hx = float(u(0.035, 0.075))
+        hy = float(u(0.035, 0.070))
+        top = float(u(0.025, 0.067))
+        if (x * x + y * y) ** 0.5 < 0.55:
+            continue
+        if ((x - 3.27) ** 2 + y * y) ** 0.5 < 0.55:
+            continue
+        corridor_y = amp * np.sin(2.0 * np.pi * (x - 0.45) / 2.60 + phase)
+        if abs(y - corridor_y) < 0.12 + hy:
+            continue
+        boxes.append((x, y, hx, hy, top))
+    return np.array(boxes[:max_boxes], dtype=np.float64) if boxes else np.empty((0, 5))
 
 
 def layout(name: str, seed: int) -> np.ndarray:
@@ -38,22 +76,7 @@ def layout(name: str, seed: int) -> np.ndarray:
                          (2.0, 0, 0.25, 0.75, u(0.04, 0.09)),
                          (u(2.8, 3.0), -0.45 * side, 0.09, 0.58, 0.8)])
     if name == "toy":
-        n_toys = int(rng.integers(12, 37))
-        boxes = []
-        for _ in range(n_toys * 8):
-            if len(boxes) >= n_toys:
-                break
-            x = float(u(0.55, 2.95))
-            y = float(u(-0.55, 0.55))
-            hx = float(u(0.035, 0.095))
-            hy = float(u(0.035, 0.095))
-            top = float(u(0.025, 0.067))
-            if (x * x + y * y) ** 0.5 < 0.55:
-                continue
-            if ((x - 3.27) ** 2 + y * y) ** 0.5 < 0.55:
-                continue
-            boxes.append((x, y, hx, hy, top))
-        return np.array(boxes, dtype=np.float64) if boxes else np.empty((0, 5))
+        return _toy_layout(seed, max_boxes=MAX_TOY_BOXES)
     raise ValueError(f"Unknown scene {name!r}, expected one of {SCENES}")
 
 
