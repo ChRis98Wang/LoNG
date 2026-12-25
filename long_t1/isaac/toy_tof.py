@@ -1,4 +1,4 @@
-"""V25 visual-DR-enabled TensorToF subclass for LoNG-Toy-T1-v0."""
+"""V25 visual-DR-enabled TensorToF subclass aligned with TensorToF 4x4 camera & ToFGrid.push."""
 
 from __future__ import annotations
 
@@ -16,30 +16,20 @@ from .mdp.toy_dr import (
 from .tof import DepthSource, TensorToF
 
 
-def _rpy_to_quat_wxyz(rpy: Tensor) -> Tensor:
-    """Convert [N, 3] roll-pitch-yaw radians to [N, 4] wxyz quaternions."""
-    half = 0.5 * rpy
-    cr, cp, cy = torch.cos(half[:, 0]), torch.cos(half[:, 1]), torch.cos(half[:, 2])
-    sr, sp, sy = torch.sin(half[:, 0]), torch.sin(half[:, 1]), torch.sin(half[:, 2])
-    w = cr * cp * cy + sr * sp * sy
-    x = sr * cp * cy - cr * sp * sy
-    y = cr * sp * cy + sr * cp * sy
-    z = cr * cp * sy - sr * sp * cy
-    return torch.stack([w, x, y, z], dim=-1)
-
-
-def _quat_mul_wxyz(q1: Tensor, q2: Tensor) -> Tensor:
-    w1, x1, y1, z1 = q1.unbind(-1)
-    w2, x2, y2, z2 = q2.unbind(-1)
-    return torch.stack(
-        [
-            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-        ],
-        dim=-1,
-    )
+def _rpy_to_rotmat(rpy: Tensor) -> Tensor:
+    """Convert [N, 3] roll-pitch-yaw radians to [N, 3, 3] rotation matrices (ZYX)."""
+    cr, cp, cy = torch.cos(rpy[:, 0]), torch.cos(rpy[:, 1]), torch.cos(rpy[:, 2])
+    sr, sp, sy = torch.sin(rpy[:, 0]), torch.sin(rpy[:, 1]), torch.sin(rpy[:, 2])
+    r00 = cy * cp
+    r01 = cy * sp * sr - sy * cr
+    r02 = cy * sp * cr + sy * sr
+    r10 = sy * cp
+    r11 = sy * sp * sr + cy * cr
+    r12 = sy * sp * cr - cy * sr
+    r20 = -sp
+    r21 = cp * sr
+    r22 = cp * cr
+    return torch.stack((r00, r01, r02, r10, r11, r12, r20, r21, r22), dim=-1).view(-1, 3, 3)
 
 
 class V25TensorToF(TensorToF):
@@ -70,8 +60,12 @@ class V25TensorToF(TensorToF):
             cfg=self.v25_cfg,
             progressive_dr=self.progressive_dr,
         )
-        self._per_env_queue: list[list[tuple[int, Tensor, Tensor, Tensor]]] = [[] for _ in range(num_envs)]
-        self._tick = 0
+        self._per_env_queue: list[list[tuple[int, int, Tensor, Tensor]]] = [[] for _ in range(num_envs)]
+
+    def restart(self) -> None:
+        super().restart()
+        for q in self._per_env_queue:
+            q.clear()
 
     def reset_v25(self, ids: Tensor, toy_count: int) -> None:
         self.reset(ids)
@@ -89,6 +83,7 @@ class V25TensorToF(TensorToF):
         for eid in id_np:
             self._per_env_queue[int(eid)].clear()
 
+    @torch.no_grad()
     def update(
         self,
         pos: Tensor,
@@ -97,20 +92,22 @@ class V25TensorToF(TensorToF):
         *,
         source: DepthSource | None = None,
     ) -> tuple[Tensor, Tensor]:
+        if pos.shape != (self.n, 3) or quat.shape != (self.n, 4):
+            raise ValueError("expected pos [N,3] and quat [N,4] (wxyz)")
+        if boxes.ndim != 3 or boxes.shape[0] != self.n or boxes.shape[2] != 5:
+            raise ValueError("expected boxes [N,K,5]")
+
         self._env_steps += 1
         self._tick += 1
-        self._now = self._tick * 0.02
+        self._now.fill_(self._tick * 0.02)
 
-        if (self._tick - 1) % 5 == 0:
+        if self._tick % 5 == 0:
             if source is not None:
-                depth, cam_pose = source()
+                depth, camera = source()
                 depth = depth.clone()
-                cam_pos = cam_pose[:, :3].clone()
-                cam_quat = cam_pose[:, 3:7].clone()
+                camera = camera.clone()
             else:
-                depth, cam_pose = self._analytic_depth(pos, quat, boxes)
-                cam_pos = cam_pose[:, :3]
-                cam_quat = cam_pose[:, 3:7]
+                depth, camera = self._analytic_depth(pos.float(), quat.float(), boxes.float())
 
             corrupted_np = apply_v25_depth_corruption_np(
                 depth.detach().cpu().numpy(),
@@ -121,37 +118,40 @@ class V25TensorToF(TensorToF):
             )
             corrupted = torch.from_numpy(corrupted_np).to(device=self._device, dtype=depth.dtype)
 
-            ext_xyz = torch.from_numpy(self._v25_params["extrinsic_xyz_m"]).to(self._device, dtype=cam_pos.dtype)
-            ext_rpy = torch.from_numpy(self._v25_params["extrinsic_rpy_rad"]).to(self._device, dtype=cam_pos.dtype)
-            cam_pos = cam_pos + ext_xyz
-            cam_quat = _quat_mul_wxyz(cam_quat, _rpy_to_quat_wxyz(ext_rpy))
+            ext_xyz = torch.from_numpy(self._v25_params["extrinsic_xyz_m"]).to(self._device, dtype=camera.dtype)
+            ext_rpy = torch.from_numpy(self._v25_params["extrinsic_rpy_rad"]).to(self._device, dtype=camera.dtype)
+            camera[:, :3, 3] = camera[:, :3, 3] + ext_xyz
+            camera[:, :3, :3] = camera[:, :3, :3] @ _rpy_to_rotmat(ext_rpy)
 
             delays = self._v25_params["delay_steps"]
             for i in range(self._num_envs):
                 ready = self._tick + int(delays[i])
-                self._per_env_queue[i].append((ready, corrupted[i], cam_pos[i], cam_quat[i]))
+                self._per_env_queue[i].append((ready, self._tick, corrupted[i], camera[i]))
 
-        delivered_ids: list[int] = []
-        delivered_depth: list[Tensor] = []
-        delivered_pose: list[Tensor] = []
+        valid = torch.zeros(self.n, dtype=torch.bool, device=self._device)
+        depth_batch: Tensor | None = None
+        cam_batch: Tensor | None = None
+        capture_step = self._tick
+
         for i in range(self._num_envs):
             q = self._per_env_queue[i]
             latest = None
             while q and q[0][0] <= self._tick:
                 latest = q.pop(0)
             if latest is not None:
-                _, d_i, p_i, q_i = latest
-                delivered_ids.append(i)
-                delivered_depth.append(d_i)
-                delivered_pose.append(torch.cat([p_i, q_i], dim=-1))
+                _, step_i, d_i, c_i = latest
+                if depth_batch is None:
+                    depth_batch = torch.zeros((self.n, *d_i.shape), device=self._device, dtype=d_i.dtype)
+                    cam_batch = torch.eye(4, device=self._device, dtype=c_i.dtype).unsqueeze(0).repeat(self.n, 1, 1)
+                depth_batch[i] = d_i
+                cam_batch[i] = c_i
+                valid[i] = True
+                capture_step = step_i
 
-        if delivered_ids:
-            idx = torch.tensor(delivered_ids, device=self._device, dtype=torch.long)
-            self.sensor.push(
-                torch.stack(delivered_depth, dim=0),
-                torch.stack(delivered_pose, dim=0),
-                self._now,
-                env_ids=idx,
-            )
+        if depth_batch is not None and cam_batch is not None:
+            stamp = self._now.new_full((), capture_step * 0.02)
+            self.sensor.push(depth_batch, cam_batch, stamp, valid)
 
-        return self._project(pos, quat)
+        grid, timing = self._project(pos.float(), quat.float())
+        self._fresh.copy_(timing[:, 1])
+        return grid, timing
