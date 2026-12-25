@@ -1,4 +1,4 @@
-"""Isaac Lab 3.0 manager-based workflow configuration for the QYRO T1."""
+"""Isaac Lab 3.0 manager-based workflow configuration for the QYRO T1 (Newton MJWarp only)."""
 
 from dataclasses import field
 
@@ -18,13 +18,6 @@ from isaaclab.utils import configclass
 from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
 from isaaclab_newton.sim.schemas import NewtonArticulationCfg
 
-try:
-    from isaaclab_physx.physics import PhysxCfg
-    from isaaclab_physx.sim.schemas import PhysxArticulationCfg
-except ImportError:
-    PhysxCfg = None
-    PhysxArticulationCfg = None
-
 from ..run import load_config
 from ..task import BUDGET_S
 from . import mdp
@@ -34,15 +27,14 @@ from .world import ASSET, WHEELS, courses, specification
 
 def t1_robot_cfg(kp: float, kd: float) -> ArticulationCfg:
     names, home, _ = specification()
-    articulation_props = [NewtonArticulationCfg(self_collision_enabled=False)]
-    if PhysxArticulationCfg is not None:
-        articulation_props.append(PhysxArticulationCfg(enabled_self_collisions=False))
     return ArticulationCfg(
         prim_path="{ENV_REGEX_NS}/Robot",
         spawn=sim_utils.UsdFileCfg(
             usd_path=str(ASSET),
             activate_contact_sensors=True,
-            articulation_props=articulation_props,
+            articulation_props=[
+                NewtonArticulationCfg(self_collision_enabled=False),
+            ],
         ),
         init_state=ArticulationCfg.InitialStateCfg(
             pos=(0.0, 0.0, 0.40), joint_pos={**dict(zip(names, home)), **dict.fromkeys(WHEELS, 0.0)}
@@ -205,16 +197,11 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
         hz = lab["physics_hz"]
         if hz not in (200, 400, 500, 1000):
             raise ValueError("Supported simulation frequencies: 200, 400, 500, 1000 Hz")
+        if lab["physics"] != "newton_mjwarp":
+            raise ValueError(f"PhysX is disabled; only newton_mjwarp is allowed (got {lab['physics']!r})")
         self.sim.dt = 1.0 / hz
         self.decimation = self.sim.render_interval = hz // 50
-        if lab["physics"] == "newton_mjwarp":
-            self.sim.physics = newton_physics(self.sim.device.startswith("cuda"))
-        elif lab["physics"] == "isaacsim_physx":
-            if PhysxCfg is None:
-                raise ImportError("isaaclab_physx is required when physics='isaacsim_physx'")
-            self.sim.physics = PhysxCfg()
-        else:
-            raise ValueError(f"unknown physics {lab['physics']}")
+        self.sim.physics = newton_physics(self.sim.device.startswith("cuda"))
         self.episode_length_s = (
             max(BUDGET_S.values()) if task["scene"] == "curriculum" else BUDGET_S[task["scene"]]
         )
