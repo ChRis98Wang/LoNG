@@ -44,7 +44,6 @@ def attach(camera_cfg: dict, depth_mode: str = "axial") -> RayCasterCameraCfg:
     if not (width > 0 and height > 0 and 0 < fov_x < 180 and 0 < fov_y < 180):
         raise ValueError("Expected positive resolution and camera FOVs in (0, 180) degrees")
     tx, ty = math.tan(math.radians(fov_x / 2)), math.tan(math.radians(fov_y / 2))
-    # Isaac Lab samples at pixel centers (i + 0.5, j + 0.5).
     cx, cy = width / 2, height / 2
     pattern = PinholeCameraPatternCfg.from_intrinsic_matrix(
         intrinsic_matrix=[cx / tx, 0.0, cx, 0.0, cy / ty, cy, 0.0, 0.0, 1.0],
@@ -54,7 +53,6 @@ def attach(camera_cfg: dict, depth_mode: str = "axial") -> RayCasterCameraCfg:
     max_distance = camera_cfg["max_depth"]
     if depth_mode == "axial":
         data_type = "distance_to_image_plane"
-        # The ray tracer limits radial distance. Keep corner rays up to the far plane.
         max_distance *= math.sqrt(1 + tx**2 + ty**2)
     elif depth_mode == "radial":
         data_type = "distance_to_camera"
@@ -62,7 +60,6 @@ def attach(camera_cfg: dict, depth_mode: str = "axial") -> RayCasterCameraCfg:
         raise ValueError(f"Unknown depth mode {depth_mode!r}")
     return RayCasterCameraCfg(
         prim_path="{ENV_REGEX_NS}" + _MOUNT_PATH,
-        spawn=None,
         offset=RayCasterCameraCfg.OffsetCfg(convention="ros"),
         mesh_prim_paths=[_MESH_PATH],
         update_period=0.0,
@@ -98,19 +95,15 @@ def spawn_ray_mesh(prim_path: str, cfg: RayMeshCfg, translation=None, orientatio
     origins = np.asarray(plan.positions, dtype=np.float32)
     offsets, boxes, count = courses(cfg.scene_name, cfg.layout_seed)
 
-    # A closed scene can remain referenced when the next scene is created
-    # in the same process. Invalidate only our own (path, device) entry.
     BaseRayCaster.meshes.pop((prim_path, str(sim.device)), None)
     floor = trimesh.creation.box(extents=(23.0, 16.0 * count, 0.1))
     parts = [floor.apply_translation((0.0, 0.0, -0.05))]
-    # Single-course tasks retain their original row in the padded course table.
     for offset, lane in zip(offsets.tolist(), boxes.tolist(), strict=True):
         for x, y, hx, hy, top in lane:
             if top > 0:
                 box = trimesh.creation.box(extents=(2 * hx, 2 * hy, top))
                 parts.append(box.apply_translation((x, y + offset[1], top / 2)))
 
-    # Build the local geometry once. The ray caster uses a single world-space mesh.
     local = trimesh.util.concatenate(parts)
     vertices = np.asarray(local.vertices, dtype=np.float32)
     faces = np.asarray(local.faces, dtype=np.int32)
