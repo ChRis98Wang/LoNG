@@ -61,6 +61,8 @@ class T1V2DepthDRCfg:
     randomize_delay: bool = True
     delay_range_s: tuple[float, float] = (0.04, 0.12)
     delay_step_s: float = 0.02
+    capture_interval: int = 1
+    update_interval: int = 5
     control_dt: float = 0.02
 
     near_clip: float = 0.0
@@ -72,7 +74,7 @@ class T1V2DepthDRCfg:
     edge_gradient_threshold: float = 0.08
     edge_dilation_radius: int = 1
     edge_noise_probability: float = 0.85
-    edge_noise_mode: str = "max_depth"
+    edge_noise_mode: str = "max_depth"  # "max_depth", "zero_depth", "shuffle"
 
     enable_hole_noise: bool = True
     hole_probability: float = 0.50
@@ -207,6 +209,20 @@ def apply_t1v2_depth_pipeline_np(
         if cfg.edge_noise_mode == "zero_depth":
             out = np.where(edge_mask, 0.0, out)
             zero_edge_mask = edge_mask
+        elif cfg.edge_noise_mode == "shuffle":
+            p_shuf = np.pad(out, ((0, 0), (1, 1), (1, 1)), mode="edge")
+            neigh = np.stack([
+                p_shuf[:, 1:-1, :-2],
+                p_shuf[:, 1:-1, 2:],
+                p_shuf[:, :-2, 1:-1],
+                p_shuf[:, 2:, 1:-1],
+            ], axis=1)
+            choice = rng.integers(0, 4, size=out.shape)
+            b_idx = np.arange(batch)[:, None, None]
+            h_idx = np.arange(height)[None, :, None]
+            w_idx = np.arange(width)[None, None, :]
+            shuffled = neigh[b_idx, choice, h_idx, w_idx]
+            out = np.where(edge_mask, shuffled, out)
         else:
             out = np.where(edge_mask, cfg.far_clip, out)
 
@@ -234,6 +250,24 @@ def apply_t1v2_depth_pipeline_np(
         up = top * (1.0 - wy) + bot * wy
         hole_mask = (up >= cfg.hole_threshold) & (rng.random(out.shape) < cfg.hole_probability)
         out = np.where(hole_mask, cfg.far_clip, out)
+
+    if cfg.enable_depth_gaussian_blur:
+        k = max(1, int(cfg.depth_gaussian_blur_kernel_size))
+        if k % 2 == 0:
+            k += 1
+        if k > 1:
+            sigma = max(float(cfg.depth_gaussian_blur_sigma), 1e-6)
+            coords = np.arange(k, dtype=np.float32) - (k - 1) / 2.0
+            k1d = np.exp(-0.5 * (coords / sigma) ** 2)
+            k1d /= k1d.sum()
+            k2d = np.outer(k1d, k1d)
+            pad = k // 2
+            pb = np.pad(out, ((0, 0), (pad, pad), (pad, pad)), mode="edge")
+            blurred = np.zeros_like(out)
+            for di in range(k):
+                for dj in range(k):
+                    blurred += k2d[di, dj] * pb[:, di:di + height, dj:dj + width]
+            out = blurred
 
     np.clip(out, cfg.near_clip, cfg.far_clip, out=out)
     if zero_edge_mask is not None:
