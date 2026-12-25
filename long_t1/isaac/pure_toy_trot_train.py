@@ -1,18 +1,33 @@
-"""CLI entrypoint for pure LoNG 7-terrain + Toy special foothold + universal Trot training."""
+"""Standalone CLI entrypoint for pure LoNG 7-terrain (up to 96 toys) + universal Trot on Newton MJWarp."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import torch
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 
 from .. import train as long_train
 from ..ppo import PPOConfig
 from ..run import load_config, make_model, setup
-from .toy_train import load_settings
 from . import pure_toy_trot_register  # noqa: F401 - registers LoNG-Pure-Toy-Trot-T1-v0
+
+
+def _load_settings(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".toml":
+        if tomllib is None:
+            raise RuntimeError("Python 3.11+ tomllib required to read TOML configs")
+        return tomllib.loads(text)
+    import yaml
+
+    return yaml.safe_load(text) or {}
 
 
 def _deep_merge(dst: dict, src: dict) -> dict:
@@ -39,7 +54,7 @@ def _build_ppo_cfg(cfg: dict) -> PPOConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains + universal trot)")
+    parser = argparse.ArgumentParser(description="Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains up to 96 toys + universal trot)")
     parser.add_argument("--config", type=Path, default=Path("configs/t1_pure_toy_trot.toml"))
     parser.add_argument("--out", type=Path, default=Path("runs/long_pure_toy_trot"))
     parser.add_argument("--resume", type=Path, default=None)
@@ -56,8 +71,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if ckpt is not None:
         cfg = ckpt["config"]
     else:
-        cfg = _deep_merge(load_config(None), load_settings(args.config))
+        cfg = _deep_merge(load_config(None), _load_settings(args.config))
         cfg["backend"] = "isaaclab"
+    cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"
 
     train = cfg["train"]
     if args.scene is not None:
