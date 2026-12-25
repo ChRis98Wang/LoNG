@@ -1,4 +1,4 @@
-# Pure LoNG 7-Terrain (flat, post, l_wall, u_wall, stairs, mixed, toy) + Universal Trot + T1-V2 Aligned DR
+# Pure LoNG 7-Terrain (flat, post, l_wall, u_wall, stairs, mixed, toy up to 96) + Universal Trot + T1-V2 Aligned DR
 [train]
 num_envs = 1024
 steps = 64
@@ -21,7 +21,6 @@ clip = 0.2
 value_clip = 0.5
 entropy = 0.015
 reconstruction = 2.0
-risk_field = 0.25
 symmetry = 0.5
 max_grad_norm = 1.0
 target_kl = 0.03
@@ -37,9 +36,8 @@ goal_noise_m = 0.01
 clearance_m = 0.055
 contact_weight = 0.85
 clearance_weight = 0.45
-trot_support_reward = 0.35
-bound_support_penalty = 0.50
-pace_support_penalty = 0.40
+trot_support_weight = 0.35
+anti_bound_pace_weight = 0.45
 
 [phase]
 # Guaranteed diagonal-pair Trot clock on EVERY terrain (FL, FR, RL, RR)
@@ -56,18 +54,10 @@ sync_gain = 0.0
 sync_limit = 0.01
 sync_window = 0.12
 
-[camera]
-# Aligned to T1-V2 QD1AMPCfg.depth
-width = 288
-height = 190
-xyz = [0.285, 0.0, -0.015]
+# [camera] inherits baked t1.usda tof_main mount (xyz, pitch_deg) from configs/t1.toml so validate_mount passes cleanly.
+[visual_dr_t1v2]
 pos_noise_xyz = [0.01, 0.01, 0.01]
 pitch_deg_range = [3.0, 11.5]
-fov_x = 82.0
-fov_y = 58.0
-min_depth = 0.0
-max_depth = 2.0
-nominal_height = 0.40
 delay_range_s = [0.04, 0.12]
 delay_step_s = 0.02
 global_offset_noise = 0.02
@@ -84,7 +74,6 @@ hole_threshold = 0.58
 hole_temporal_speed = 0.10
 
 [domain_rand]
-# Aligned 1:1 with T1-V2 QD1AMPCfg.domain_rand
 friction_range = [0.5, 2.0]
 restitution_range = [0.0, 0.0]
 added_mass_range = [0.0, 3.0]
@@ -113,7 +102,6 @@ yaw_tol_rad = 0.10
 hold_s = 2.0
 
 [toy_special]
-# Active ONLY on scene == "toy" (never restricts flat/post/l_wall/u_wall/stairs/mixed)
 route_guard_enabled = true
 route_guard_weight = 0.12
 foothold_edt_shaping_weight = 0.35
