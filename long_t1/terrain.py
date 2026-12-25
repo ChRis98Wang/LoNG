@@ -1,4 +1,4 @@
-"""Seeded T1 courses. Dimensions and world-frame coordinates are in metres."""
+"""Seeded T1 courses (6 original LoNG terrains + 7th precision-foothold 'toy' terrain)."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -7,7 +7,7 @@ from xml.etree import ElementTree as ET
 import mujoco
 import numpy as np
 
-SCENES = ("flat", "post", "l_wall", "u_wall", "stairs", "mixed")
+SCENES = ("flat", "post", "l_wall", "u_wall", "stairs", "mixed", "toy")
 _MJCF = Path(__file__).with_name("assets") / "t1.xml"
 
 
@@ -20,7 +20,6 @@ def layout(name: str, seed: int) -> np.ndarray:
     if name == "post":
         return np.array([[u(1.0, 1.4), u(-0.06, 0.06), 0.17, 0.17, 0.9]])
     if name in ("l_wall", "u_wall"):
-        # The closed end faces the goal. Both U arms extend behind the start.
         x, y = u(0.85, 1.15), u(-0.06, 0.06)
         span, rear, half = u(0.67, 0.86), u(0.65, 0.85), 0.055
         arms = (-1, 1) if name == "u_wall" else (rng.choice([-1, 1]),)
@@ -30,16 +29,31 @@ def layout(name: str, seed: int) -> np.ndarray:
                           (x - half + rear) / 2, half, 0.95))
         return np.array(boxes)
     if name == "stairs":
-        # A freestanding flight with a flat landing zone beyond the last step.
         x, run, rise = u(0.75, 0.85), u(0.28, 0.34), u(0.03, 0.07)
         return np.array([(x + (i + 0.5) * run, 0, run / 2, 0.9, h * rise)
                          for i, h in enumerate((1, 2, 3, 2, 1))])
     if name == "mixed":
-        # Staggered walls, a low step through the middle, clear outer routes.
         side = rng.choice([-1, 1])
         return np.array([(u(1.0, 1.2), 0.45 * side, 0.09, 0.58, 0.8),
                          (2.0, 0, 0.25, 0.75, u(0.04, 0.09)),
                          (u(2.8, 3.0), -0.45 * side, 0.09, 0.58, 0.8)])
+    if name == "toy":
+        n_toys = int(rng.integers(12, 37))
+        boxes = []
+        for _ in range(n_toys * 8):
+            if len(boxes) >= n_toys:
+                break
+            x = float(u(0.55, 2.95))
+            y = float(u(-0.55, 0.55))
+            hx = float(u(0.035, 0.095))
+            hy = float(u(0.035, 0.095))
+            top = float(u(0.025, 0.067))
+            if (x * x + y * y) ** 0.5 < 0.55:
+                continue
+            if ((x - 3.27) ** 2 + y * y) ** 0.5 < 0.55:
+                continue
+            boxes.append((x, y, hx, hy, top))
+        return np.array(boxes, dtype=np.float64) if boxes else np.empty((0, 5))
     raise ValueError(f"Unknown scene {name!r}, expected one of {SCENES}")
 
 
@@ -57,6 +71,8 @@ def sample_goal(name: str, rng: np.random.Generator) -> np.ndarray:
     if name in ("stairs", "mixed"):
         return np.array([u(3.3 if name == "stairs" else 3.95, 4.8),
                          u(-0.35, 0.35), u(-0.6, 0.6)])
+    if name == "toy":
+        return np.array([u(3.15, 3.45), u(-0.22, 0.22), u(-0.35, 0.35)])
     raise ValueError(f"Unknown scene {name!r}, expected one of {SCENES}")
 
 
@@ -74,7 +90,6 @@ def elevation(boxes: np.ndarray, xy: np.ndarray) -> np.ndarray:
 
 def model_for(name: str, seed: int, kp: float, kd: float) -> mujoco.MjModel:
     """Cached model, shared read-only. Create independent MjData per environment."""
-    # A fresh episode seed changes the flat target but never its geometry.
     return _compile(name, 0 if name == "flat" else seed, kp, kd)
 
 
