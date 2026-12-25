@@ -1,0 +1,136 @@
+# Pure LoNG 7-Terrain (flat, post, l_wall, u_wall, stairs, mixed, toy) + Universal Trot + T1-V2 Aligned DR
+[train]
+num_envs = 1024
+steps = 64
+iterations = 2000
+hidden = 512
+epochs = 5
+minibatches = 4
+lr = 0.0001
+initial_std = 0.23
+save_every = 50
+seed = 2026
+device = "cuda:0"
+threads = 1
+workers = 0
+
+[ppo]
+gamma = [0.95, 0.997]
+lam = [0.95, 0.97]
+clip = 0.2
+value_clip = 0.5
+entropy = 0.015
+reconstruction = 2.0
+risk_field = 0.25
+symmetry = 0.5
+max_grad_norm = 1.0
+target_kl = 0.03
+
+[robot]
+kp = 80.0
+kd = 4.0
+action_scale = [0.20, 0.28, 0.32]
+initial_phase = 0.05
+lift_bias_m = 0.0
+proprio_noise = 0.01
+goal_noise_m = 0.01
+clearance_m = 0.055
+contact_weight = 0.85
+clearance_weight = 0.45
+trot_support_reward = 0.35
+bound_support_penalty = 0.50
+pace_support_penalty = 0.40
+
+[phase]
+# Guaranteed diagonal-pair Trot clock on EVERY terrain (FL, FR, RL, RR)
+frequency_hz = 1.65
+duty = 0.60
+encode_duty = true
+offsets = [0.0, 0.5, 0.5, 0.0]
+hind_shift = 0.0
+right_shift = 0.0
+trim = [0.0, 0.0, 0.0, 0.0]
+transition = 0.04
+ramp_s = 0.12
+sync_gain = 0.0
+sync_limit = 0.01
+sync_window = 0.12
+
+[camera]
+# Aligned to T1-V2 QD1AMPCfg.depth
+width = 288
+height = 190
+xyz = [0.285, 0.0, -0.015]
+pos_noise_xyz = [0.01, 0.01, 0.01]
+pitch_deg_range = [3.0, 11.5]
+fov_x = 82.0
+fov_y = 58.0
+min_depth = 0.0
+max_depth = 2.0
+nominal_height = 0.40
+delay_range_s = [0.04, 0.12]
+delay_step_s = 0.02
+global_offset_noise = 0.02
+gaussian_noise_c_range = 0.05
+enable_edge_noise = true
+edge_gradient_threshold = 0.08
+edge_dilation_radius = 1
+edge_noise_probability = 0.85
+edge_noise_mode = "max_depth"
+enable_hole_noise = true
+hole_probability = 0.50
+hole_scale = 8
+hole_threshold = 0.58
+hole_temporal_speed = 0.10
+
+[domain_rand]
+# Aligned 1:1 with T1-V2 QD1AMPCfg.domain_rand
+friction_range = [0.5, 2.0]
+restitution_range = [0.0, 0.0]
+added_mass_range = [0.0, 3.0]
+link_mass_range = [0.8, 1.2]
+com_xyz_range = [-0.05, 0.05]
+push_interval_s = 5.0
+min_push_interval_s = 3.0
+max_push_vel_xy = 1.5
+stiffness_multiplier_range = [0.8, 1.2]
+damping_multiplier_range = [0.8, 1.2]
+motor_strength_range = [0.8, 1.2]
+action_latency_range = [0.0, 0.005]
+randomize_observation_delay = true
+joint_observation_delay_range = [0.002, 0.008]
+imu_observation_delay_range = [0.002, 0.008]
+observation_delay_step = 0.001
+
+[task]
+scene = "curriculum"
+scenes = ["flat", "post", "l_wall", "u_wall", "stairs", "mixed", "toy"]
+window = 64
+promote = 0.65
+demote = 0.20
+pos_tol_m = 0.50
+yaw_tol_rad = 0.10
+hold_s = 2.0
+
+[toy_special]
+# Active ONLY on scene == "toy" (never restricts flat/post/l_wall/u_wall/stairs/mixed)
+route_guard_enabled = true
+route_guard_weight = 0.12
+foothold_edt_shaping_weight = 0.35
+collision_event_penalty = 1.20
+light_touch_max_events = 2
+light_touch_max_peak_n = 60.0
+grid_resolution_m = 0.03
+grid_shape = [40, 30]
+grid_x_bounds_m = [-0.36, 0.84]
+grid_y_bounds_m = [-0.45, 0.45]
+decoder_edge_threshold_m = 0.015
+
+[isaac]
+physics = "newton_mjwarp"
+physics_hz = 400
+njmax = 400
+layout_seed = 2026
+camera_name = "tof_main"
+depth_mode = "axial"
+warmup = false
