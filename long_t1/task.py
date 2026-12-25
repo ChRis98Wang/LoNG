@@ -1,4 +1,4 @@
-"""T1 task coordinates, curriculum, and reward channels (stability, navigation)."""
+"""T1 task coordinates, 7-terrain curriculum, and reward channels with universal Trot gait."""
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -6,7 +6,7 @@ import numpy as np
 from .terrain import SCENES
 
 DT = 0.02
-BUDGET_S = dict(flat=8, post=14, l_wall=20, u_wall=30, stairs=20, mixed=28)
+BUDGET_S = dict(flat=8, post=14, l_wall=20, u_wall=30, stairs=20, mixed=28, toy=22)
 
 
 @dataclass
@@ -56,17 +56,31 @@ def lift_bias(swing, height):
 
 def reward(*, robot, distance, heading, speed, tilt, angular, force, slip, gap,
            phase, action, previous, older, gate, near, failed, standing):
-    """Dense gait/contact shaping and gated goal kernels. All weights are per second."""
+    """Dense gait/contact shaping, universal Trot constraint, and gated goal kernels."""
     desired = phase.stance.numpy()
-    match_error = np.abs((force > 5).astype(float) - desired).mean(1)
+    contacts = (force > 5).astype(float)
+    match_error = np.abs(contacts - desired).mean(1)
     target = robot["clearance_m"] * phase.swing.numpy()
-    # A minimum clearance allows extra lift above an obstacle.
     miss = np.maximum(target - gap, 0).clip(max=.10).mean(1)
     accel = np.square(action - 2 * previous + older).sum(1)
     size = np.square(action).sum(1)
+
+    moving = (1.0 - standing) * (speed > 0.08).astype(float)
+    diag_sync = 1.0 - 0.5 * (np.abs(contacts[:, 0] - contacts[:, 3]) + np.abs(contacts[:, 1] - contacts[:, 2]))
+    bound_or_pace = 0.5 * (
+        (1.0 - np.abs(contacts[:, 0] - contacts[:, 1])) * (1.0 - np.abs(contacts[:, 2] - contacts[:, 3]))
+        * np.abs(contacts[:, 0] - contacts[:, 2])
+        + (1.0 - np.abs(contacts[:, 0] - contacts[:, 2])) * (1.0 - np.abs(contacts[:, 1] - contacts[:, 3]))
+        * np.abs(contacts[:, 0] - contacts[:, 1])
+    )
+    trot_weight = float(robot.get("trot_support_weight", 0.35))
+    anti_bp_weight = float(robot.get("anti_bound_pace_weight", 0.45))
+
     stability = (1.0 - 3.0 * tilt - .045 * np.square(angular).sum(1)
                  - robot["contact_weight"] * match_error
                  - robot["clearance_weight"] * miss / .05
+                 + trot_weight * moving * diag_sync
+                 - anti_bp_weight * moving * bound_or_pace
                  - .6 * slip.mean(1) - .001 * np.maximum(force - 125, 0).sum(1)
                  - .01 * accel - .005 * size - 50 * failed)
 
