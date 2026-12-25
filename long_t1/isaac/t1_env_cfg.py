@@ -1,4 +1,4 @@
-"""Isaac Lab 3.0 manager-based workflow configuration for the QYRO T1."""
+"""Isaac Lab 3.0 manager-based workflow configuration for the QYRO T1 (Newton MJWarp only)."""
 
 from dataclasses import field
 
@@ -17,8 +17,6 @@ from isaaclab.sensors import ContactSensorCfg, RayCasterCameraCfg
 from isaaclab.utils import configclass
 from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
 from isaaclab_newton.sim.schemas import NewtonArticulationCfg
-from isaaclab_physx.physics import PhysxCfg
-from isaaclab_physx.sim.schemas import PhysxArticulationCfg
 
 from ..run import load_config
 from ..task import BUDGET_S
@@ -36,7 +34,6 @@ def t1_robot_cfg(kp: float, kd: float) -> ArticulationCfg:
             activate_contact_sensors=True,
             articulation_props=[
                 NewtonArticulationCfg(self_collision_enabled=False),
-                PhysxArticulationCfg(enabled_self_collisions=False),
             ],
         ),
         init_state=ArticulationCfg.InitialStateCfg(
@@ -96,7 +93,7 @@ def newton_physics(cuda: bool):
             ls_iterations=50,
             cone="elliptic",
             use_mujoco_contacts=True,
-            njmax=200,
+            njmax=400,
         ),
     )
 
@@ -200,14 +197,11 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
         hz = lab["physics_hz"]
         if hz not in (200, 400, 500, 1000):
             raise ValueError("Supported simulation frequencies: 200, 400, 500, 1000 Hz")
+        if lab["physics"] != "newton_mjwarp":
+            raise ValueError(f"PhysX is disabled; only newton_mjwarp is allowed (got {lab['physics']!r})")
         self.sim.dt = 1.0 / hz
         self.decimation = self.sim.render_interval = hz // 50
-        if lab["physics"] == "newton_mjwarp":
-            self.sim.physics = newton_physics(self.sim.device.startswith("cuda"))
-        elif lab["physics"] == "isaacsim_physx":
-            self.sim.physics = PhysxCfg()
-        else:
-            raise ValueError(f"unknown physics {lab['physics']}")
+        self.sim.physics = newton_physics(self.sim.device.startswith("cuda"))
         self.episode_length_s = (
             max(BUDGET_S.values()) if task["scene"] == "curriculum" else BUDGET_S[task["scene"]]
         )
