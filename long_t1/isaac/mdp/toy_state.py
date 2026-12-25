@@ -45,13 +45,16 @@ class T1ToyState(T1State):
         self._toy_rng = np.random.default_rng(int(getattr(env.cfg, "seed", 2026)))
 
         self.camera = V25TensorToF(
-            cfg=self.camera_cfg,
+            cfg=env.cfg.settings,
             num_envs=n,
             device=str(dev),
             v25_cfg=self.v25_cfg,
             layout_seed=int(getattr(env.cfg, "layout_seed", 2026)),
             progressive_dr=self.toy_curriculum.progressive_dr,
         )
+        if not self.corrupt:
+            self.camera.drop = self.camera.noise = 0.0
+        self.camera.rng.manual_seed(int(getattr(env.cfg, "seed", 2026)) + 1)
 
         self.toy_collision_events = torch.zeros(n, dtype=torch.int32, device=dev)
         self.toy_peak_force_n = torch.zeros(n, dtype=torch.float32, device=dev)
