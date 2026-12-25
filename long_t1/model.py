@@ -1,4 +1,4 @@
-"""Recurrent actor, asymmetric critics and privileged terrain reconstruction."""
+"""Recurrent actor, asymmetric critics, privileged terrain reconstruction, and 2D Risk Field."""
 
 from typing import NamedTuple
 
@@ -143,6 +143,69 @@ class Decoder(nn.Module):
         return self.memory(y).unflatten(-1, (27, 20)) + skip
 
 
+class RiskFieldHead(nn.Module):
+    """Proprio+ToF-only 2D foothold risk field head + detached 12D -> 12D zero-init Actor residual."""
+
+    def __init__(self, hidden: int, channels: int, residual_scale: float = 0.15):
+        super().__init__()
+        self.residual_scale = float(residual_scale)
+        self.memory = nn.Linear(hidden, 27 * 20)
+        self.shallow = nn.Conv2d(channels, 1, 1)
+        self.residual = nn.Linear(12, 12)
+        nn.init.zeros_(self.residual.weight)
+        nn.init.zeros_(self.residual.bias)
+        self.register_buffer(
+            "nominal_grid_uv",
+            torch.tensor(
+                [
+                    [0.533, 0.481],
+                    [-0.533, 0.481],
+                    [0.533, -0.704],
+                    [-0.533, -0.704],
+                ],
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
+
+    def predict_logits(self, y: Tensor, mid: Tensor) -> Tensor:
+        skip = F.interpolate(self.shallow(mid), (40, 30), mode="bilinear", align_corners=False)
+        skip = skip[:, 0, :27, 5:25].unflatten(0, y.shape[:2])
+        return self.memory(y).unflatten(-1, (27, 20)) + skip
+
+    def forward(self, y: Tensor, mid: Tensor) -> tuple[Tensor, Tensor]:
+        logits = self.predict_logits(y, mid)
+        t_dim, b_dim = logits.shape[:2]
+        n_flat = t_dim * b_dim
+        prob = torch.sigmoid(logits).detach().reshape(n_flat, 1, 27, 20)
+        p_front = F.max_pool2d(prob, kernel_size=(3, 3), stride=1, padding=(1, 1))
+        p_rear = F.max_pool2d(prob, kernel_size=(5, 3), stride=1, padding=(2, 1))
+
+        inv_2res = 1.0 / (2.0 * 0.03)
+        gx_f = (F.pad(p_front, (0, 0, 0, 1), mode="replicate")[..., 1:, :]
+                - F.pad(p_front, (0, 0, 1, 0), mode="replicate")[..., :-1, :]) * inv_2res
+        gy_f = (F.pad(p_front, (0, 1, 0, 0), mode="replicate")[..., :, 1:]
+                - F.pad(p_front, (1, 0, 0, 0), mode="replicate")[..., :, :-1]) * inv_2res
+        gx_r = (F.pad(p_rear, (0, 0, 0, 1), mode="replicate")[..., 1:, :]
+                - F.pad(p_rear, (0, 0, 1, 0), mode="replicate")[..., :-1, :]) * inv_2res
+        gy_r = (F.pad(p_rear, (0, 1, 0, 0), mode="replicate")[..., :, 1:]
+                - F.pad(p_rear, (1, 0, 0, 0), mode="replicate")[..., :, :-1]) * inv_2res
+
+        grid = self.nominal_grid_uv.to(device=prob.device, dtype=prob.dtype)
+        grid = grid.unsqueeze(0).expand(n_flat, 4, 2).unsqueeze(2)
+        stack_f = torch.cat((p_front, gx_f, gy_f), dim=1)
+        stack_r = torch.cat((p_rear, gx_r, gy_r), dim=1)
+        samp_f = F.grid_sample(
+            stack_f, grid[:, :2], mode="bilinear", padding_mode="border", align_corners=True
+        ).squeeze(-1).transpose(1, 2)
+        samp_r = F.grid_sample(
+            stack_r, grid[:, 2:], mode="bilinear", padding_mode="border", align_corners=True
+        ).squeeze(-1).transpose(1, 2)
+        feat12 = torch.cat((samp_f, samp_r), dim=1).reshape(t_dim, b_dim, 12)
+        delta_action = self.residual_scale * self.residual(feat12)
+        return logits, delta_action
+
+
 class Output(NamedTuple):
     mean: Tensor
     dist: Independent
@@ -153,7 +216,8 @@ class Output(NamedTuple):
 class LoNG(nn.Module):
     """State layout: actor, mirrored actor, stability and navigation (h,c pairs)."""
 
-    def __init__(self, hidden: int = 512, initial_std: float = 1.0):
+    def __init__(self, hidden: int = 512, initial_std: float = 1.0,
+                 use_risk_field: bool = True, risk_residual_scale: float = 0.15):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
@@ -161,11 +225,15 @@ class LoNG(nn.Module):
         self.encoder = GridEncoder(2, hidden // 2)
         self.cell = SRUCell(hidden // 2 + 47 + 5 + 8 + 2, hidden)
         self.policy_head = head([hidden, hidden, hidden // 2, hidden // 4, 12])
-        # Keep the initial deterministic target close to the known standing pose.
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.02)
         nn.init.zeros_(self.policy_head[-1].bias)
         self.log_std = nn.Parameter(torch.full((12,), float(initial_std)).log())
         self.decoder = Decoder(hidden, self.encoder.mid_channels)
+        self.risk_field = (
+            RiskFieldHead(hidden, self.encoder.mid_channels, residual_scale=risk_residual_scale)
+            if use_risk_field else None
+        )
+        self._seq_risk_logits: Tensor | None = None
         self.stability = Critic(hidden, navigation=False)
         self.navigation = Critic(hidden, navigation=True)
 
@@ -176,12 +244,17 @@ class LoNG(nn.Module):
         emb, mid = self.encoder(obs["grid"])
         seq = torch.cat((obs["proprio"], obs["goal"], obs["phase"], obs["timing"], emb), -1)
         y, state = unroll(self.cell, seq.unflatten(0, done.shape), state, done)
-        return self.policy_head(y), state, y, mid
+        mean = self.policy_head(y)
+        risk_logits = None
+        if self.risk_field is not None:
+            risk_logits, delta_action = self.risk_field(y, mid)
+            mean = mean + delta_action
+        return mean, state, y, mid, risk_logits
 
     def act(self, obs, state):
         """Deterministic deployment. Only the first two state rows are needed and returned."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, new, _, _ = self._actor(obs, state[:2], done)
+        mean, new, _, _, _ = self._actor(obs, state[:2], done)
         return mean[0], new
 
     def _critics(self, obs, state, done):
@@ -200,16 +273,17 @@ class LoNG(nn.Module):
     def forward(self, obs, state):
         """Collect one transition. Caller masks state on reset after bootstrapping."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, policy_state, _, _ = self._actor(obs, state[:2], done)
-        _, mirror_state, _, _ = self._actor(mirror_obs(obs), state[2:4], done)
+        mean, policy_state, _, _, _ = self._actor(obs, state[:2], done)
+        _, mirror_state, _, _, _ = self._actor(mirror_obs(obs), state[2:4], done)
         values, critic_state = self._critics(obs, state, done)
         return self._output(mean[0], values[0], torch.cat((policy_state, mirror_state, critic_state)))
 
     def sequence(self, obs, state, done):
         """Batch spatial encoders over time and environments, unroll only the cells."""
         flat = {k: v.flatten(0, 1) for k, v in obs.items()}
-        mean, policy_state, y, mid = self._actor(flat, state[:2], done)
-        reflected, mirror_state, _, _ = self._actor(mirror_obs(flat), state[2:4], done)
+        mean, policy_state, y, mid, risk_logits = self._actor(flat, state[:2], done)
+        self._seq_risk_logits = risk_logits
+        reflected, mirror_state, _, _, _ = self._actor(mirror_obs(flat), state[2:4], done)
         values, critic_state = self._critics(flat, state, done)
         out = self._output(mean, values, torch.cat((policy_state, mirror_state, critic_state)))
         return out, self.decoder(y, mid), reflected
