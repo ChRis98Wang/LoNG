@@ -1,4 +1,4 @@
-"""Horizon-split PPO. The last channel always orders stability before navigation."""
+"""Horizon-split PPO with wired 2D Risk Field auxiliary loss and grad-norm logging."""
 
 from dataclasses import dataclass
 
@@ -21,6 +21,8 @@ class PPOConfig:
     symmetry: float = 0.5
     max_grad_norm: float = 1.0
     target_kl: float = 0.03
+    risk_field: float = 0.25
+    risk_edge_threshold_m: float = 0.015
 
 
 @torch.no_grad()
@@ -61,13 +63,23 @@ def terrain_loss(predicted, terrain):
     return error
 
 
+def risk_field_loss(logits, terrain, edge_threshold_m: float = 0.015):
+    """Soft 2D foothold risk supervision on LoNG's 27x20 local terrain crop."""
+    target = terrain[..., 0, :27, 5:25]
+    t_dim, b_dim = target.shape[:2]
+    core = (target > edge_threshold_m).to(logits.dtype).reshape(t_dim * b_dim, 1, 27, 20)
+    ring1 = F.max_pool2d(core, kernel_size=3, stride=1, padding=1)
+    ring2 = F.max_pool2d(ring1, kernel_size=3, stride=1, padding=1)
+    soft = torch.maximum(core, torch.maximum(0.55 * ring1, 0.20 * ring2)).reshape(t_dim, b_dim, 27, 20)
+    loss = F.binary_cross_entropy_with_logits(logits, soft)
+    with torch.no_grad():
+        brier = (torch.sigmoid(logits) - soft).square().mean()
+    return loss, brier
+
+
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
            terminated, truncated, cfg=PPOConfig()):
-    """Use whole environments as minibatch units, never shuffled time steps.
-
-    Inputs are detached rollout data in [time, env, ...] order except the initial
-    recurrent state [8, env, hidden]. Raw policy samples must precede actuator clipping.
-    """
+    """Use whole environments as minibatch units, never shuffled time steps."""
     if cfg.epochs < 1 or cfg.minibatches < 1:
         raise ValueError("epochs and minibatches must be positive")
     if logp.shape != terminated.shape or actions.shape != (*logp.shape, 12):
@@ -75,7 +87,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
     adv, returns = gae(rewards, values, next_values, terminated, truncated, cfg)
     done = terminated | truncated
     n = actions.size(1)
-    groups = {key: [] for key in ("actor", "decoder", "stability", "navigation")}
+    groups = {key: [] for key in ("actor", "decoder", "risk_field", "stability", "navigation")}
     for name, p in m.named_parameters():
         prefix = name.split(".", 1)[0]
         groups[prefix if prefix in groups else "actor"].append(p)
@@ -93,7 +105,6 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             new_logp = out.dist.log_prob(actions[:, ids])
             logratio = new_logp - logp[:, ids]
             ratio = logratio.exp()
-            # Reject extra passes after the policy moves too far from this rollout.
             kl = (ratio.detach() - 1 - logratio.detach()).mean()
             if not torch.isfinite(kl):
                 raise FloatingPointError("non-finite PPO ratio")
@@ -108,20 +119,38 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             rec = terrain_loss(prediction, batch["terrain"])
             sym = F.mse_loss(mirrored, mirror_action(out.mean.detach()))
             entropy = out.dist.entropy().mean()
+            risk_logits = getattr(m, "_seq_risk_logits", None)
+            if cfg.risk_field > 0.0 and risk_logits is not None:
+                rf_loss, rf_brier = risk_field_loss(
+                    risk_logits, batch["terrain"], edge_threshold_m=cfg.risk_edge_threshold_m
+                )
+            else:
+                rf_loss = rec.new_zeros(())
+                rf_brier = rec.new_zeros(())
             loss = (policy.sum() + value.sum() - cfg.entropy * entropy
-                    + cfg.reconstruction * rec + cfg.symmetry * sym)
+                    + cfg.reconstruction * rec + cfg.symmetry * sym
+                    + cfg.risk_field * rf_loss)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            risk_grads = [p.grad.detach() for p in groups["risk_field"] if p.grad is not None]
+            if risk_grads:
+                rf_grad_norm = torch.linalg.vector_norm(
+                    torch.stack([torch.linalg.vector_norm(g) for g in risk_grads])
+                )
+            else:
+                rf_grad_norm = rec.new_zeros(())
             for params in groups.values():
-                torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
+                if params:
+                    torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             optimizer.step()
             with torch.no_grad():
                 clip_fraction = ((ratio - 1).abs() > cfg.clip).float().mean()
                 totals.append(torch.stack((loss, *policy, *value, rec, sym, entropy,
-                                           kl, clip_fraction)))
+                                           kl, clip_fraction, rf_loss.detach(), rf_brier, rf_grad_norm)))
         if stop:
             break
     keys = ("loss", "policy_stab", "policy_nav", "value_stab", "value_nav",
-            "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction")
+            "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction",
+            "risk_field_loss", "risk_field_brier", "risk_head_grad_norm")
     return dict(zip(keys, torch.stack(totals).mean(0).tolist()), optimizer_steps=len(totals), kl_stop=stop)
