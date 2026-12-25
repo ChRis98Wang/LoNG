@@ -1,4 +1,4 @@
-"""Gymnasium registration & launcher for LoNG-Toy-T1-v0."""
+"""Gymnasium registration & Newton MJWarp launcher for LoNG-Toy-T1-v0."""
 
 from __future__ import annotations
 
@@ -21,26 +21,36 @@ if find_spec("gymnasium") is not None:
 
 
 def make_toy_env_cfg(settings: dict[str, Any], seed: int) -> Any:
-    from .toy_env_cfg import T1ToyEnvCfg
+    import isaaclab.sim as sim_utils
 
-    cfg = T1ToyEnvCfg()
-    cfg.seed = int(seed)
-    cfg.sim.device = settings.get("train", {}).get("device", "cuda:0")
-    cfg.scene.num_envs = int(settings.get("train", {}).get("num_envs", 1024))
-    cfg.scene_name = settings.get("scene", {}).get("name", "curriculum")
-    cfg.layout_seed = int(settings.get("scene", {}).get("layout_seed", seed))
-    cfg.toy_start_level = int(settings.get("curriculum", {}).get("start_level", 0))
-    cfg.progressive_dr = bool(settings.get("domain_randomization", {}).get("progressive_dr", True))
-    cfg.terminate_on_toy_contact = bool(settings.get("reward", {}).get("terminate_on_toy_contact", False))
-    cfg.route_guard_enabled = bool(settings.get("reward", {}).get("route_guard_enabled", True))
-    grid_cfg = settings.get("grid", {})
-    cfg.grid_resolution_m = float(grid_cfg.get("resolution_m", 0.03))
-    cfg.grid_x_bounds_m = tuple(float(v) for v in grid_cfg.get("x_bounds_m", (-0.36, 0.84)))
-    cfg.grid_y_bounds_m = tuple(float(v) for v in grid_cfg.get("y_bounds_m", (-0.45, 0.45)))
-    dec_cfg = settings.get("decoder", {})
-    cfg.decoder_edge_threshold_m = float(dec_cfg.get("edge_threshold_m", 0.015))
-    cfg.decoder_hazard_threshold_m = float(dec_cfg.get("hazard_threshold_m", 0.030))
-    return cfg
+    from .toy_env_cfg import T1ToyEnvCfg, T1ToySceneCfg
+
+    train = settings.get("train", {})
+    toy = settings.get("toy", settings)
+    device = str(train.get("device", "cuda:0"))
+    num_envs = int(train.get("num_envs", 128))
+    scene_name = str(toy.get("scene", {}).get("name", "curriculum"))
+    layout_seed = int(toy.get("scene", {}).get("layout_seed", seed))
+    grid_cfg = toy.get("grid", {})
+    dec_cfg = toy.get("decoder", {})
+
+    return T1ToyEnvCfg(
+        settings=settings,
+        seed=int(seed),
+        sim=sim_utils.SimulationCfg(device=device),
+        scene=T1ToySceneCfg(num_envs=num_envs, env_spacing=200.0, replicate_physics=True),
+        scene_name=scene_name,
+        layout_seed=layout_seed,
+        toy_start_level=int(toy.get("curriculum", {}).get("start_level", 0)),
+        progressive_dr=bool(toy.get("domain_randomization", {}).get("progressive_dr", True)),
+        terminate_on_toy_contact=bool(toy.get("reward", {}).get("terminate_on_toy_contact", False)),
+        route_guard_enabled=bool(toy.get("reward", {}).get("route_guard_enabled", True)),
+        grid_resolution_m=float(grid_cfg.get("resolution_m", 0.03)),
+        grid_x_bounds_m=tuple(float(v) for v in grid_cfg.get("x_bounds_m", (-0.36, 0.84))),
+        grid_y_bounds_m=tuple(float(v) for v in grid_cfg.get("y_bounds_m", (-0.45, 0.45))),
+        decoder_edge_threshold_m=float(dec_cfg.get("edge_threshold_m", 0.015)),
+        decoder_hazard_threshold_m=float(dec_cfg.get("hazard_threshold_m", 0.030)),
+    )
 
 
 @contextmanager
