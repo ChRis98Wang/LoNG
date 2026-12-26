@@ -2,6 +2,7 @@
 
 import torch
 
+from ..placement_tracking import TRACK_KEYS
 from ..task import DT
 from .state import indices, task_state
 
@@ -28,6 +29,8 @@ def episode_records(state, ids):
         t = state.signals
         drift = (state.odom.pose[ids, :2] - state.pos[ids, :2]).norm(dim=-1)
         fields = (t.events[ids], t.peak[ids], t.reached[ids], t.clean[ids], state.settled[ids], drift)
+    if getattr(state, "placement", None) is not None:
+        fields += state.placement.totals()[ids].unbind(-1)
     summary = torch.stack(
         (
             ids,
@@ -47,24 +50,26 @@ def episode_records(state, ids):
     for i, j, ok, bad, cap, ticks, d, yaw, slip, mae, tilt, peak, *toy in summary.tolist():
         name = state.scenes[int(j)]
         rows.append(
-            dict(
-                env=int(i),
-                scene=name,
-                reason="failure" if bad else ("success" if ok else "timeout"),
-                captured=bool(cap),
-                duration_s=ticks * DT,
-                distance_m=d,
-                yaw_error_rad=yaw,
-                slip_m_s=slip / ticks,
-                phase_mae=mae / ticks,
-                tilt=tilt / ticks,
-                peak_sampled_n=peak,
-                warmup=state.warmup,
-            )
+            {
+                "env": int(i),
+                "scene": name,
+                "reason": "failure" if bad else ("success" if ok else "timeout"),
+                "captured": bool(cap),
+                "duration_s": ticks * DT,
+                "distance_m": d,
+                "yaw_error_rad": yaw,
+                "slip_m_s": slip / ticks,
+                "phase_mae": mae / ticks,
+                "tilt": tilt / ticks,
+                "peak_sampled_n": peak,
+                "warmup": state.warmup,
+            }
         )
         settled, clean = False, False
         if toy:
-            events, force, reached, clean, settled, drift = toy
+            events, force, reached, clean, settled, drift, *counts = toy
+            if counts:
+                rows[-1].update(zip(TRACK_KEYS, counts, strict=True))
             rows[-1]["odom_error_m"] = drift
             if name.startswith("toy"):
                 rows[-1].update(

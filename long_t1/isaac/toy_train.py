@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import torch
 import yaml
@@ -16,6 +17,7 @@ except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
 from .. import train as long_train
+from ..placement import METHODS, SCHEMA
 from ..ppo import PPOConfig
 from ..run import RISK_SCHEMA, load_config, make_model, setup
 from . import toy_register
@@ -109,12 +111,24 @@ def build_ppo_config(cfg: dict[str, Any]) -> PPOConfig:
     return PPOConfig(**filtered)
 
 
+def configure_placement(cfg, method, resuming=False):
+    """Lock method identity on resume, including equal-shaped probability/clearance heads."""
+    saved = cfg.get("placement", {}).get("method")
+    if resuming and method is not None and method != saved:
+        raise ValueError("Cannot change foothold method on resume")
+    if not resuming and method is not None:
+        cfg["placement"] = {"method": method, "schema": SCHEMA}
+        cfg["ppo"].update(risk_field=0.0, placement_weight=0.5)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Train LoNG-Toy-T1-v0 on Newton MJWarp with wired 2D Risk Field"
+        description="Train LoNG-Toy-T1-v0 with a placement head or the original Risk Field"
     )
     parser.add_argument("--config", type=Path, default=Path("configs/toy_isaac.yaml"))
-    parser.add_argument("--out", type=Path, default=Path("runs/long_risk_gpu2"))
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--foothold-method", choices=METHODS,
+                        help="Choose one toy placement head. Omit to keep the original Risk baseline.")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--scene", type=str)
     parser.add_argument("--seed", type=int, default=None)
@@ -131,6 +145,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
 
+    if args.out is None:
+        if args.resume:
+            args.out = args.resume.parent
+        elif args.foothold_method:
+            args.out = Path("runs/placements") / args.foothold_method
+        else:
+            args.out = Path("runs/long_risk_gpu2")
     latest = args.out / "latest.pt"
     if latest.exists() and (args.resume is None or latest.resolve() != args.resume.resolve()):
         raise FileExistsError(f"Refusing to overwrite {latest}. Choose --resume or a new --out.")
@@ -145,6 +166,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         raw_settings = load_settings(args.config)
         cfg = build_long_cfg_from_toy_yaml(raw_settings)
+    configure_placement(cfg, args.foothold_method, ckpt is not None)
+    if "placement" in cfg and args.risk_weight is not None:
+        parser.error("--risk-weight is for the original Risk baseline only")
     cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"
 
     cfg["actor_schema"] = "t1-odo-z-v1"

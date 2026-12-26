@@ -224,6 +224,10 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                     metrics[key]=sum(values)/len(values)
             if any("toy_peak_n" in r for r in records):
                 metrics["toy_peak_n"]=max(r.get("toy_peak_n",0) for r in records)
+            if "placement" in cfg:
+                from .isaac.placement_summary import aggregate
+
+                metrics.update(aggregate(records))
             for record in records:
                 write_json(out / "episodes.jsonl", dict(iteration=it, **record), append=True)
         print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)

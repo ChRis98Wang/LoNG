@@ -16,8 +16,8 @@ from ..run import (
 )
 from ..terrain import SCENES
 from .launcher import launch
-from .toy_world import TOY_SCENES
 from .toy_register import launch_toy
+from .toy_world import TOY_SCENES
 
 
 def evaluation_ticks(cfg, iteration, mode):
@@ -68,13 +68,17 @@ def evaluate(
     setup(device, 1, seed)
     model = make_model(cfg, device).eval()
     model.load_state_dict(data["model"])
+    iteration = data["iteration"]
+    # Release training-only optimizer moments and duplicate model tensors before
+    # constructing the simulator and the static geometry maps.
+    del data
     rows = {}
     launcher = launch_toy if "toy" in cfg else launch
     with launcher(cfg, seed) as env:
         if "toy" in cfg:
             camera = env.command_manager.get_term("goal").state.camera
             # The first reset samples DR once for the whole evaluation episode.
-            camera.total_steps = evaluation_ticks(cfg, data["iteration"], dr_mode)
+            camera.total_steps = evaluation_ticks(cfg, iteration, dr_mode)
             cfg["isaac"]["evaluation_camera_ticks"] = camera.total_steps
         obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
@@ -115,22 +119,27 @@ def evaluate(
     ):
         if key in results[0]:
             summary[key] = sum(r[key] for r in results) / episodes
+    if "placement" in cfg:
+        from .placement_summary import aggregate
+
+        summary.update(aggregate(results))
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)
         write_json(
             path,
-            dict(
-                iteration=data["iteration"],
-                seed=seed,
-                scene=scene,
-                isaac=cfg["isaac"],
-                camera=cfg["camera"],
-                phase=cfg["phase"],
-                summary=summary,
-                initial_phase=cfg["robot"]["initial_phase"],
-                episodes=results,
-            ),
+            {
+                "iteration": iteration,
+                "placement": cfg.get("placement"),
+                "seed": seed,
+                "scene": scene,
+                "isaac": cfg["isaac"],
+                "camera": cfg["camera"],
+                "phase": cfg["phase"],
+                "summary": summary,
+                "initial_phase": cfg["robot"]["initial_phase"],
+                "episodes": results,
+            },
         )
     return summary
 

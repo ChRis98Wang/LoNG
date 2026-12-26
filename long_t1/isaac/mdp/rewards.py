@@ -35,6 +35,8 @@ def _rates(env):
         if s.experimental:
             s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - s.signals.step_pen / env.step_dt
             s.rates[:, 1] += (s.signals.bonus + s.signals.route) / env.step_dt
+            if getattr(s, "placement", None) is not None:
+                s.rates[:, 0] += s.placement.reward / env.step_dt
     return s.rates
 
 

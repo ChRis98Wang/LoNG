@@ -1,6 +1,27 @@
 # LoNG · QYRO T1 四足自主导航
 
-## 本分支的训练入口 · LoNG-Toy-T1-v0
+## 玩具间精准落足 · 四种方案
+
+[训练命令、技术方案、2 cm 落足指标和留出地图评估](docs/TOY_PLACEMENT.md)
+
+| 方法 | 预测目标 |
+|---|---|
+| `probability` | 每足 25 个候选的足印相交概率 |
+| `clearance` | 候选足印到玩具的有符号水平净距 |
+| `swing` | 落地风险和含 7 个摆腿采样点的路径风险 |
+| `direct` | 每足连续二维偏移和有效性 |
+
+以下命令使用同一个分支，按可见卡数自动分配四个独立训练进程。每个方法保存各自的日志和检查点。先激活装有 CUDA 版 PyTorch 的 Python 3.12 环境。
+
+```bash
+python -m pip install -e '.[lab,test]'
+python scripts/train_placements.py --gpus 0,1 --dry-run
+python scripts/train_placements.py --gpus 0,1 --envs 128 --minibatches 4 --iterations 2000
+```
+
+单独跑其中一种时，使用 `python -m long_t1.isaac.toy_train --foothold-method swing --device cuda:0 --num-envs 128 --minibatches 4 --out runs/swing`。保持头部单 ToF、腿轮里程计和 50 Hz 策略。仿真足心、玩具位置和接触力只用于训练及评估。几何相交概率尚未校准为真实碰撞概率。
+
+## 原始 Risk 基线 · LoNG-Toy-T1-v0
 
 使用 Python 3.12、Isaac Lab 3.1、Newton 1.9 和 MJWarp 4.1。环境注册到官方 `ManagerBasedRLEnv`。下文旧版导航基线使用独立入口，不能替代本分支的训练命令。
 

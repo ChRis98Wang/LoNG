@@ -24,8 +24,11 @@ class PPOConfig:
     target_kl: float = 0.03
     risk_field: float = 0.25
     risk_edge_threshold_m: float = 0.015
+    placement_weight: float = 0.5
 
     def __post_init__(self):
+        if not isfinite(self.placement_weight) or self.placement_weight <= 0:
+            raise ValueError("placement_weight must be positive and finite")
         if not isfinite(self.risk_field) or self.risk_field < 0:
             raise ValueError("risk weight must be finite and nonnegative")
 
@@ -93,15 +96,20 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
     risk = getattr(m, "risk_field", None)
     if risk is not None and risk.enabled != (cfg.risk_field > 0):
         raise ValueError("Set the same risk weight in make_model and PPO before collecting rollout actions")
+    placement = getattr(m, "placement", None)
+    if placement is not None and (cfg.risk_field != 0 or "placement_labels" not in obs):
+        raise ValueError("Placement requires its training labels and the old risk field disabled")
     adv, returns = gae(rewards, values, next_values, terminated, truncated, cfg)
     done = terminated | truncated
     n = actions.size(1)
-    groups = {key: [] for key in ("actor", "decoder", "risk_field", "stability", "navigation")}
+    groups = {key: [] for key in ("actor", "decoder", "risk_field", "placement", "stability", "navigation")}
     for name, p in m.named_parameters():
         prefix = name.split(".", 1)[0]
         groups[prefix if prefix in groups else "actor"].append(p)
 
     totals = []
+    counts = []
+    diagnostics = {}
     stop = False
     for _ in range(cfg.epochs):
         order = torch.randperm(n, device=actions.device)
@@ -141,6 +149,10 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                     + cfg.reconstruction * rec + cfg.symmetry * sym
                     + cfg.risk_field * rf_loss)
 
+            if placement is not None:
+                aux, diagnostics = placement.auxiliary_loss(m._seq_placement, batch["placement_labels"])
+                loss = loss + cfg.placement_weight * aux
+                diagnostics["placement_loss"] = aux.detach()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             risk_grads = [p.grad.detach() for p in groups["risk_field"] if p.grad is not None]
@@ -150,17 +162,40 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 )
             else:
                 rf_grad_norm = rec.new_zeros(())
+            if placement is not None:
+                diagnostics["placement_head_grad"] = placement.predict.weight.grad.detach().norm()
+                diagnostics["placement_action_grad"] = placement.adjust.grad.detach().norm()
             for params in groups.values():
                 if params:
                     torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             optimizer.step()
             with torch.no_grad():
                 clip_fraction = ((ratio - 1).abs() > cfg.clip).float().mean()
+                counts.append(ids.numel())
                 totals.append(torch.stack((loss, *policy, *value, rec, sym, entropy,
-                                           kl, clip_fraction, rf_loss.detach(), rf_brier, rf_grad_norm)))
+                                           kl, clip_fraction, rf_loss.detach(), rf_brier, rf_grad_norm,
+                                           *diagnostics.values())))
         if stop:
             break
     keys = ("loss", "policy_stab", "policy_nav", "value_stab", "value_nav",
             "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction",
             "risk_field_loss", "risk_field_brier", "risk_head_grad_norm")
-    return dict(zip(keys, torch.stack(totals).mean(0).tolist()), optimizer_steps=len(totals), kl_stop=stop)
+    pooled = torch.stack(totals)
+    metrics = dict(zip((*keys, *diagnostics), pooled.mean(0).tolist(), strict=True),
+                   optimizer_steps=len(totals), kl_stop=stop)
+    if placement is not None:
+        # Pool numerators and denominators separately. An abstention must not
+        # appear as a zero-error choice, even when a whole batch abstains.
+        weights = pooled.new_tensor(counts)
+        means = (pooled[:, len(keys):] * weights[:, None]).sum(0) / weights.sum()
+        metrics.update(zip(diagnostics, means.tolist(), strict=True))
+        for key, coverage in (
+            ("placement_choice_error_mm", "placement_matched"),
+            ("placement_selected_risk", "placement_accept"),
+            ("placement_false_safe", "placement_danger_fraction"),
+        ):
+            if key in metrics and metrics[coverage] > 0:
+                metrics[key] /= metrics[coverage]
+            else:
+                metrics.pop(key, None)
+    return metrics

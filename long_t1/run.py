@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from .model import LoNG
+from .placement import SCHEMA
 
 PHASE_ARGS = ("frequency_hz", "duty", "hind_shift", "right_shift", "sync_gain")
 RISK_SCHEMA = "occupancy-v2"
@@ -65,7 +66,18 @@ def setup(device, threads, seed):
 
 def make_model(cfg, device):
     train = cfg["train"]
-    model = LoNG(hidden=train["hidden"], initial_std=train["initial_std"], use_risk_field="toy" in cfg)
+    placement = cfg.get("placement")
+    if placement is not None:
+        if "toy" not in cfg or placement.get("schema") != SCHEMA or cfg["ppo"].get("risk_field") != 0:
+            raise ValueError("Incompatible placement checkpoint or competing Risk Field")
+        if not cfg["phase"]["encode_duty"] and cfg["phase"]["duty"] != 0.6:
+            raise ValueError("Non-default duty requires encoded gait phase")
+    model = LoNG(
+        hidden=train["hidden"], initial_std=train["initial_std"],
+        use_risk_field="toy" in cfg and placement is None,
+        placement_method=placement["method"] if placement is not None else None,
+        action_scale=cfg.get("robot", {}).get("action_scale", (0.20, 0.28, 0.32)),
+    )
     if model.risk_field is not None:
         schema = cfg.get("risk_schema")
         if schema not in (None, RISK_SCHEMA):
@@ -88,8 +100,8 @@ def on_device(obs, device):
 
 def save(path, cfg, iteration, model, optimizer, curriculum):
     temp = path.with_suffix(".tmp")
-    torch.save(dict(config=cfg, iteration=iteration, model=model.state_dict(),
-                    optimizer=optimizer.state_dict(), curriculum=asdict(curriculum)), temp)
+    torch.save({"config": cfg, "iteration": iteration, "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(), "curriculum": asdict(curriculum)}, temp)
     os.replace(temp, path)
 
 

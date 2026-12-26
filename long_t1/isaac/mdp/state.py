@@ -6,16 +6,15 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.utils.math import matrix_from_quat
 
+from ...odometry import LegOdometry, rotation
 from ...phase import PhaseClock, PhaseConfig
 from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
-from ...odometry import LegOdometry, rotation
-from ..foothold import HeightIndex, ToySignals
-from ..frames import HeadToF
-from ..task import sample_goals
 from ..camera import validate_mount
 from ..env import rotate
-from ..task import DT, goal_features, ground_clearance, terrain_targets
+from ..foothold import HeightIndex, ToySignals
+from ..frames import HeadToF
+from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
 from ..world import FEET, WHEELS, courses, specification
 
@@ -67,8 +66,17 @@ class T1State:
         validate_mount(self.scene.env_prim_paths[0], settings["camera"])
         self.experimental = "toy_special" in settings or "toy" in settings
         self.risk = "toy" in settings
+        self.placement = None
         self.hazard_target = self.risk and settings["ppo"].get("risk_field", 0.25) > 0
         offsets, boxes = self.courses(settings)
+        if "placement" in settings:
+            from ...placement import Lattice
+            from ..placement_labels import PlacementLabels
+            from ..placement_tracking import PlacementTracker
+
+            self.lattice = Lattice().to(self.device)
+            self.labeler = PlacementLabels(boxes, self.device, settings["placement"]["method"])
+            self.placement = PlacementTracker(self.num_envs, self.device)
         self.offsets = offsets.to(self.device)
         self._courses = boxes.to(self.device)
         self._robot = self.scene["robot"]
@@ -267,6 +275,17 @@ class T1State:
         targets = terrain_targets(
             self.boxes, pos, yaw, feet, self.h0, lookup=self.lookup if self.experimental else None
         )
+        if self.placement is not None:
+            candidates = self.lattice(noisy, actor_goal)
+            labels = self.labeler(self.levels, pos, yaw, feet, candidates)
+            extra["placement_labels"] = labels
+            index, self.placement_valid = self.lattice.reference_index(labels)
+            # Store lane XY before the body moves. No label enters the actor.
+            ref = candidates.gather(2, index[..., None, None].expand(-1, -1, 1, 2)).squeeze(2)
+            dx, dy = ref.unbind(-1)
+            self.placement_target = pos[:, None, :2] + torch.stack(
+                (c[:, None] * dx - s[:, None] * dy, s[:, None] * dx + c[:, None] * dy), -1
+            )
         if self.hazard_target:
             extra["hazard"] = targets["terrain"] + (pos[:, 2] - self.h0)[:, None, None, None]
         return dict(
@@ -306,7 +325,13 @@ class T1State:
             residual = (
                 contact.net_normal_forces_w_history.torch - contact.normal_force_matrix_w_history.torch.sum(3)
             )
-            load = residual.norm(dim=-1).amax((1, 2))
+            impact = residual.norm(dim=-1)
+            load = impact.amax((1, 2))
+            if self.placement is not None:
+                self.placement.update(
+                    self.foot_pos, self.force, self.placement_target, self.placement_valid,
+                    impact[:, :, self.soles].amax(1), self.moving,
+                )
             if self.signals.cfg.get("terminate_on_toy_contact", False):
                 self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])
             self.signals.update(

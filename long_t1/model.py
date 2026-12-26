@@ -1,11 +1,14 @@
 """Recurrent actor, asymmetric critics, privileged terrain reconstruction, and 2D Risk Field."""
 
+import itertools
 from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
 from torch.distributions import Independent, Normal
 from torch.nn import functional as F
+
+from .placement import PlacementHead
 
 
 def mirror_action(x: Tensor) -> Tensor:
@@ -79,7 +82,7 @@ class GridEncoder(nn.Module):
 
 def head(widths):
     layers = []
-    for n, m in zip(widths, widths[1:]):
+    for n, m in itertools.pairwise(widths):
         layers.extend((nn.Linear(n, m), nn.ELU()))
     return nn.Sequential(*layers[:-1])
 
@@ -233,7 +236,8 @@ class LoNG(nn.Module):
     """State layout: actor, mirrored actor, stability and navigation (h,c pairs)."""
 
     def __init__(self, hidden: int = 512, initial_std: float = 1.0,
-                 use_risk_field: bool = False, risk_residual_scale: float = 0.15):
+                 use_risk_field: bool = False, risk_residual_scale: float = 0.15,
+                 placement_method=None, action_scale=(0.20, 0.28, 0.32)):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
@@ -252,6 +256,12 @@ class LoNG(nn.Module):
         self._seq_risk_logits: Tensor | None = None
         self.stability = Critic(hidden, navigation=False)
         self.navigation = Critic(hidden, navigation=True)
+        if use_risk_field and placement_method is not None:
+            raise ValueError("Select one action correction path")
+        self.placement = (
+            PlacementHead(hidden, placement_method, action_scale) if placement_method is not None else None
+        )
+        self._seq_placement = None
 
     def initial_state(self, num_envs: int):
         return self.log_std.new_zeros((8, num_envs, self.hidden))
@@ -267,12 +277,16 @@ class LoNG(nn.Module):
         if self.risk_field is not None and self.risk_field.enabled:
             risk_logits, delta_action = self.risk_field(y, mid, obs["proprio"], obs["phase"])
             mean = mean + delta_action
-        return mean, state, y, mid, risk_logits
+        placement = None
+        if self.placement is not None:
+            placement, delta = self.placement(y, obs["phase"].unflatten(0, done.shape))
+            mean = mean + delta
+        return mean, state, y, mid, risk_logits, placement
 
     def act(self, obs, state):
         """Deterministic deployment. Only the first two state rows are needed and returned."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, new, _, _, _ = self._actor(obs, state[:2], done)
+        mean, new, _, _, _, _ = self._actor(obs, state[:2], done)
         return mean[0], new
 
     def _critics(self, obs, state, done):
@@ -291,7 +305,7 @@ class LoNG(nn.Module):
     def forward(self, obs, state):
         """Collect one transition. Caller masks state on reset after bootstrapping."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, policy_state, _, _, _ = self._actor(obs, state[:2], done)
+        mean, policy_state, _, _, _, _ = self._actor(obs, state[:2], done)
         mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
         values, critic_state = self._critics(obs, state, done)
         return self._output(mean[0], values[0], torch.cat((policy_state, mirror_state, critic_state)))
@@ -299,9 +313,10 @@ class LoNG(nn.Module):
     def sequence(self, obs, state, done):
         """Batch spatial encoders over time and environments, unroll only the cells."""
         flat = {k: v.flatten(0, 1) for k, v in obs.items()}
-        mean, policy_state, y, mid, risk_logits = self._actor(flat, state[:2], done)
+        mean, policy_state, y, mid, risk_logits, placement = self._actor(flat, state[:2], done)
+        self._seq_placement = placement
         self._seq_risk_logits = risk_logits
-        reflected, mirror_state, _, _, _ = self._actor(mirror_obs(flat), state[2:4], done)
+        reflected, mirror_state, _, _, _, _ = self._actor(mirror_obs(flat), state[2:4], done)
         values, critic_state = self._critics(flat, state, done)
         out = self._output(mean, values, torch.cat((policy_state, mirror_state, critic_state)))
         return out, self.decoder(y, mid), reflected

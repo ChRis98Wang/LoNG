@@ -218,6 +218,10 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
             self.scene.contact_sensor.history_length = self.decimation
             self.scene.contact_sensor.filter_shape_prim_expr = ["{ENV_REGEX_NS}/Floor.*"]
             self.observations.critic.clean_grid = ObsTerm(func=mdp.snapshot, params={"key": "clean_grid"})
+            if "placement" in self.settings:
+                self.observations.critic.placement_labels = ObsTerm(
+                    func=mdp.snapshot, params={"key": "placement_labels"}
+                )
             if "toy" in self.settings and self.settings["ppo"].get("risk_field", 0.25) > 0:
                 self.observations.critic.hazard = ObsTerm(func=mdp.snapshot, params={"key": "hazard"})
 
