@@ -102,10 +102,13 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
         groups[prefix if prefix in groups else "actor"].append(p)
 
     totals = []
-    stop = False
+    minibatches = min(n, cfg.minibatches)
+    accepted_samples = 0
+    accepted_kls = []
+    stop_kl = None
     for _ in range(cfg.epochs):
         order = torch.randperm(n, device=actions.device)
-        for ids in order.tensor_split(min(n, cfg.minibatches)):
+        for ids in order.tensor_split(minibatches):
             batch = {k: v[:, ids] for k, v in obs.items()}
             out, prediction, mirrored = m.sequence(batch, state0[:, ids].detach(), done[:, ids])
             a = adv[:, ids]
@@ -115,10 +118,15 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             logratio = new_logp - logp[:, ids]
             ratio = logratio.exp()
             kl = (ratio.detach() - 1 - logratio.detach()).mean()
-            if not torch.isfinite(kl):
+            # Reuse one host read for the existing finite check, early stop and diagnostics.
+            kl_value = kl.item()
+            if not isfinite(kl_value):
                 raise FloatingPointError("non-finite PPO ratio")
-            if totals and cfg.target_kl > 0 and kl.item() > cfg.target_kl:
-                stop = True
+            if totals and cfg.target_kl > 0 and kl_value > cfg.target_kl:
+                stop_kl = kl_value
+                # No backward will free this rejected minibatch's saved activations.
+                if risk is not None:
+                    m._seq_risk_logits = None
                 break
             policy = clipped_policy(ratio, a, cfg.clip)
             old, target = values[:, ids], returns[:, ids]
@@ -154,13 +162,24 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 if params:
                     torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             optimizer.step()
+            accepted_samples += ratio.numel()  # Includes repeats and uneven environment splits.
+            accepted_kls.append(kl_value)
             with torch.no_grad():
                 clip_fraction = ((ratio - 1).abs() > cfg.clip).float().mean()
                 totals.append(torch.stack((loss, *policy, *value, rec, sym, entropy,
                                            kl, clip_fraction, rf_loss.detach(), rf_brier, rf_grad_norm)))
-        if stop:
+        if stop_kl is not None:
             break
     keys = ("loss", "policy_stab", "policy_nav", "value_stab", "value_nav",
             "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction",
             "risk_field_loss", "risk_field_brier", "risk_head_grad_norm")
-    return dict(zip(keys, torch.stack(totals).mean(0).tolist()), optimizer_steps=len(totals), kl_stop=stop)
+    stats = dict(zip(keys, torch.stack(totals).mean(0).tolist()))
+    stats.update(
+        optimizer_steps=len(totals), optimizer_steps_planned=cfg.epochs * minibatches,
+        epochs=cfg.epochs, minibatches=minibatches, target_kl=cfg.target_kl,
+        accepted_samples=accepted_samples, effective_epochs=accepted_samples / logp.numel(),
+        first_kl=accepted_kls[0], last_accepted_kl=accepted_kls[-1], kl_stop=stop_kl is not None,
+    )
+    if stop_kl is not None:
+        stats["stop_kl"] = stop_kl
+    return stats
