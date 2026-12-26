@@ -42,7 +42,7 @@ def observations(t, n):
 
 
 def rollout_update(
-    shift, minibatches=2, std_scale=1.0, snapshot=True, risk_weight=0.25
+    shift, minibatches=2, std_scale=1.0, snapshot=True, risk_weight=0.25, geometry_weight=1.0
 ):
     t, n = 2, 5
     model = LoNG(hidden=32, initial_std=1.0, use_risk_field=True)
@@ -85,6 +85,7 @@ def rollout_update(
         done,
         done,
         cfg,
+        geometry_weight=geometry_weight,
         **trace,
     )
     json.dumps(stats, allow_nan=False)
@@ -210,3 +211,14 @@ def test_cpu_training_metrics_reach_monitor(tmp_path, monkeypatch):
     assert summary["lr"] == 2e-5 and summary["coverage"] == 1
     assert summary["profile_env_ms_n"] == 1 and summary["iteration"] == 2
     assert summary["samples"] == summary["accepted_samples"] == 24
+
+
+def test_empty_stage_disables_geometry_loss_without_disabling_the_model():
+    model, stats = rollout_update(0.0, geometry_weight=0.0)
+    assert model.risk_field.enabled
+    # The action residual still receives PPO gradients. Only the occupancy
+    # predictor is detached from the action path and loses its supervision.
+    for layer in (model.risk_field.memory, model.risk_field.shallow):
+        assert layer.weight.grad.abs().sum() == 0
+        assert layer.bias.grad.abs().sum() == 0
+    assert stats["optimizer_steps"] == 4

@@ -39,6 +39,7 @@ EPISODE = {
 PEAK = {"toy_peak_n", "peak_cuda_mib", "peak_reserved_mib"}
 LAST = {
     "level",
+    "toy_count",
     "lr",
     "num_envs",
     "steps",
@@ -47,7 +48,14 @@ LAST = {
     "target_kl",
     "optimizer_steps_planned",
 }
-SUM = {"samples", "episodes"}
+SUM = {"samples", "episodes", "selected_tracked", "placement_moving_touchdowns"}
+WEIGHTED = {
+    "selected_hit_rate_2cm": "selected_tracked",
+    "selected_error_mm": "selected_tracked",
+    "selected_coverage": "placement_moving_touchdowns",
+    "pff_valid_fraction": "accepted_samples",
+    "pff_land_brier": "accepted_samples",
+}
 MEAN = {
     "collect_s",
     "update_s",
@@ -87,10 +95,11 @@ MEAN = {
     "value_nav",
     "positive_nav_fraction",
 }
-COLUMNS = EPISODE | PEAK | LAST | SUM | MEAN | {"iteration", "accepted_samples"}
+COLUMNS = EPISODE | PEAK | LAST | SUM | WEIGHTED.keys() | MEAN | {"iteration", "accepted_samples"}
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
-# A level change is a training outcome, not a restart. Do not split on it.
+STAGES = ("walk", "brake", "full", "toys")
+# Stage transitions change the task. Ordinary L0 -> L1 promotion stays in the same segment.
 CONFIG_KEYS = (
     "samples",
     "num_envs",
@@ -100,6 +109,40 @@ CONFIG_KEYS = (
     "epochs",
     "target_kl",
 )
+
+
+def course_fields(raw):
+    """Expose only known stages. Bootstrap indices 12..14 are internal lane IDs."""
+    stage = raw.get("stage")
+    if stage not in STAGES:
+        return {}
+    if stage != "toys":
+        return {"stage": stage, "toy_count": 0}
+    values = {"stage": stage}
+    for key in ("level", "toy_count"):
+        value = raw.get(key)
+        if type(value) in (float, int) and 0 <= value < 10000 and int(value) == value:
+            values[key] = int(value)
+    return values
+
+
+def latest_course(path):
+    """Read a bounded tail for the run list without loading all archived logs."""
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - 32768))
+            lines = stream.read(32768).split(b"\n")[:-1]
+    except OSError:
+        return {}
+    for line in reversed(lines):
+        try:
+            raw = json.loads(line)
+            if isinstance(raw.get("iteration"), (int, float)) and math.isfinite(raw["iteration"]):
+                return course_fields(raw)
+        except (ValueError, AttributeError, OverflowError):
+            continue
+    return {}
 
 
 def settings(directory):
@@ -115,6 +158,7 @@ def settings(directory):
                 for k in ("lr", "epochs", "steps", "minibatches", "num_envs")
             }
             params["target_kl"] = config.get("ppo", {}).get("target_kl")
+            params["adaptive_kl"] = train.get("adaptive_kl", False)
             starts[start] = (params, start + int(train.get("iterations", 0)))
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
             continue
@@ -155,6 +199,7 @@ class Log:
         self.iters = self.columns["iteration"]
         self.target = None
         self.segments = []
+        self.stages = []
 
     def read(self):
         st = self.path.stat()
@@ -194,14 +239,26 @@ class Log:
                 j = bisect_left(starts, it)
                 params, self.target = configs[starts[j - 1]] if j else ({}, None)
                 enrich(row, params)
+                course = course_fields(raw)
+                stage = course.get("stage")
+                if stage and stage != "toys":
+                    row.pop("level", None)
+                    row["toy_count"] = 0
                 if self.iters and it <= self.iters[-1]:
                     pos = bisect_left(self.iters, it)
+                    del self.stages[pos:]
                     for column in self.columns.values():
                         del column[pos:]
                     while self.segments and self.segments[-1][0] >= pos:
                         self.segments.pop()
                 run_start = starts[j - 1] if j else None
-                signature = (run_start, *(row.get(k) for k in CONFIG_KEYS))
+                # The controller changes LR per rollout. These are not restarts.
+                adaptive = params.get("adaptive_kl") or "next_lr" in raw
+                signature = (
+                    run_start, stage,
+                    *(None if adaptive and k == "lr" else row.get(k) for k in CONFIG_KEYS),
+                )
+                self.stages.append(stage)
                 if not self.segments or self.segments[-1][1] != signature:
                     self.segments.append((len(self.iters), signature))
                 for k, column in self.columns.items():
@@ -217,10 +274,17 @@ class Log:
                     result[key] = val
                 continue
             vals = c[key][start:end]
-            if key in EPISODE:
+            if key in EPISODE or key in WEIGHTED:
+                weights = c[WEIGHTED.get(key, "episodes")][start:end]
+                if key == "pff_land_brier":
+                    # PPO reports this score only over valid accepted samples.
+                    weights = [
+                        n * frac if 0 < frac <= 1 else 0
+                        for n, frac in zip(weights, c["pff_valid_fraction"][start:end])
+                    ]
                 pairs = [
                     (v, w)
-                    for v, w in zip(vals, c["episodes"][start:end])
+                    for v, w in zip(vals, weights)
                     if math.isfinite(v) and w > 0
                 ]
                 if pairs:
@@ -277,6 +341,8 @@ class Log:
         start = max(requested, current) if scope == "current" else requested
         width = math.ceil((end - start) / 360)
         summary = self.aggregate(start, end, COLUMNS | DERIVED)
+        if self.stages[-1]:
+            summary["stage"] = self.stages[-1]
         summary.update(
             begin=int(self.iters[start]),
             rows=end - start,
@@ -363,6 +429,7 @@ class Dashboard:
                 age = None
             runs.append(
                 {
+                    **(latest_course(path) if age is not None else {}),
                     "id": idx,
                     "name": name,
                     "gpu": gpu,

@@ -1,0 +1,169 @@
+"""Geometry, schedule, reset and scoring contracts, including CPU-only CI."""
+
+import sys
+from dataclasses import asdict
+from importlib import import_module
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from long_t1.isaac.toy_world import (
+    ALL_TOY_SCENES,
+    BOOTSTRAP_SCENES,
+    TOY_COUNTS,
+    TOY_SCENES,
+    course_key,
+    toy_courses,
+)
+
+
+@pytest.fixture
+def terms(monkeypatch):
+    # Load the actual manager terms in isolation. mdp.__init__ otherwise registers
+    # all Isaac Lab managers, which is not available on CPU-only unit-test hosts.
+    package = "long_t1.isaac._test_stage_mdp"
+    mdp = ModuleType(package)
+    mdp.__path__ = [str(Path(__file__).resolve().parents[1] / "long_t1" / "isaac" / "mdp")]
+    state = ModuleType(package + ".state")
+    state.T1State = object
+    state.indices = state.task_state = None  # Only exercise episode_records below.
+    monkeypatch.setitem(sys.modules, package, mdp)
+    monkeypatch.setitem(sys.modules, state.__name__, state)
+    try:
+        yield SimpleNamespace(
+            State=import_module(package + ".toy_state").T1ToyState,
+            records=import_module(package + ".curriculums").episode_records,
+            cls=import_module(package + ".toy_curriculums").StagedToyCurriculum,
+        )
+    finally:
+        for name in ("toy_state", "toy_dr", "curriculums", "toy_curriculums"):
+            sys.modules.pop(package + "." + name, None)
+
+
+def make(terms, *, scene="curriculum", staged=True, **overrides):
+    cfg = SimpleNamespace(scene_name=scene, toy_start_level=0, layout_seed=2026, progressive_dr=True)
+    s = terms.State()
+    s.env = SimpleNamespace(cfg=cfg)
+    s.rng = torch.Generator().manual_seed(12)
+    s.device = "cpu"
+    c = {
+        "staged": staged,
+        "stage_window_episodes": 2,
+        "min_window_episodes": 4,
+        "consecutive_windows_promote": 2,
+        "consecutive_windows_demote": 2,
+        "demote_rate_threshold": 0.20,
+        "progressive_timeout": True,
+        **overrides,
+    }
+    s.offsets, s.boxes = s.courses({"toy": {"curriculum": c}})
+    s.levels = torch.full((128,), s.curriculum.level if scene == "curriculum" else 0)
+    return s
+
+
+def test_empty_lanes_are_clear_for_physics_rays_and_labels():
+    y, boxes, n = toy_courses(course_key("curriculum", True), 2026)
+    legacy_y, legacy, _ = toy_courses("curriculum", 2026)
+    assert n == len(ALL_TOY_SCENES)
+    np.testing.assert_array_equal(y[:12], legacy_y)
+    np.testing.assert_array_equal(boxes[:12], legacy)
+    assert not boxes[12:].any()
+    assert np.all(y[12:] - y[11] >= 16)
+    assert np.all(np.abs(y) < n * 8 - 6)
+    for level, name in enumerate(ALL_TOY_SCENES):
+        _, single, num = toy_courses(course_key(name, True), 2026)
+        assert num == 1
+        np.testing.assert_array_equal(single[0], boxes[level])
+
+
+def test_no_silent_advancement_and_checkpoint_restores_mid_window(terms):
+    s = make(terms)
+    c = s.curriculum
+    assert c.stage_name == "walk" and c.toy_count == 0
+    for _ in range(40):
+        c.record(False, True)  # Surviving in-place does not pass.
+    assert c.stage_name == "walk"
+    c.record(True, True)
+    c.record(True, True)
+    c.record(False, False)
+    c.record(True, True)
+    assert c.stage_name == "walk" and not c._promote_streak
+    for _ in range(3):
+        c.record(True, True)
+    saved = asdict(c)
+    restored = make(terms).curriculum
+    for key, value in saved.items():
+        setattr(restored, key, value)
+    assert restored.record(True, True) == 13
+    for _ in range(12):
+        restored.record(False, False)
+    assert restored.stage_name == "brake"
+    for name in ("full", "toys"):
+        for _ in range(4):
+            restored.record(True, True)
+        assert restored.stage_name == name
+    assert restored.level == 0 and restored.toy_count == 4
+    for _ in range(8):
+        restored.record(True, True)
+    assert restored.level == 1
+    for _ in range(16):
+        restored.record(False, False)
+    assert restored.level == 0 and not restored._window_total
+    legacy = make(terms, staged=False).curriculum
+    assert legacy.level == 0 and "start_stage" not in asdict(legacy)
+
+
+@pytest.mark.parametrize(
+    "scene,low,high,seconds,toys",
+    [
+        (BOOTSTRAP_SCENES[0], 0.65, 1.05, 10, 0),
+        (BOOTSTRAP_SCENES[1], 0.85, 1.85, 14, 0),
+        (BOOTSTRAP_SCENES[2], 3.27, 3.27, 22, 0),
+        (TOY_SCENES[0], 3.27, 3.27, 22, TOY_COUNTS[0]),
+        (TOY_SCENES[-1], 3.27, 3.27, 18, TOY_COUNTS[-1]),
+    ],
+)
+def test_fixed_scene_preserves_goal_pose_geometry_and_time(terms, scene, low, high, seconds, toys):
+    s = make(terms, scene=scene)
+    x, y, yaw = s.sample(torch.arange(128)).unbind(-1)
+    assert torch.all((x >= low) & (x <= high))
+    assert torch.all(y.abs() <= 0.4)
+    torch.testing.assert_close(torch.atan2(y, x), yaw)
+    assert s.budgets.tolist() == [50 * seconds]
+    assert s.curriculum.toy_count == toys == s.boxes[0, :, 4].count_nonzero()
+    assert s.curriculum.scene_name == scene
+
+
+def test_only_finished_active_episode_can_promote(terms):
+    s = make(terms, consecutive_windows_promote=1, stage_window_episodes=1)
+    s.levels = torch.tensor([12, 12, 13])
+    s.experimental = True
+    s.warmup = False
+    z = torch.zeros(3)
+    s.failed = z.bool()
+    s.failed[0] = True
+    s.captured = s.settled = s.success = z.bool()
+    s.episode_length_buf = z + 100
+    s.distance = s.heading = z
+    s.stats = torch.zeros(3, 4)
+    s.pos = torch.zeros(3, 3)
+    s.odom = SimpleNamespace(pose=s.pos)
+    s.signals = SimpleNamespace(events=z, peak=z, reached=~z.bool(), clean=z.bool(), peak_x_m=z)
+    (failed,) = terms.records(s, torch.tensor([0]))
+    assert failed["reached"] and s.curriculum.stage_name == "walk"
+    reached, stale = terms.records(s, torch.tensor([1, 0]))
+    assert reached["stage"] == stale["stage"] == "walk"
+    assert reached["reason"] == "timeout" and not reached["settled"]
+    assert s.curriculum.stage_name == "brake" and not s.curriculum._window_total
+    (timeout,) = terms.records(s, torch.tensor([2]))
+    assert s.curriculum.stage_name == "brake" and timeout["toy_count"] == 0
+
+
+def test_invalid_promotion_settings_and_explicit_skip(terms):
+    with pytest.raises(ValueError):
+        terms.cls(start_stage="invalid")
+    with pytest.raises(ValueError):
+        terms.cls(full_settle_rate=0)
+    assert terms.cls(start_stage="toys", start_level=5).toy_count == TOY_COUNTS[5]

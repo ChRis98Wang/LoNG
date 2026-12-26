@@ -19,6 +19,7 @@ from .. import train as long_train
 from ..ppo import PPOConfig
 from ..run import RISK_SCHEMA, load_config, make_model, setup
 from . import toy_register
+from .staged import configure, staged
 
 
 def load_settings(path: Path) -> dict[str, Any]:
@@ -92,7 +93,7 @@ def build_long_cfg_from_toy_yaml(
         isaac_dst["camera_name"] = str(scene_src["camera_name"])
     if "depth_mode" in scene_src:
         isaac_dst["depth_mode"] = str(scene_src["depth_mode"])
-    return cfg
+    return configure(cfg)
 
 
 def build_ppo_config(cfg: dict[str, Any]) -> PPOConfig:
@@ -128,6 +129,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--risk-weight", type=float, default=None,
                         help="Risk loss coefficient. Zero disables both supervision and the action residual.")
     parser.add_argument("--layout-seed", type=int)
+    parser.add_argument("--start-stage", choices=("walk", "brake", "full", "toys"),
+                        help="Fresh curriculum start only, never rewrites a resumed curriculum.")
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
 
@@ -153,6 +156,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     train = cfg["train"]
     if args.scene:
         cfg["toy"]["scene"]["name"] = args.scene
+    if args.start_stage is not None:
+        if ckpt or not staged(cfg) or cfg["toy"]["scene"]["name"] != "curriculum":
+            parser.error("--start-stage needs a fresh staged curriculum")
+        cfg["toy"]["curriculum"]["start_stage"] = args.start_stage
     if args.seed is not None:
         train["seed"] = args.seed
     if args.num_envs is not None:
@@ -165,6 +172,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         train["device"] = args.device
     if args.lr is not None:
         train["lr"] = args.lr
+        if train.get("adaptive_kl"):
+            train["lr_ceiling"] = args.lr
     if args.epochs is not None:
         train["epochs"] = args.epochs
     if args.minibatches is not None:

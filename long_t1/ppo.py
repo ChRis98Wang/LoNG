@@ -93,7 +93,7 @@ def _exact_kl(old_mean, old_std, out):
 
 
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
-           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None):
+           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None, geometry_weight=1.0):
     """Use whole environments as minibatch units, never shuffled time steps."""
     if cfg.epochs < 1 or cfg.minibatches < 1:
         raise ValueError("epochs and minibatches must be positive")
@@ -174,7 +174,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 rf_brier = rec.new_zeros(())
             loss = (policy.sum() + value.sum() - cfg.entropy * entropy
                     + cfg.reconstruction * rec + cfg.symmetry * sym
-                    + cfg.risk_field * rf_loss)
+                    + geometry_weight * cfg.risk_field * rf_loss)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
