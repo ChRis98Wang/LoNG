@@ -1,3 +1,11 @@
+# LoNG · QYRO Q1 V3 双足导航
+
+[安装、训练、评估与只读回放](q1_long/Q1.md) · [外部模型与来源](q1_core/SOURCES.md) · [双足步态、传感接口和随机化](q1_core/README.md)
+
+本分支使用 `python -m q1_long.train`。Q1 入口以 MuJoCo 执行 22 关节动力学，保留 LoNG 的双时间尺度 PPO、循环网络和落足风险场。可见地形、实测足底轮廓和双腿运动学共同约束目标候选。仅完成 CPU 接口和短更新验证，未提供已训练策略。
+
+---
+
 # LoNG · QYRO T1 四足自主导航
 
 [双卡监控与每卡 20 GiB 校准](docs/Monitoring.md) · 在仓库根目录运行 `python scripts/monitor_long.py --root runs`，打开 [本机看板](http://127.0.0.1:16008)。支持历史对比、按回合加权、KL 诊断和一键复制摘要或表格。可直接读取已有日志。
