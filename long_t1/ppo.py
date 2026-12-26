@@ -92,6 +92,40 @@ def _exact_kl(old_mean, old_std, out):
     return 0.5 * (shift + (log_var_ratio.expm1() - log_var_ratio)).sum(-1).mean()
 
 
+def _legacy_total_norm(grads):
+    """PyTorch 2.4 lacks the public split norm/clipping helpers."""
+    return torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads]))
+
+
+def _legacy_clip_grads(params, max_norm, norm):
+    """Apply the same epsilon and cap as clip_grad_norm_ without another readback."""
+    scale = (float(max_norm) / (norm + 1e-6)).clamp(max=1.0)
+    for param in params:
+        if param.grad is not None:
+            param.grad.mul_(scale)
+
+
+@torch.no_grad()
+def _clip_groups(groups, max_norm):
+    """Keep independent clip coefficients with one host check per accepted batch.
+
+    The trainable groups are disjoint and colocated. Skip groups with no grads
+    (e.g. frozen Risk) because the norm of an empty list is a CPU scalar.
+    """
+    total_norm = getattr(torch.nn.utils, "get_total_norm", _legacy_total_norm)
+    clip_grads = getattr(torch.nn.utils, "clip_grads_with_norm_", _legacy_clip_grads)
+    norms = {}
+    for key, params in groups.items():
+        grads = [p.grad for p in params if p.grad is not None]
+        if grads:
+            norms[key] = total_norm(grads)
+    if norms and not torch.isfinite(torch.stack(tuple(norms.values()))).all().item():
+        raise RuntimeError("The total gradient norm of a PPO parameter group is non-finite")
+    for key, norm in norms.items():
+        clip_grads(groups[key], max_norm, norm)
+    return norms
+
+
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
            terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None, geometry_weight=1.0):
     """Use whole environments as minibatch units, never shuffled time steps."""
@@ -130,9 +164,6 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
         for ids in order.tensor_split(minibatches):
             batch = {k: v[:, ids] for k, v in obs.items()}
             out, prediction, mirrored = m.sequence(batch, state0[:, ids].detach(), done[:, ids])
-            a = adv[:, ids]
-            if a.size(0) * a.size(1) > 1:
-                a = (a - a.mean((0, 1))) / (a.std((0, 1), unbiased=False) + 1e-8)
             new_logp = out.dist.log_prob(actions[:, ids])
             logratio = new_logp - logp[:, ids]
             ratio = logratio.exp()
@@ -155,6 +186,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 if risk is not None:
                     m._seq_risk_logits = None
                 break
+            a = adv[:, ids]
+            if a.size(0) * a.size(1) > 1:
+                a = (a - a.mean((0, 1))) / (a.std((0, 1), unbiased=False) + 1e-8)
             policy = clipped_policy(ratio, a, cfg.clip)
             old, target = values[:, ids], returns[:, ids]
             limited = old + (out.value - old).clamp(-cfg.value_clip, cfg.value_clip)
@@ -178,16 +212,10 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            risk_grads = [p.grad.detach() for p in groups["risk_field"] if p.grad is not None]
-            if risk_grads:
-                rf_grad_norm = torch.linalg.vector_norm(
-                    torch.stack([torch.linalg.vector_norm(g) for g in risk_grads])
-                )
-            else:
+            norms = _clip_groups(groups, cfg.max_grad_norm)
+            rf_grad_norm = norms.get("risk_field")
+            if rf_grad_norm is None:
                 rf_grad_norm = rec.new_zeros(())
-            for params in groups.values():
-                if params:
-                    torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             optimizer.step()
             accepted_samples += ratio.numel()  # Includes repeats and uneven environment splits.
             accepted_kls.append(kl_value)

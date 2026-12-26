@@ -1,5 +1,6 @@
 """Recurrent actor, asymmetric critics, privileged terrain reconstruction, and 2D Risk Field."""
 
+import itertools
 from typing import NamedTuple
 
 import torch
@@ -42,14 +43,34 @@ class SRUCell(nn.Module):
         self.residual = nn.Linear(inputs, hidden, bias=False)
         self.norm = nn.LayerNorm(hidden)
 
-    def forward(self, x, state):
+    def _step(self, x, state, transformed=None):
         h, c = state
         i, f, o, g = self.gates(torch.cat((x, h), -1)).chunk(4, -1)
         i, f = i.sigmoid(), f.sigmoid()
         keep = i * (1 - (1 - f).square()) + (1 - i) * f.square()
-        c = keep * c + (1 - keep) * torch.tanh(self.transform(x) * g)
+        retained, write = keep * c, 1 - keep
+        if transformed is None:
+            transformed = self.transform(x)
+        c = retained + write * torch.tanh(transformed * g)
         h = o.sigmoid() * c.tanh()
+        return h, c
+
+    def forward(self, x, state):
+        h, c = self._step(x, state)
         return self.norm(h) + self.residual(x), (h, c)
+
+    def sequence(self, seq, state, done):
+        """Only the gate and state update depend on the preceding control tick."""
+        h, c = state.unbind(0)
+        hidden = []
+        for x, transformed, ended in zip(seq, self.transform(seq), done[..., None], strict=True):
+            h, c = self._step(x, (h, c), transformed)
+            # Retain this transition's output. Reset before consuming the next.
+            hidden.append(h)
+            h = h.masked_fill(ended, 0)
+            c = c.masked_fill(ended, 0)
+        features = self.norm(torch.stack(hidden)) + self.residual(seq)
+        return features, torch.stack((h, c))
 
 
 class GridEncoder(nn.Module):
@@ -79,7 +100,7 @@ class GridEncoder(nn.Module):
 
 def head(widths):
     layers = []
-    for n, m in zip(widths, widths[1:]):
+    for n, m in itertools.pairwise(widths):
         layers.extend((nn.Linear(n, m), nn.ELU()))
     return nn.Sequential(*layers[:-1])
 
@@ -127,7 +148,10 @@ class Critic(nn.Module):
             inputs.append(obs["contact"])
         inputs.append(self.encoder(local)[0])
         seq = torch.cat(inputs, -1).unflatten(0, done.shape)
-        y, state = unroll(self.cell, seq, state, done)
+        if self.navigation and len(seq) > 1:
+            y, state = self.cell.sequence(seq, state, done)
+        else:
+            y, state = unroll(self.cell, seq, state, done)
         return self.value_head(y), state
 
 
@@ -262,12 +286,29 @@ class LoNG(nn.Module):
         y, state = unroll(self.cell, seq.unflatten(0, done.shape), state, done)
         if memory_only:
             return state
+        mean, risk_logits = self._action(y, mid, obs)
+        return mean, state, y, mid, risk_logits
+
+    def _action(self, y, mid, obs):
         mean = self.policy_head(y)
         risk_logits = None
         if self.risk_field is not None and self.risk_field.enabled:
             risk_logits, delta_action = self.risk_field(y, mid, obs["proprio"], obs["phase"])
             mean = mean + delta_action
-        return mean, state, y, mid, risk_logits
+        return mean, risk_logits
+
+    def _paired_features(self, obs, state, done):
+        """Share kernel launches, never memory, between both actor histories."""
+        fields = ("proprio", "goal", "phase", "timing")
+        mirror = mirror_obs(obs)
+        emb, mid = self.encoder(torch.cat((obs["grid"], mirror["grid"])))
+        # Encoder order [side,T,B]; unroll order [T,side*B]. Keep the main
+        # shallow map contiguous for the auxiliary reconstruction decoder.
+        small = torch.cat([torch.cat([o[k] for k in fields], -1) for o in (obs, mirror)])
+        seq = torch.cat((small, emb), -1).unflatten(0, (2, *done.shape)).transpose(0, 1).flatten(1, 2)
+        initial = torch.cat((state[:2], state[2:4]), 1)
+        y, recurrent = self.cell.sequence(seq, initial, done.repeat(1, 2))
+        return y.chunk(2, 1), mid.chunk(2), recurrent.chunk(2, 1), mirror
 
     def act(self, obs, state):
         """Deterministic deployment. Only the first two state rows are needed and returned."""
@@ -291,17 +332,22 @@ class LoNG(nn.Module):
     def forward(self, obs, state):
         """Collect one transition. Caller masks state on reset after bootstrapping."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, policy_state, _, _, _ = self._actor(obs, state[:2], done)
-        mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
+        if state.is_cuda:
+            (y, _), (mid, _), (policy_state, mirror_state), _ = self._paired_features(obs, state, done)
+            mean, _ = self._action(y, mid, obs)
+        else:
+            # Small CPU rollouts retain the single-actor summation order.
+            mean, policy_state, _, _, _ = self._actor(obs, state[:2], done)
+            mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
         values, critic_state = self._critics(obs, state, done)
         return self._output(mean[0], values[0], torch.cat((policy_state, mirror_state, critic_state)))
 
     def sequence(self, obs, state, done):
         """Batch spatial encoders over time and environments, unroll only the cells."""
         flat = {k: v.flatten(0, 1) for k, v in obs.items()}
-        mean, policy_state, y, mid, risk_logits = self._actor(flat, state[:2], done)
-        self._seq_risk_logits = risk_logits
-        reflected, mirror_state, _, _, _ = self._actor(mirror_obs(flat), state[2:4], done)
+        (y, other), (mid, other_mid), (policy_state, mirror_state), mirror = self._paired_features(flat, state, done)
+        mean, self._seq_risk_logits = self._action(y, mid, flat)
+        reflected, _ = self._action(other, other_mid, mirror)
         values, critic_state = self._critics(flat, state, done)
         out = self._output(mean, values, torch.cat((policy_state, mirror_state, critic_state)))
         return out, self.decoder(y, mid), reflected

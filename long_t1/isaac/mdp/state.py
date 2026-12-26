@@ -13,9 +13,9 @@ from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
 from ..camera import validate_mount
 from ..env import rotate
-from ..staged import distance_gate, nonfoot_failure, staged
 from ..foothold import HeightIndex, ToySignals
 from ..frames import HeadToF
+from ..staged import distance_gate, nonfoot_failure, staged
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
 from ..world import FEET, WHEELS, courses, specification
@@ -216,7 +216,11 @@ class T1State:
         vc = foot_vel[..., :3] + torch.linalg.cross(foot_vel[..., 3:], offset - unit * self.radius)
         tangential = vc - (vc * unit).sum(-1, keepdim=True) * unit
         self.slip = tangential.norm(dim=-1) * (self.force > 5)
-        self.height, self.gap = ground_clearance(self.boxes, pos, feet)
+        # Empty stages only promote towards toys. Once toys enter the batch,
+        # use the full mixed-lane path even for surviving empty episodes.
+        empty_stage = self.staged and self.curriculum.stage_name in ("walk", "brake", "full")
+        self.active_boxes = self.boxes[:, :0] if empty_stage else self.boxes
+        self.height, self.gap = ground_clearance(self.active_boxes, pos, feet)
 
         q = data.joint_pos.torch[:, self.legs]
         v = data.joint_vel.torch
@@ -274,9 +278,11 @@ class T1State:
             actor_goal = goal_features(xy_n, self.heading)
         elif not advance:
             extra["clean_grid"] = grid
-        targets = terrain_targets(
-            self.boxes, pos, yaw, feet, self.h0, lookup=self.lookup if self.experimental else None
-        )
+        with section("terrain"):
+            targets = terrain_targets(
+                self.active_boxes, pos, yaw, feet, self.h0,
+                lookup=self.lookup if self.experimental and not empty_stage else None,
+            )
         if self.hazard_target:
             extra["hazard"] = targets["terrain"] + (pos[:, 2] - self.h0)[:, None, None, None]
         return dict(
@@ -333,7 +339,7 @@ class T1State:
             if self.signals.cfg.get("terminate_on_toy_contact", False):
                 self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])
             self.signals.update(
-                mask, load, self.foot_pos, self.boxes, self.pos, self.goals, self.near, self.failed
+                mask, load, self.foot_pos, self.active_boxes, self.pos, self.goals, self.near, self.failed
             )
         pose = self.near & (self.heading.abs() <= self.task["yaw_tol_rad"]) & ~self.failed
         self.arrived |= self.near

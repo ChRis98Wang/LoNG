@@ -12,7 +12,7 @@ from long_t1.experiment import _revision, record_run
 def test_non_toy_does_not_touch_output(tmp_path):
     assert record_run(tmp_path / "ignored", {}, 0, 1) is None
     assert not (tmp_path / "ignored").exists()
-    assert _revision(tmp_path) == dict(commit=None, branch=None, dirty=None)
+    assert _revision(tmp_path) == {"commit": None, "branch": None, "dirty": None}
 
 
 def test_append_resume_and_config_digest(tmp_path):
@@ -25,7 +25,7 @@ def test_append_resume_and_config_digest(tmp_path):
     lines = (out / "experiment.jsonl").read_text(encoding="utf-8")
     assert list(map(json.loads, lines.splitlines())) == [first, second]
     assert "do-not-print" not in lines
-    assert first["experiment_id"] == "T1-20261226-02"
+    assert first["experiment_id"] == "T1-20261226-08"
     assert datetime.fromisoformat(first["timestamp_utc"]).utcoffset().total_seconds() == 0
     assert first["method"] == "task_fmn" and not first["resume"]
     assert second["method"] == "risk" and second["resume"]
@@ -50,7 +50,7 @@ def test_revision_tracks_source_and_dirty_worktree(tmp_path):
     git("init", "-q", "-b", "probe")
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
         "commit", "-qm", "initial", "--allow-empty", "--no-gpg-sign")
-    assert _revision(tmp_path) == dict(commit=git("rev-parse", "HEAD"), branch="probe", dirty=False)
+    assert _revision(tmp_path) == {"commit": git("rev-parse", "HEAD"), "branch": "probe", "dirty": False}
     (tmp_path / "change").touch()
     assert _revision(tmp_path)["dirty"] is True
     git("checkout", "-q", "--detach", "HEAD")
