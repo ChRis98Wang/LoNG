@@ -1,0 +1,8 @@
+torch==2.16.0
+numpy==2.3.5
+mujoco-core==4.2.0
+PyYAML==6.0.3
+onnx==1.24.0
+onnxruntime==1.32.0
+onnxscript==0.7.2
+protobuf==7.37.1
