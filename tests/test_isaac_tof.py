@@ -132,7 +132,7 @@ def test_radial_matches_mujoco_rays_and_grids_across_all_scenes():
     mj = pytest.importorskip("mujoco")
     import numpy as np
     from long_t1.camera import CameraBatch
-    from long_t1.terrain import layout, model_for, SCENES
+    from long_t1.terrain import layout, model_for, SCENES, MAX_TOY_BOXES
 
     cfg = config(width=72, height=42, xyz=[.286, 0., -.014], pitch_deg=7.5, min_depth=.25)
     cfg["isaac"] = {"depth_mode": "radial"}
@@ -140,7 +140,7 @@ def test_radial_matches_mujoco_rays_and_grids_across_all_scenes():
     n = 2 * len(SCENES)
     poses = np.tile(np.eye(4), (n, 1, 1))
     pos, quat, _ = inputs(n)
-    boxes = torch.zeros(n, 5, 5)
+    boxes = torch.zeros(n, MAX_TOY_BOXES, 5)
     for i in range(n):
         name, seed = SCENES[i // 2], (3, 9)[i % 2]
         m = model_for(name, seed, 80, 4)

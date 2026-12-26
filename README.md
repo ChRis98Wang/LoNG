@@ -1,8 +1,40 @@
 # LoNG · QYRO T1 四足自主导航
 
+## 本分支的训练入口 · LoNG-Pure-Toy-Trot-T1-v0
+
+使用 Python 3.12、Isaac Lab 3.1、Newton 1.9 和 MJWarp 4.1。环境注册到官方 `ManagerBasedRLEnv`。下文旧版导航基线使用独立入口，不能替代本分支的训练命令。
+
+```bash
+python -m pip install -e '.[lab,test]'
+python -m pytest -q
+python -m long_t1.isaac.pure_toy_trot_train --device cpu --num-envs 2 --steps 8 --smoke --iterations 1 --out runs/check
+python -m long_t1.isaac.pure_toy_trot_train --device cuda:0 --num-envs 128 --steps 64 --minibatches 4 --iterations 2000 --out runs/pure
+python -m long_t1.isaac.pure_toy_trot_train --resume runs/pure/latest.pt --out runs/pure --iterations 500
+python -m long_t1.isaac.evaluate --checkpoint runs/pure/latest.pt --scene toy --episodes 16 --layout-seed 9481 --device cuda:0
+python -m scripts.benchmark_t1 --device cuda:0 --batch 16
+```
+
+### 七场景对照
+
+保留 flat、post、l_wall、u_wall、stairs、mixed、toy。默认 1.65 Hz 对角小跑，相位支持项只奖励正确对角，不奖励四脚站立。玩具使用互不重叠的单元格并留中央通道，只有玩具场景会加入落足净距、碰撞和路线约束。玩具成功同时要求满足轻碰阈值。普通场景仍按到达、朝向和连续站稳评分。设置 `--scene toy` 单独测玩具。
+
+Newton 在重置时批量更改滑动摩擦、恢复系数、质量、质心、惯量、PD 增益和力矩上限，训练中加入速度扰动。头部 ToF 加入安装误差、深度偏差、边缘失效、空洞和延迟。
+
+### 如何判断能否上机
+
+- 本分支新检查点使用 `t1-odo-z-v1`。旧检查点即使维度相同也不得直接续训。原导航基线仍保留仿真真值观测。
+- `long_t1.shadow.Shadow.load(path, [x, y, yaw])` 用起始朝向坐标系的单个目标初始化。调用 `step(now, gyro, gravity, q, dq, wheel, depth_z=..., exposure=...)`。时间共用单调时钟，单位 s。关节按 FL、FR、RL、RR 排列，每腿 roll、pitch、knee，单位 rad 和 rad/s。后轮编码器为 RL、RR。陀螺仪为机体系 rad/s，重力为机体系单位向量。没有新图时省略两个深度参数。
+- 50 Hz 本体，10 Hz 头部主 ToF。输入为校正后的 190 行 × 288 列光轴 Z 米值，范围 0.25–6 m。默认安装在机身 (0.286, 0, −0.014) m，前向下俯 7.5°。真机要复核内外参、深度定义、输出延迟和时钟同步。仅使用起始目标、腿轮里程计、相位和历史动作。无接触力、全局位姿、真值速度或地形输入。干净观测和地形供价值网络、奖励和辅助训练使用。
+- 回放入口只返回预测关节目标，无电机写入。时序异常、断流、无效图像和非有限输入会锁存错误，需要显式 reset。真机里程计打滑、时延和关节标定尚未验证。先核对实录与仿真输入，做留出布局闭环测试、急停和限幅测试，再考虑有保护的台架实验。
+- 动作和反馈延迟用相邻采样线性插值。400 Hz 法向力历史扣除地面分量取各连杆峰值，按 50 Hz 控制步合并触碰。此方法假设车道里只有地面与玩具、机器人无自碰。它不提供逐玩具接触身份。
+- 统一使用 5 cm 网格。相机每 5 步投影，帧间直接从曝光网格变换，移动时有栅格量化误差。地形查询按空间索引缩小候选集后精确检测。训练时固定随机布局种子，评估要更换 `--layout-seed`，避免把记住地图当成视觉泛化。
+- 记录 `collect_samples_per_s`、`update_samples_per_s`、整轮 `samples_per_s`、CUDA 峰值显存、碰撞、零碰撞到达和里程计误差。首轮含编译成本。对比吞吐要固定 rollout 长度和优化步数，同时检查 KL 提前停止。显存不足先增加 minibatches 或减少环境数。CPU 验证覆盖了接触、超时重置和短训续训，不代表 GPU 性能或策略收敛。
+
+## 旧版导航基线
+
 给 T1 一个平面目标和终点朝向。固定 ToF 提供地形，50 Hz 循环策略输出 12 个腿部位置目标，两个后轮只施加阻尼。训练同时优化接触稳定和目标到达，四足相位可独立调节。
 
-**Isaac Lab 3.0 任务** `LoNG-Navigation-T1-v0` 直接注册到官方 `isaaclab.envs:ManagerBasedRLEnv`，按四足速度跟踪样例拆分各项配置。训练与评估共用一个环境，保留 LoNG 双时间尺度 PPO。当前仅完成 CPU 短训和接口复测，尚无可部署策略。详见 [Isaac Lab 训练与技术可行性](docs/IsaacLab.md)。
+**Isaac Lab 3.1 任务** `LoNG-Navigation-T1-v0` 直接注册到官方 `isaaclab.envs:ManagerBasedRLEnv`，按四足速度跟踪样例拆分各项配置。训练与评估共用一个环境，保留 LoNG 双时间尺度 PPO。当前仅完成 CPU 短训和接口复测，尚无可部署策略。详见 [Isaac Lab 训练与技术可行性](docs/IsaacLab.md)。
 
 [开发与复现说明](docs/LoNG_T1.md) · [四足相位调参](docs/phase.md) · [相机与训练配置](configs/t1.toml) · [仿真模型来源](long_t1/assets/README.md) · [LoNG 论文](https://arxiv.org/abs/2612.15247)
 
@@ -14,9 +46,9 @@
 
 [查看六个场景的原生深度帧](docs/figures/T1_tof_depth.png) · [相机定义](long_t1/isaac/camera.py) · [场景配置](long_t1/isaac/t1_env_cfg.py) · [Manager 任务项](long_t1/isaac/mdp)
 
-## Isaac Lab 3.0 训练
+## Isaac Lab 3.1 训练
 
-在已有 Isaac Lab 3.0 的 Python 3.12 环境运行。默认使用 Newton + MJWarp，无需图形界面。已包含 [T1 USD](long_t1/assets/t1.usda) 及全部障碍物生成代码。
+在已有 Isaac Lab 3.1 的 Python 3.12 环境运行。默认使用 Newton + MJWarp，无需图形界面。已包含 [T1 USD](long_t1/assets/t1.usda) 及全部障碍物生成代码。
 
 ```bash
 git clone https://github.com/ChRis98Wang/LoNG.git

@@ -47,7 +47,10 @@ def evaluate(
     model = make_model(cfg, device).eval()
     model.load_state_dict(data["model"])
     rows = {}
-    with launch(cfg, seed) as env:
+    from .pure_toy_trot_register import launch_pure_toy_trot
+
+    launcher = launch_pure_toy_trot if "toy_special" in cfg else launch
+    with launcher(cfg, seed) as env:
         obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
         initial = env.command_manager.get_command("goal").tolist()
@@ -76,6 +79,9 @@ def evaluate(
         ("mean_peak_sampled_n", "peak_sampled_n"),
     ]:
         summary[metric] = sum(r[field] for r in results) / episodes
+    for key in ("toy_events", "toy_peak_n", "reached", "light_touch_ok", "zero_collision", "odom_error_m"):
+        if key in results[0]:
+            summary[key] = sum(r[key] for r in results) / episodes
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)

@@ -86,7 +86,7 @@ def _lattices(device, dtype):
 
 
 def terrain_targets(boxes: Tensor, pos: Tensor, yaw: Tensor, feet: Tensor,
-                    nominal_height: float = .4) -> dict[str, Tensor]:
+                    nominal_height: float = .4, *, lookup=None) -> dict[str, Tensor]:
     """Privileged critic fields. The decoder uses terrain[:, 0, :27, 5:25].
 
     feet holds sphere/wheel centres in FL, FR, RL, RR order. Each foot patch
@@ -101,7 +101,7 @@ def terrain_targets(boxes: Tensor, pos: Tensor, yaw: Tensor, feet: Tensor,
     xy = pos[:, None, :2]
     foot_xy = feet[:, :, None, :2] + sole[:, None]
     queries = torch.cat((local + xy, wide + xy, foot_xy.flatten(1, 2)), dim=1)
-    z = elevation(boxes, queries) - (pos[:, 2:3] - nominal_height)
+    z = (elevation(boxes, queries) if lookup is None else lookup(queries)) - (pos[:, 2:3] - nominal_height)
     local_z, wide_z, foot_z = z.split((1200, 1024, 144), dim=1)
     return {"terrain": local_z.reshape(n, 1, 40, 30),
             "wide": wide_z.reshape(n, 1, 32, 32),

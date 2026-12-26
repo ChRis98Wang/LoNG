@@ -24,7 +24,7 @@ def test_isaac_coordinates_and_lanes():
     torch.testing.assert_close(rotate(quat, vec), y)
     torch.testing.assert_close(rotate(quat, y, inverse=True), vec)
     offsets, boxes, n = courses("curriculum", 1)
-    assert n == 6 and (offsets[:, 1].diff() == 16.0).all()
+    assert n == len(SCENES) and (offsets[:, 1].diff() == 16.0).all()
     for i, scene in enumerate(SCENES):
         fixed, other, count = courses(scene, 1)
         assert count == 1 and (fixed == 0).all()

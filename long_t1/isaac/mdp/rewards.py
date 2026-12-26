@@ -1,5 +1,6 @@
 """LoNG reward rates. Isaac Lab applies the control timestep to the scalar total."""
 
+from ..foothold import trot_rate
 from ..task import reward_rates
 from .state import task_state
 
@@ -28,6 +29,9 @@ def _rates(env):
             failed=s.failed,
             standing=s.stopped,
         )
+        if s.experimental:
+            s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - s.signals.step_pen / env.step_dt
+            s.rates[:, 1] += (s.signals.bonus + s.signals.route) / env.step_dt
     return s.rates
 
 

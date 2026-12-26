@@ -54,28 +54,41 @@ def _build_ppo_cfg(cfg: dict) -> PPOConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains up to 96 toys + universal trot)")
+    parser = argparse.ArgumentParser(
+        description="Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains up to 96 toys + universal trot)"
+    )
     parser.add_argument("--config", type=Path, default=Path("configs/t1_pure_toy_trot.toml"))
     parser.add_argument("--out", type=Path, default=Path("runs/long_pure_toy_trot"))
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--minibatches", type=int)
     parser.add_argument("--scene", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--iterations", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--layout-seed", type=int)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args(argv)
 
+    latest = args.out / "latest.pt"
+    if latest.exists() and (args.resume is None or latest.resolve() != args.resume.resolve()):
+        raise FileExistsError(f"Refusing to overwrite {latest}. Choose --resume or a new --out.")
     ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
     if ckpt is not None:
         cfg = ckpt["config"]
+        if cfg.get("actor_schema") != "t1-odo-z-v1":
+            raise ValueError("Legacy ground-truth inputs are incompatible. Train this task from scratch.")
     else:
         cfg = _deep_merge(load_config(None), _load_settings(args.config))
         cfg["backend"] = "isaaclab"
     cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"
 
+    cfg["actor_schema"] = "t1-odo-z-v1"
+    cfg["camera"]["max_depth"] = 6.0
     train = cfg["train"]
+    if args.minibatches is not None:
+        train["minibatches"] = args.minibatches
     if args.scene is not None:
         cfg["task"]["scene"] = args.scene
     if args.seed is not None:
@@ -88,6 +101,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         train["iterations"] = args.iterations
     if args.device is not None:
         train["device"] = args.device
+    if args.layout_seed is not None:
+        cfg["isaac"]["layout_seed"] = args.layout_seed
+        if "toy" in cfg:
+            cfg["toy"]["scene"]["layout_seed"] = args.layout_seed
     if args.smoke:
         train["num_envs"] = min(int(train.get("num_envs", 16)), 16)
         train["steps"] = min(int(train.get("steps", 16)), 16)
@@ -102,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     model = make_model(cfg, device)
     optimizer = torch.optim.Adam(model.parameters(), lr=float(train["lr"]))
     if ckpt is not None:
-        model.load_state_dict(ckpt["model"], strict=False)
+        model.load_state_dict(ckpt["model"], strict=True)
         optimizer.load_state_dict(ckpt["optimizer"])
 
     from .env import PPOAdapter

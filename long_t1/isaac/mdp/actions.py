@@ -18,7 +18,7 @@ class T1JointPositionAction(ActionTerm):
         self._target = self._command[:, state.legs].clone()
         self._raw = torch.zeros_like(self._target)
         self._interpolate = cfg.interpolate
-        if self._interpolate and (env.sim.physics_manager.handles_decimation() or env.cfg.decimation % 4):
+        if self._interpolate and (env.sim.backend_manager.handles_decimation() or env.cfg.decimation % 4):
             raise ValueError("200 Hz interpolation requires four target updates per control step")
         self._scale = state.home.new_tensor(cfg.action_scale).repeat(4)
         if self._scale.shape != (12,) or not (self._scale > 0).all() or not 0 <= cfg.lift_bias_m <= 0.12:
@@ -57,6 +57,13 @@ class T1JointPositionAction(ActionTerm):
         command = state.home + state._actions * self._scale
         if self.cfg.lift_bias_m:
             command += lift_bias(state.clock.preview(state.moving).swing, self.cfg.lift_bias_m)
+        if state.dr is not None:
+            if self._env.common_step_counter % 5 == 0:
+                state.dr.disturb(state.episode_length_buf * self._env.step_dt)
+            command = (
+                torch.lerp(command, state.home + state.prev * self._scale, state.dr.lag.clamp(0, 1))
+                + state.dr.bias
+            )
         self._start = self._target
         self._target = command.clamp(state.lo, state.hi)
         self._substep = 0

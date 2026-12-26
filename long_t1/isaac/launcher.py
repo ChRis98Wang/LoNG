@@ -6,7 +6,7 @@ from . import TASK_ID
 
 
 @contextmanager
-def launch(settings, seed):
+def launch(settings, seed, task_id=TASK_ID):
     import gymnasium as gym
     from isaaclab.app import launch_simulation
 
@@ -14,7 +14,7 @@ def launch(settings, seed):
 
     cfg = make_env_cfg(settings, seed)
     with launch_simulation(cfg=cfg, launcher_args={"device": cfg.sim.device, "device_explicit": True}):
-        env = gym.make(TASK_ID, cfg=cfg)
+        env = gym.make(task_id, cfg=cfg)
         try:
             yield env.unwrapped
         finally:

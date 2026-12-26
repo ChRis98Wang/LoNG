@@ -25,5 +25,5 @@ def launch_pure_toy_trot(settings: dict[str, Any], seed: int) -> Iterator[Any]:
     """Launch pure LoNG 7-terrain + Toy special foothold + universal Trot environment."""
     from .launcher import launch
 
-    with launch(settings, seed) as env:
+    with launch(settings, seed, task_id=PURE_TOY_TROT_TASK_ID) as env:
         yield env

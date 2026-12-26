@@ -5,7 +5,7 @@ steps = 64
 iterations = 2000
 hidden = 512
 epochs = 5
-minibatches = 4
+minibatches = 16
 lr = 0.0001
 initial_std = 0.23
 save_every = 50
@@ -66,12 +66,12 @@ enable_edge_noise = true
 edge_gradient_threshold = 0.08
 edge_dilation_radius = 1
 edge_noise_probability = 0.85
-edge_noise_mode = "max_depth"
+edge_noise_mode = "invalid"
 enable_hole_noise = true
 hole_probability = 0.50
 hole_scale = 8
 hole_threshold = 0.58
-hole_temporal_speed = 0.10
+
 
 [domain_rand]
 friction_range = [0.5, 2.0]
@@ -97,7 +97,7 @@ scenes = ["flat", "post", "l_wall", "u_wall", "stairs", "mixed", "toy"]
 window = 64
 promote = 0.65
 demote = 0.20
-pos_tol_m = 0.50
+pos_tol_m = 0.20
 yaw_tol_rad = 0.10
 hold_s = 2.0
 
@@ -108,10 +108,11 @@ foothold_edt_shaping_weight = 0.35
 collision_event_penalty = 1.20
 light_touch_max_events = 2
 light_touch_max_peak_n = 60.0
-grid_resolution_m = 0.03
+progress_per_m = 1.0
+grid_resolution_m = 0.05
 grid_shape = [40, 30]
-grid_x_bounds_m = [-0.36, 0.84]
-grid_y_bounds_m = [-0.45, 0.45]
+grid_x_bounds_m = [-0.40, 1.60]
+grid_y_bounds_m = [-0.75, 0.75]
 decoder_edge_threshold_m = 0.015
 
 [isaac]

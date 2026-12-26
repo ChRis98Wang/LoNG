@@ -65,22 +65,18 @@ def reward(*, robot, distance, heading, speed, tilt, angular, force, slip, gap,
     accel = np.square(action - 2 * previous + older).sum(1)
     size = np.square(action).sum(1)
 
-    moving = (1.0 - standing) * (speed > 0.08).astype(float)
-    diag_sync = 1.0 - 0.5 * (np.abs(contacts[:, 0] - contacts[:, 3]) + np.abs(contacts[:, 1] - contacts[:, 2]))
-    bound_or_pace = 0.5 * (
-        (1.0 - np.abs(contacts[:, 0] - contacts[:, 1])) * (1.0 - np.abs(contacts[:, 2] - contacts[:, 3]))
-        * np.abs(contacts[:, 0] - contacts[:, 2])
-        + (1.0 - np.abs(contacts[:, 0] - contacts[:, 2])) * (1.0 - np.abs(contacts[:, 1] - contacts[:, 3]))
-        * np.abs(contacts[:, 0] - contacts[:, 1])
-    )
-    trot_weight = float(robot.get("trot_support_weight", 0.35))
-    anti_bp_weight = float(robot.get("anti_bound_pace_weight", 0.45))
+    fl,fr,rl,rr = (contacts>0).T
+    diagonal = (fl & rr & ~fr & ~rl) | (fr & rl & ~fl & ~rr)
+    wrong = ((fl==fr)&(rl==rr)&(fl!=rl)) | ((fl==rl)&(fr==rr)&(fl!=fr))
+    matched = ((contacts>0)==(desired>.5)).all(1)
+    activity = phase.activity.numpy() if hasattr(phase,"activity") else 0.
+    gait = activity*(robot.get("trot_support_weight",0.)*(diagonal&matched)
+                     - robot.get("anti_bound_pace_weight",0.)*wrong)
 
     stability = (1.0 - 3.0 * tilt - .045 * np.square(angular).sum(1)
                  - robot["contact_weight"] * match_error
                  - robot["clearance_weight"] * miss / .05
-                 + trot_weight * moving * diag_sync
-                 - anti_bp_weight * moving * bound_or_pace
+                 + gait
                  - .6 * slip.mean(1) - .001 * np.maximum(force - 125, 0).sum(1)
                  - .01 * accel - .005 * size - 50 * failed)
 
