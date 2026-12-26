@@ -2,7 +2,6 @@
 
 import torch
 
-from ...terrain import SCENES
 from ..task import DT
 from .state import indices, task_state
 
@@ -24,6 +23,11 @@ def terrain_level(env, env_ids):
 
 
 def episode_records(state, ids):
+    fields = ()
+    if state.experimental:
+        t = state.signals
+        drift = (state.odom.pose[ids, :2] - state.pos[ids, :2]).norm(dim=-1)
+        fields = (t.events[ids], t.peak[ids], t.reached[ids], t.clean[ids], drift)
     summary = torch.stack(
         (
             ids,
@@ -35,12 +39,13 @@ def episode_records(state, ids):
             state.distance[ids],
             state.heading[ids].abs(),
             *state.stats[ids].unbind(-1),
+            *fields,
         ),
         -1,
     )
     rows = []
-    for i, j, ok, bad, cap, ticks, d, yaw, slip, mae, tilt, peak in summary.tolist():
-        name = SCENES[int(j)]
+    for i, j, ok, bad, cap, ticks, d, yaw, slip, mae, tilt, peak, *toy in summary.tolist():
+        name = state.scenes[int(j)]
         rows.append(
             dict(
                 env=int(i),
@@ -57,6 +62,18 @@ def episode_records(state, ids):
                 warmup=state.warmup,
             )
         )
-        if state.scene_name == "curriculum":
-            state.curriculum.record(name, bool(ok))
+        reached, clean = False, False
+        if toy:
+            events, force, reached, clean, drift = toy
+            rows[-1]["odom_error_m"] = drift
+            if name.startswith("toy"):
+                rows[-1].update(
+                    toy_events=int(events),
+                    toy_peak_n=force,
+                    reached=bool(reached),
+                    light_touch_ok=bool(clean),
+                    zero_collision=bool(reached and not bad and not events),
+                )
+        if state.scene_name == "curriculum" and int(j) == state.curriculum.level:
+            state.record(name, bool(ok), bool(reached), bool(clean))
     return rows

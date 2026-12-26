@@ -10,7 +10,6 @@ Separates:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -93,39 +92,13 @@ def update_collision_debouncer_np(
     return new_event, log_delta, over, still_in, next_clear, next_peak
 
 
-def toy_stability(env: Any) -> Any:
-    """Stability channel (gamma=0.95) for LoNG-Toy-T1-v0."""
-    from .rewards import stability as base_stability
-    from .state import task_state
+def toy_stability(env):
+    from .rewards import stability
 
-    state = task_state(env)
-    base = base_stability(env)
-    cfg: ToyRewardCfg = state.toy_reward_cfg
-
-    step_pen = (
-        cfg.collision_event_penalty * state.new_collision_event.float()
-        + cfg.collision_log_peak_weight * state.collision_log_peak_delta
-        + cfg.collision_duration_weight * state.in_toy_contact.float() * env.step_dt
-        + cfg.proximity_weight * state.toy_proximity_risk * env.step_dt
-    )
-    out = base - step_pen
-    env.extras["reward_channels"][:, 0] = out
-    return out
+    return stability(env)
 
 
-def toy_navigation(env: Any) -> Any:
-    """Navigation channel (gamma=0.997) for LoNG-Toy-T1-v0."""
-    from .rewards import navigation as base_navigation
-    from .state import task_state
+def toy_navigation(env):
+    from .rewards import navigation
 
-    state = task_state(env)
-    base = base_navigation(env)
-    cfg: ToyRewardCfg = state.toy_reward_cfg
-
-    bonus_val = cfg.zero_collision_bonus if cfg.strict_zero_collision else cfg.light_touch_bonus
-    arrival_bonus = bonus_val * state.just_achieved_clean_arrival.float()
-
-    guard = state.route_guard_reward if cfg.route_guard_enabled else 0.0
-    out = base + arrival_bonus + guard
-    env.extras["reward_channels"][:, 1] = out
-    return out
+    return navigation(env)

@@ -1,0 +1,188 @@
+"""CLI entrypoint for LoNG-Toy-T1-v0 reusing real 8-arg `long_t1.train.run` on Newton MJWarp."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any, Sequence
+
+import torch
+import yaml
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+from .. import train as long_train
+from ..ppo import PPOConfig
+from ..run import load_config, make_model, setup
+from . import toy_register
+
+
+def load_settings(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".toml":
+        if tomllib is None:
+            raise RuntimeError("Python 3.11+ tomllib required to read TOML configs")
+        return tomllib.loads(text)
+    return yaml.safe_load(text) or {}
+
+
+def build_long_cfg_from_toy_yaml(
+    toy_cfg: dict[str, Any], base_cfg: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Merge toy_isaac.yaml onto LoNG's native configs/t1.toml and enforce Newton MJWarp."""
+    cfg = load_config(None) if base_cfg is None else base_cfg
+    cfg["backend"] = "isaaclab"
+    cfg["toy"] = toy_cfg
+    if toy_cfg["task"]["mode"] != "fan_oneway":
+        raise ValueError("This branch supports one-way traversal")
+    cfg["task"]["pos_tol_m"] = 0.14
+
+    train_src = toy_cfg.get("train", {})
+    train_dst = cfg.setdefault("train", {})
+    if "device" in train_src:
+        train_dst["device"] = train_src["device"]
+    if "num_envs" in train_src:
+        train_dst["num_envs"] = int(train_src["num_envs"])
+    if "rollout_steps" in train_src:
+        train_dst["steps"] = int(train_src["rollout_steps"])
+    if "steps" in train_src:
+        train_dst["steps"] = int(train_src["steps"])
+    if "iterations" in train_src:
+        train_dst["iterations"] = int(train_src["iterations"])
+    if "seed" in train_src:
+        train_dst["seed"] = int(train_src["seed"])
+    if "lr" in train_src:
+        train_dst["lr"] = float(train_src["lr"])
+
+    ppo_src = toy_cfg.get("ppo", {})
+    ppo_dst = cfg.setdefault("ppo", {})
+    if "gamma_stab" in ppo_src and "gamma_nav" in ppo_src:
+        ppo_dst["gamma"] = [float(ppo_src["gamma_stab"]), float(ppo_src["gamma_nav"])]
+    if "lam_stab" in ppo_src and "lam_nav" in ppo_src:
+        ppo_dst["lam"] = [float(ppo_src["lam_stab"]), float(ppo_src["lam_nav"])]
+    for k in ("clip", "value_clip", "entropy", "reconstruction", "symmetry", "max_grad_norm", "target_kl"):
+        if k in ppo_src:
+            ppo_dst[k] = float(ppo_src[k])
+    if "epochs" in ppo_src:
+        train_dst["epochs"] = int(ppo_src["epochs"])
+    if "minibatches" in ppo_src:
+        train_dst["minibatches"] = int(ppo_src["minibatches"])
+
+    scene_src = toy_cfg.get("scene", {})
+    isaac_dst = cfg.setdefault("isaac", {})
+    isaac_dst["physics"] = "newton_mjwarp"
+    if "physics_hz" in scene_src:
+        isaac_dst["physics_hz"] = int(scene_src["physics_hz"])
+    if "layout_seed" in scene_src:
+        isaac_dst["layout_seed"] = int(scene_src["layout_seed"])
+    if "camera_name" in scene_src:
+        isaac_dst["camera_name"] = str(scene_src["camera_name"])
+    if "depth_mode" in scene_src:
+        isaac_dst["depth_mode"] = str(scene_src["depth_mode"])
+    return cfg
+
+
+def build_ppo_config(cfg: dict[str, Any]) -> PPOConfig:
+    train = cfg["train"]
+    ppo_raw = dict(cfg["ppo"])
+    if "gamma" in ppo_raw and not isinstance(ppo_raw["gamma"], tuple):
+        ppo_raw["gamma"] = tuple(float(v) for v in ppo_raw["gamma"])
+    if "lam" in ppo_raw and not isinstance(ppo_raw["lam"], tuple):
+        ppo_raw["lam"] = tuple(float(v) for v in ppo_raw["lam"])
+    allowed = set(PPOConfig.__dataclass_fields__.keys())
+    filtered = {k: v for k, v in ppo_raw.items() if k in allowed}
+    filtered["epochs"] = int(train["epochs"])
+    filtered["minibatches"] = int(train["minibatches"])
+    return PPOConfig(**filtered)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Train LoNG-Toy-T1-v0 on Newton MJWarp with the FMN toy curriculum and recurrent LoNG PPO"
+    )
+    parser.add_argument("--config", type=Path, default=Path("configs/toy_isaac.yaml"))
+    parser.add_argument("--out", type=Path, default=Path("runs/long_fmn"))
+    parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--scene", type=str)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--num-envs", type=int, default=None)
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--iterations", type=int, default=None)
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--minibatches", type=int, default=None)
+    parser.add_argument("--layout-seed", type=int)
+    parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
+    args = parser.parse_args(argv)
+
+    latest = args.out / "latest.pt"
+    if latest.exists() and (args.resume is None or latest.resolve() != args.resume.resolve()):
+        raise FileExistsError(f"Refusing to overwrite {latest}. Choose --resume or a new --out.")
+    ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    if ckpt is not None:
+        cfg = ckpt["config"]
+        if cfg.get("actor_schema") != "t1-odo-z-v1":
+            raise ValueError("Legacy ground-truth inputs are incompatible. Train this task from scratch.")
+    else:
+        raw_settings = load_settings(args.config)
+        cfg = build_long_cfg_from_toy_yaml(raw_settings)
+    cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"
+
+    cfg["actor_schema"] = "t1-odo-z-v1"
+    cfg["camera"]["max_depth"] = 6.0
+    cfg["task"]["pos_tol_m"] = min(0.14, cfg["task"]["pos_tol_m"])
+    train = cfg["train"]
+    if args.scene:
+        cfg["toy"]["scene"]["name"] = args.scene
+    if args.seed is not None:
+        train["seed"] = args.seed
+    if args.num_envs is not None:
+        train["num_envs"] = args.num_envs
+    if args.steps is not None:
+        train["steps"] = args.steps
+    if args.iterations is not None:
+        train["iterations"] = args.iterations
+    if args.device is not None:
+        train["device"] = args.device
+    if args.lr is not None:
+        train["lr"] = args.lr
+    if args.epochs is not None:
+        train["epochs"] = args.epochs
+    if args.minibatches is not None:
+        train["minibatches"] = args.minibatches
+    if args.layout_seed is not None:
+        cfg["isaac"]["layout_seed"] = args.layout_seed
+        if "toy" in cfg:
+            cfg["toy"]["scene"]["layout_seed"] = args.layout_seed
+    if args.smoke:
+        train["num_envs"] = min(int(train.get("num_envs", 16)), 16)
+        train["steps"] = min(int(train.get("steps", 16)), 16)
+        train["iterations"] = min(int(train.get("iterations", 3)), 3)
+        train["minibatches"] = min(int(train.get("minibatches", 2)), 2)
+
+    start = int(ckpt["iteration"]) if ckpt is not None else 0
+    device = str(train["device"])
+    seed = int(train["seed"]) + start
+    setup(device, int(train.get("threads", 1)), seed)
+    ppo = build_ppo_config(cfg)
+    model = make_model(cfg, device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=float(train["lr"]))
+    if ckpt is not None:
+        model.load_state_dict(ckpt["model"], strict=True)
+        optimizer.load_state_dict(ckpt["optimizer"])
+        for group in optimizer.param_groups:
+            group["lr"] = float(train["lr"])
+
+    from .env import PPOAdapter
+
+    with toy_register.launch_toy(cfg, seed) as raw:
+        env = PPOAdapter(raw)
+        long_train.run(env, cfg, model, optimizer, ppo, args.out, start, ckpt)
+
+
+if __name__ == "__main__":
+    main()

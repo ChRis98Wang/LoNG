@@ -27,11 +27,12 @@ def collect(env, model, state, obs, steps, device):
     """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
     state0 = state
     autoreset = getattr(env, "autoreset", False)
-    observations = []
+    batch = {key: v.new_empty((steps,*v.shape)) for key,v in obs.items()}
     actions, logps, values, rewards, terminal, timeout = [], [], [], [], [], []
     finals, records = [], []
     for tick in range(steps):
-        observations.append(obs)
+        for key,v in obs.items():
+            batch[key][tick].copy_(v)
         out = model(obs, state)
         sample = out.dist.sample()
         actions.append(sample)
@@ -60,7 +61,6 @@ def collect(env, model, state, obs, steps, device):
     future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
     for tick, ids, v in finals:
         future[tick, ids] = v
-    batch = {k: torch.stack([o[k] for o in observations]) for k in obs}
     args = (batch, state0, torch.stack(actions), torch.stack(logps), value,
             torch.stack(rewards).to(device), future, torch.stack(terminal).to(device),
             torch.stack(timeout).to(device))
@@ -162,7 +162,16 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         physics = "IsaacLab/" + cfg["isaac"]["physics"]
     camera = cfg["camera"]
     if ckpt:
-        env.curriculum = Curriculum(**ckpt["curriculum"])
+        saved = ckpt["curriculum"]
+        if "toy" in cfg:
+            from dataclasses import asdict
+            if set(saved)!=set(asdict(env.curriculum)):
+                raise ValueError("Incompatible toy curriculum. Restart with the sensor-only task.")
+            for key, value in saved.items():
+                setattr(env.curriculum,key,value)
+            env.env.command_manager.get_term("goal").state.camera.total_steps = cfg.get("camera_ticks",start*steps)
+        else:
+            env.curriculum = Curriculum(**saved)
     out.mkdir(exist_ok=True, parents=True)
     write_json(out / f"settings_{start:07d}.json", cfg)
     print(f"device={device} physics={physics} camera=tof_main "
@@ -172,13 +181,20 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
     state = model.initial_state(n)
     end = start + train["iterations"]
     for it in range(start + 1, end + 1):
+        if torch.device(device).type == "cuda":
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
         batch, state, obs, records = collect(env, model, state, obs, steps, device)
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t1 = time.perf_counter()
         metrics = update(model, optimizer, *batch, cfg=ppo)
+        if torch.device(device).type == "cuda":
+            torch.cuda.synchronize(device)
         t2 = time.perf_counter()
+        metrics.update(collect_samples_per_s=round(n*steps/(t1-t0),1),
+                       update_samples_per_s=round(n*steps/(t2-t1),1))
         metrics.update(iteration=it, samples=n*steps, episodes=len(records),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
                        update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
@@ -194,10 +210,18 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)
             for key in ("slip_m_s", "phase_mae", "distance_m", "peak_sampled_n"):
                 metrics[key] = sum(r[key] for r in records)/len(records)
+            for key in ("toy_events","reached","light_touch_ok","zero_collision","odom_error_m"):
+                values = [r[key] for r in records if key in r]
+                if values:
+                    metrics[key]=sum(values)/len(values)
+            if any("toy_peak_n" in r for r in records):
+                metrics["toy_peak_n"]=max(r.get("toy_peak_n",0) for r in records)
             for record in records:
                 write_json(out / "episodes.jsonl", dict(iteration=it, **record), append=True)
         print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
         if it % train["save_every"] == 0 or it == end:
+            if "toy" in cfg:
+                cfg["camera_ticks"] = env.env.command_manager.get_term("goal").state.camera.total_steps
             save(latest, cfg, it, model, optimizer, env.curriculum)
         del batch
 

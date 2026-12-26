@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 from ..toy_world import TOY_COUNTS, TOY_SCENES
 from .toy_dr import tier_for_toy_count
@@ -75,15 +74,7 @@ class ToyCurriculum:
         return self.level
 
 
-def toy_terrain_level(env: Any, env_ids: Any) -> float:
-    """Isaac Lab CurriculumTerm callback updating ToyCurriculum on episode termination."""
-    from .state import task_state
+def toy_terrain_level(env, env_ids):
+    from .curriculums import terrain_level
 
-    state = task_state(env)
-    if getattr(state, "pending_transition", False):
-        done_ids = env_ids[env.reset_buf[env_ids]]
-        for idx in done_ids.tolist():
-            reached = bool(state.arrived[idx].item())
-            lt_ok = bool(state.light_touch_ok[idx].item())
-            state.toy_curriculum.record(reached=reached, light_touch_ok=lt_ok)
-    return float(state.toy_curriculum.level)
+    return terrain_level(env, env_ids)

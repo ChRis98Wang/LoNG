@@ -29,8 +29,8 @@ TOY_BUDGET_S: dict[str, float] = {
 @dataclass(frozen=True)
 class ToyFieldSpec:
     zone_x_min: float = 0.45
-    zone_x_max: float = 3.05          # 2.6 m corridor
-    zone_y_half: float = 0.55         # 1.1 m corridor width
+    zone_x_max: float = 3.05  # 2.6 m corridor
+    zone_y_half: float = 0.55  # 1.1 m corridor width
     grid_nx: int = 16
     grid_ny: int = 8
     height_min: float = 0.025
@@ -118,7 +118,7 @@ def toy_courses(
 
     boxes = np.zeros((num_lanes, max_boxes, 5), dtype=np.float32)
     for j, cnt in enumerate(counts):
-        boxes[j] = toy_layout(cnt, seed=seed + j * 1009, spec=spec, max_boxes=max_boxes)
+        boxes[j] = toy_layout(cnt, seed=seed + TOY_COUNTS.index(cnt) * 1009, spec=spec, max_boxes=max_boxes)
     return offsets, boxes, num_lanes
 
 
@@ -128,7 +128,7 @@ def sample_fan_goal_np(
     spec: ToyFieldSpec = ToyFieldSpec(),
 ) -> np.ndarray:
     """Sample one-way fan goals [N, 3] -> (goal_x, goal_y, goal_yaw) aligned with TOY_DISTILL."""
-    half_rad = math.radians(0.5 * spec.fan_fov_deg)
+    half_rad = min(math.radians(0.5 * spec.fan_fov_deg), math.atan2(spec.zone_y_half - 0.15, spec.goal_x))
     angles = rng.uniform(-half_rad, half_rad, size=(num_envs,))
     # Project ray from origin onto x = goal_x, clamped to corridor width
     goal_x = np.full((num_envs,), spec.goal_x, dtype=np.float32)

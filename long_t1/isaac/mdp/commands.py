@@ -5,14 +5,14 @@ from isaaclab.managers import CommandTerm, CommandTermCfg
 from isaaclab.utils import configclass
 
 from ...task import BUDGET_S
-from ..task import sample_goals
 from .state import T1State
 
 
 class NavigationGoal(CommandTerm):
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        self.state = T1State(env)
+        state_cls = getattr(env.cfg, "state_cls", T1State)
+        self.state = state_cls(env)
 
     @property
     def command(self) -> torch.Tensor:
@@ -20,7 +20,7 @@ class NavigationGoal(CommandTerm):
 
     def _resample_command(self, env_ids):
         state = self.state
-        state.goals[env_ids] = sample_goals(state.levels[env_ids], generator=state.rng, warmup=state.warmup)
+        state.goals[env_ids] = state.sample(env_ids)
 
     def _update_metrics(self):
         # Episode statistics use the pre-reset state in the curriculum term.
