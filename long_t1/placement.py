@@ -32,10 +32,13 @@ class Lattice(nn.Module):
         self.register_buffer("offsets", offsets, persistent=False)
         self.register_buffer("cost", offsets.square().sum(-1) / SPAN**2, persistent=False)
 
-    def forward(self, proprio: Tensor, goal: Tensor) -> Tensor:
+    def nominal(self, proprio: Tensor, goal: Tensor) -> Tensor:
         # A short velocity lead plus a small goal bias. No true body velocity.
         advance = (0.15 * proprio[..., :2] + 0.02 * goal[..., :2]).clamp(-0.06, 0.06)
-        return self.neutral[:, None, :] + advance[..., None, None, :] + self.offsets
+        return self.neutral + advance[..., None, :]
+
+    def forward(self, proprio: Tensor, goal: Tensor) -> Tensor:
+        return self.nominal(proprio, goal).unsqueeze(-2) + self.offsets
 
     def reference_index(self, labels):
         """One common endpoint reference; never average across disjoint gaps."""

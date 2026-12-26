@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover
 from .. import train as long_train
 from ..placement import METHODS, SCHEMA
 from ..ppo import PPOConfig
-from ..run import RISK_SCHEMA, load_config, make_model, setup
+from ..run import RISK_SCHEMA, load_config, make_model, setup, validate_pff
 from . import toy_register
 from .staged import configure, staged
 
@@ -114,12 +114,18 @@ def build_ppo_config(cfg: dict[str, Any]) -> PPOConfig:
 
 def configure_placement(cfg, method, resuming=False):
     """Lock method identity on resume, including equal-shaped probability/clearance heads."""
-    saved = "pff15" if "pff" in cfg else cfg.get("placement", {}).get("method")
+    if method is not None and method not in (*METHODS, "pff-lite"):
+        raise ValueError(f"Unknown foothold method: {method}")
+    if "pff" in cfg:
+        validate_pff(cfg)
+    saved = "pff-lite" if "pff" in cfg else cfg.get("placement", {}).get("method")
     if resuming and method is not None and method != saved:
         raise ValueError("Cannot change foothold method on resume")
-    if not resuming and method == "pff15":
-        cfg["pff"] = {"schema": "t1-pff-v1", "recent": 64, "long": 136}
-        cfg["train"].update(hidden=448, num_envs=128, steps=32)
+    if not resuming and method == "pff-lite":
+        from ..pff import HIDDEN, PFF_CONFIG
+
+        cfg["pff"] = PFF_CONFIG.copy()
+        cfg["train"].update(hidden=HIDDEN, num_envs=128, steps=32)
         cfg["ppo"].update(risk_field=0.0, placement_weight=0.5)
     elif not resuming and method is not None:
         cfg["placement"] = {"method": method, "schema": SCHEMA}
@@ -132,7 +138,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument("--config", type=Path, default=Path("configs/toy_isaac.yaml"))
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--foothold-method", choices=(*METHODS, "pff15"),
+    parser.add_argument("--foothold-method", choices=(*METHODS, "pff-lite"),
                         help="Choose one toy placement head. Omit to keep the original Risk baseline.")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--scene", type=str)

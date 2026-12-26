@@ -6,6 +6,7 @@ import subprocess
 from argparse import Namespace
 
 import pytest
+
 from scripts import monitor_long as board
 
 
@@ -163,3 +164,37 @@ def test_placement_and_pff_use_their_own_denominators(tmp_path):
     assert data["pff_land_brier"] == pytest.approx(0.4)
     assert "pff_land_brier" not in report["points"][0]
     assert "selected_hit_rate_2cm" not in report["points"][2]
+
+
+def test_pff_lite_window_weighting_and_metadata(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    log = board.Log(path)
+    write(path, 1, method="pff15", experiment_id="T1-20261226-02", pff_land_brier=0.1,
+          pff_valid_fraction=1, accepted_samples=60)
+    old = log.report(100, set())["summary"]
+    assert old["method"] == "pff15" and old["pff_land_brier"] == pytest.approx(0.1)
+    info = {"method": "pff-lite", "experiment_id": "T1-20261226-03"}
+    for i, (n, frac, swing, roll) in enumerate(((20, 0, 0.9, 0.9), (50, 0.2, 0.1, 0.4), (30, 1, 0.5, 0)), 2):
+        write(path, i, **info, accepted_samples=n, pff_valid_fraction=frac,
+              pff_swing_brier=swing, pff_roll_brier=roll)
+    result = log.report(100, set(board.PFF_BRIER))
+    s = result["summary"]
+    assert board.latest_course(path) == info
+    assert {k: s[k] for k in info} == info
+    assert s["begin"] == 2 and "pff_land_brier" not in s
+    assert not set(board.PFF_BRIER).intersection(result["points"][0])
+    assert s["pff_valid_fraction"] == pytest.approx(0.4)
+    assert s["pff_swing_brier"] == pytest.approx(0.4)
+    assert s["pff_roll_brier"] == pytest.approx(0.1)
+    assert board.identity_fields({"method": "<img>", "experiment_id": "=1+1"}) == {}
+    node = shutil.which("node")
+    if node:
+        source = board.PAGE.read_text(encoding="utf-8").split("<script>")[1].split('$("pause").onclick')[0]
+        js = """
+        const run = {name:"t1",summary:DATA};
+        console.log(JSON.stringify([card(run), summaryText([run]), tableText([run])]));
+        """.replace("DATA", json.dumps(s))
+        for text in json.loads(subprocess.check_output([node], text=True, input=source + js)):
+            assert "pff-lite" in text and "T1-20261226-03" in text
+            assert "PFF 摆动含落地 Brier" in text and "PFF 后轮滚动 Brier" in text
+            assert "PFF 落地 Brier" not in text

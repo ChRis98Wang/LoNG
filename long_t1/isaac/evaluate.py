@@ -83,9 +83,7 @@ def evaluate(
             camera.total_steps = evaluation_ticks(cfg, iteration, dr_mode)
             cfg["isaac"]["evaluation_camera_ticks"] = camera.total_steps
         obs, _ = env.reset()
-        state = model.initial_state(episodes)
-        if "pff" not in cfg:
-            state = state[:2]
+        state = model.initial_state(episodes)[:2]
         initial = env.command_manager.get_command("goal").tolist()
         trace = getattr(env.command_manager.get_term("goal").state, "placement_trace", None)
         while len(rows) < episodes:

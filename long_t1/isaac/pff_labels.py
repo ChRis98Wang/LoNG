@@ -1,4 +1,4 @@
-"""Static geometry supervision for the 250 PFF logits. Training only."""
+"""Static geometry supervision for the PFF-Lite swing and rolling fields."""
 
 import torch
 from torch import Tensor
@@ -7,20 +7,25 @@ from torch.nn import functional as F
 from ..phase import PhaseConfig
 from .placement_labels import _STEP, PlacementLabels
 
-_WIDTHS = (100, 100, 50)
-_GROUPS = ("land", "swing", "roll")
+FIELD_WIDTHS = (4 * 25, 2 * 25)
+FIELD_DIM = sum(FIELD_WIDTHS)
+_GROUPS = ("swing", "roll")
 
 
 class PFFLabels(PlacementLabels):
-    """Landing, nominal swing including landing, and rear-wheel rolling risk.
+    """Swing for all feet and rolling for the rear wheels, both including landing.
 
-    Reuse the lane rasters for all three heads. For each rear wheel, take the
+    Landing and clearance stay in the diagnostic reference returned by both().
+    Swing already includes the endpoint and rolling starts at that same point.
+    Neither field needs a separate landing output. For each rear wheel, take the
     maximum footprint probability along a straight support segment, including
     both endpoints. This is a sampled lower bound on the swept union under a
     common position error (up to raster error). It can miss grazing contacts,
     simultaneous partial overlaps and turns. The offline 8x8 swept-intersection
     reference is more expensive and measures a different quantity.
     """
+
+    output_dim = FIELD_DIM
 
     def __init__(self, boxes_cpu: Tensor, device, phase_cfg: PhaseConfig, *, intervals: int = 12):
         if intervals < 1:
@@ -42,7 +47,7 @@ class PFFLabels(PlacementLabels):
         candidates: Tensor,
         speed_xy: Tensor,
     ) -> Tensor:
-        """Return [N,250] in FL, FR, RL, RR order, then RL and RR for roll.
+        """Return [N,150] with swing in FL, FR, RL, RR order, then roll in RL, RR order.
 
         Candidates and the estimated velocity are in the current yaw frame.
         Feet, pos, yaw and levels are training-only simulator measurements.
@@ -59,7 +64,7 @@ class PFFLabels(PlacementLabels):
         candidates: Tensor,
         speed_xy: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        """Return reference labels [N,4,25,3] and packed risk targets [N,250] together."""
+        """Return reference labels [N,4,25,3] and packed risk targets [N,150] together."""
         n = levels.shape[0]
         if candidates.shape != (n, 4, 25, 2) or speed_xy.shape != (n, 2):
             raise ValueError("expected [N,4,25,2] candidates and [N,2] estimated velocity")
@@ -82,7 +87,7 @@ class PFFLabels(PlacementLabels):
         wheel = (2 * levels.int() + 1)[:, None, None, None] * (self.nx * self.ny)
         sampled = self._landing(wheel, x, y)[..., 0].amax(-1)
         roll = torch.maximum(land[:, 2:], sampled)
-        return labels, torch.cat((land.flatten(1), swing.flatten(1), roll.flatten(1)), dim=-1)
+        return labels, torch.cat((swing.flatten(1), roll.flatten(1)), dim=-1)
 
 
 def field_loss(
@@ -95,21 +100,21 @@ def field_loss(
     Mask out empty-lane warmup rows. Divide the loss by the full minibatch
     size so a single toy episode cannot dominate an otherwise flat batch.
     Telemetry is conditional on valid rows. A zero valid fraction means
-    all three risk metrics are placeholders, not recorded performance.
+    the risk statistics are placeholders.
     """
-    if logits.shape != target.shape or logits.shape[-1] != sum(_WIDTHS):
-        raise ValueError("expected matching (...,250) PFF logits and targets")
+    if logits.ndim == 0 or logits.shape != target.shape or logits.shape[-1] != FIELD_DIM:
+        raise ValueError(f"expected matching (...,{FIELD_DIM}) PFF-Lite logits and targets")
     if valid is not None and valid.shape != logits.shape[:-1]:
         raise ValueError("expected one valid flag per PFF sample")
     weight = torch.ones_like(logits[..., 0], dtype=torch.float32) if valid is None else valid.float()
     loss = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
-    groups = loss.split(_WIDTHS, -1)
+    groups = loss.split(FIELD_WIDTHS, -1)
     total = torch.stack([(value.mean(-1) * weight).mean() for value in groups]).mean()
     with torch.no_grad():
         telemetry = {"pff_valid_fraction": weight.mean()}
         norm = weight / weight.sum().clamp_min(1)
-        predictions = logits.sigmoid().split(_WIDTHS, -1)
-        for key, pred, label in zip(_GROUPS, predictions, target.split(_WIDTHS, -1), strict=True):
+        predictions = logits.sigmoid().split(FIELD_WIDTHS, -1)
+        for key, pred, label in zip(_GROUPS, predictions, target.split(FIELD_WIDTHS, -1), strict=True):
             telemetry[f"pff_{key}_brier"] = ((pred - label).square().mean(-1) * norm).sum()
             telemetry[f"pff_{key}_target_mean"] = (label.mean(-1) * norm).sum()
             telemetry[f"pff_{key}_pred_mean"] = (pred.mean(-1) * norm).sum()

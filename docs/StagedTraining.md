@@ -1,20 +1,22 @@
-# T1 分阶段训练 · 七路复现
+# T1 分阶段训练 · PFF-Lite 与对照组
 
-实验编号为 `T1-20261226-02`。每次改动在 [实验记录](ExperimentLog.md) 追加一节。下列命令均在相应分支根目录、已有 Isaac Lab 3.1 与 Newton MJWarp 的 Python 环境中执行。各分支使用独立 checkout 或 worktree。每个进程只看一张卡，卡号均为示例。运行前确认 GPU 空闲。不要在有训练进程的工作树中切换分支。
+本分支的 PFF-Lite 实验编号为 `T1-20261226-03`，其余分阶段对照保留 `T1-20261226-02`。每次改动在 [实验记录](ExperimentLog.md) 追加一节。下列命令均在相应分支根目录、已有 Isaac Lab 3.1 与 Newton MJWarp 的 Python 环境中执行。各分支使用独立 checkout 或 worktree。每个进程只看一张卡，卡号均为示例。运行前确认 GPU 空闲。不要在有训练进程的工作树中切换分支。
 
 ## 先做一次短测
 
-在 `feat/long-pff-15mb` 或 `feat/long-toy-footholds` 执行。示例先用 16 环境、16 步做 3 轮更新，再验证恢复。短测只检查训练链路，不用于判断步态。
+在 `feat/long-pff-lite` 执行。示例先用 16 环境、16 步做 3 轮更新，再验证恢复。短测只检查训练链路，不用于判断步态。
 
 ```bash
 export PFF_GPU=6
 CUDA_VISIBLE_DEVICES="$PFF_GPU" python -m long_t1.isaac.toy_train \
-  --foothold-method pff15 --smoke --out runs/check_pff
+  --foothold-method pff-lite --smoke --out runs/check_pff_lite
 CUDA_VISIBLE_DEVICES="$PFF_GPU" python -m long_t1.isaac.toy_train \
-  --out runs/check_pff --resume runs/check_pff/latest.pt --iterations 1
+  --out runs/check_pff_lite --resume runs/check_pff_lite/latest.pt --iterations 1
 ```
 
-其他方法将 pff15 换成方法名。在 FMN 与 Risk 分支省去 `--foothold-method` 和参数值。使用各自的短测目录。
+其他方法将 pff-lite 换成方法名。在 FMN 与 Risk 分支省去 `--foothold-method` 和参数值。使用各自的短测目录。
+
+旧 PFF15 使用 `feat/long-pff-15mb`。本分支拒绝旧 PFF15 的训练、导出和恢复，旧日志仍能查看。短测后在新目录正式训练，避免继承短测的环境数、步长与分批配置。
 
 ## 正式训练
 
@@ -29,13 +31,13 @@ python scripts/train_placements.py --gpus 1,3,4,5 --envs 256 --steps 64 \
   --iterations 50000 --out runs/t1_v2
 ```
 
-### 新增 PFF15
+### PFF-Lite
 
-在 `feat/long-pff-15mb` 运行。请指定 pff15，省略会使用原 Risk 入口。内存状态较大，先用 128 × 32，显存峰值与有效吞吐须实测。可通过 `--methods pff15` 单独使用批量启动器。
+在 `feat/long-pff-lite` 运行。请指定 pff-lite，省略会使用原 Risk 入口。与 02 版保持同样采样配额，先用 128 × 32，显存峰值与有效吞吐须实测。可通过 `--methods pff-lite` 单独使用批量启动器。
 
 ```bash
 CUDA_VISIBLE_DEVICES="$PFF_GPU" python -m long_t1.isaac.toy_train \
-  --foothold-method pff15 --num-envs 128 --steps 32 --iterations 50000 --out runs/t1_v2/pff15
+  --foothold-method pff-lite --num-envs 128 --steps 32 --iterations 50000 --out runs/t1_03/pff-lite
 ```
 
 ### Task FMN 与 LoNG Risk
@@ -74,18 +76,24 @@ python scripts/audit_toy.py runs/t1_v2/probability --samples 8192000
 
 监控器在本机浏览器打开 http://127.0.0.1:16008 ，支持复制文本和 TSV。可重复传入 `--root` 汇集多个目录。审计命令打印到终端。以同阶段、相同采样量作对照，观察失败原因、最近距离、到达后剩余时间、最长连续停稳和中断条件，再查 `stop_kl`、`stop_exact_kl` 与 `effective_epochs`。自适应学习率在首遍未完成且 KL 拒绝时乘 0.65，完整低 KL 更新时乘 1.04。默认上下界为 1e-6 和 2e-5。
 
+## PFF-Lite 的状态与监控
+
+策略输入依次为 `grid[1,2,40,30]`、`proprio[1,47]`、`goal[1,5]`、`phase[1,8]`、`timing[1,2]` 和 `sru[2,1,448]`。全为 FP32。每 20 ms 回送 `next_sru`，在新回合清零。输出 `action[1,12]` 为限幅和 PD 缩放前的均值，`logits[1,150]` 依次对应四足摆动含落地和两后轮滚动。里程计仍为相机对齐和目标变换服务。无需再传 `estimated_step` 或维护历史槽位。
+
+监控时分开查看 `pff_swing_brier`、`pff_roll_brier`、`pff_valid_fraction` 与选点覆盖率。标签覆盖率为零时不显示风险精度。几何 Brier 衡量对标签的拟合，实际碰撞需看接触事件。
+
 ## 留出场景与导出
 
-在相应分支评估该分支的权重。建议额外跑多个留出地图种子。每个并行环境只取首回合。示例使用 PFF15，评估命令对其他方法只需替换路径。
+在相应分支评估该分支的权重。建议额外跑多个留出地图种子。每个并行环境只取首回合。示例使用 PFF-Lite，评估命令对其他方法只需替换路径。
 
 ```bash
 for scene in toy_empty_full toy_l0_4; do
   CUDA_VISIBLE_DEVICES="$PFF_GPU" python -m long_t1.isaac.evaluate \
-    --checkpoint runs/t1_v2/pff15/latest.pt --episodes 128 --scene "$scene" \
+    --checkpoint runs/t1_03/pff-lite/latest.pt --episodes 128 --scene "$scene" \
     --layout-seed 3029 --seed 3029 --dr-mode full
 done
-python -m scripts.export_pff --checkpoint runs/t1_v2/pff15/latest.pt \
-  --output runs/t1_v2/pff15/actor.onnx --ticks 1100
+python -m scripts.export_pff --checkpoint runs/t1_03/pff-lite/latest.pt \
+  --output runs/t1_03/pff-lite/actor.onnx --ticks 1100
 ```
 
-PFF15 仅在装有 onnx 和 onnxruntime 的环境中导出。FP32 单文件须小于 15,000,000 字节且逐步状态回送最大绝对误差 ≤1e-4。机载仍需准备 ToF 投影、里程计、目标变换和相位输入，维护 SRU 与记忆状态，并在回合开始清零。导出通过不能替代真机延迟和运动安全测试。
+PFF-Lite 仅在装有 onnx 和 onnxruntime 的环境中导出。FP32 单文件须小于 15,000,000 字节且逐步状态回送最大绝对误差 ≤1e-4。机载仍需准备 ToF 投影、里程计、目标变换和相位输入，维护 SRU 的 h 和 c，并在回合开始清零。导出通过不能替代真机延迟和运动安全测试。

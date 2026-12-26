@@ -12,9 +12,9 @@ from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
 from ..camera import validate_mount
 from ..env import rotate
-from ..staged import distance_gate, nonfoot_failure, staged
 from ..foothold import HeightIndex, ToySignals
 from ..frames import HeadToF
+from ..staged import distance_gate, nonfoot_failure, staged
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
 from ..world import FEET, WHEELS, courses, specification
@@ -77,8 +77,8 @@ class T1State:
             import os
 
             from ...placement import Lattice
-            from ..placement_trace import PlacementTrace
             from ..placement_labels import PlacementLabels
+            from ..placement_trace import PlacementTrace
             from ..placement_tracking import PlacementTracker
 
             self.lattice = Lattice().to(self.device)
@@ -263,11 +263,7 @@ class T1State:
             if self.dr is not None and (advance or reset_ids is not None):
                 sensors = self.dr.read(sensors, ids)
                 command = command + self.dr.goal_bias
-            if self.pff:
-                before = self.odom.snapshot()
             noisy, actor_goal, body, camera = self.odom.measure(sensors, clock.stance, command, ids)
-            if self.pff:
-                extra["estimated_step"] = self.odom.increment(before)
         elif self.corrupt:
             noisy = clean.clone()
             noisy[:, :35] += (
@@ -311,7 +307,7 @@ class T1State:
                 labels = candidates.new_zeros((*candidates.shape[:-1], channels))
                 labels[..., 1] = 0.08
                 if self.pff:
-                    extra["pff_labels"] = candidates.new_zeros((self.num_envs, 250))
+                    extra["pff_labels"] = candidates.new_zeros((self.num_envs, self.labeler.output_dim))
                     extra["pff_valid"] = candidates.new_zeros((self.num_envs, 1))
                 else:
                     extra["placement_labels"] = labels

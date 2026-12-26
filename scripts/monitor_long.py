@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import subprocess
 import time
 from array import array
@@ -49,12 +50,14 @@ LAST = {
     "optimizer_steps_planned",
 }
 SUM = {"samples", "episodes", "selected_tracked", "placement_moving_touchdowns"}
+# Keep the landing score readable for archived PFF15 runs.
+PFF_BRIER = ("pff_swing_brier", "pff_roll_brier", "pff_land_brier")
 WEIGHTED = {
     "selected_hit_rate_2cm": "selected_tracked",
     "selected_error_mm": "selected_tracked",
     "selected_coverage": "placement_moving_touchdowns",
     "pff_valid_fraction": "accepted_samples",
-    "pff_land_brier": "accepted_samples",
+    **dict.fromkeys(PFF_BRIER, "accepted_samples"),
 }
 MEAN = {
     "collect_s",
@@ -111,6 +114,17 @@ CONFIG_KEYS = (
 )
 
 
+def identity_fields(raw):
+    """Expose only known method names and experiment codes from metrics.jsonl."""
+    fields = {}
+    method, code = raw.get("method"), raw.get("experiment_id")
+    if method in ("risk", "task_fmn", "probability", "clearance", "swing", "direct", "pff15", "pff-lite"):
+        fields["method"] = method
+    if isinstance(code, str) and re.fullmatch(r"legacy|T1-[0-9]{8}-[0-9]{2}", code):
+        fields["experiment_id"] = code
+    return fields
+
+
 def course_fields(raw):
     """Expose only known stages. Bootstrap indices 12..14 are internal lane IDs."""
     stage = raw.get("stage")
@@ -139,7 +153,7 @@ def latest_course(path):
         try:
             raw = json.loads(line)
             if isinstance(raw.get("iteration"), (int, float)) and math.isfinite(raw["iteration"]):
-                return course_fields(raw)
+                return {**course_fields(raw), **identity_fields(raw)}
         except (ValueError, AttributeError, OverflowError):
             continue
     return {}
@@ -200,6 +214,7 @@ class Log:
         self.target = None
         self.segments = []
         self.stages = []
+        self.run_info = {}
 
     def read(self):
         st = self.path.stat()
@@ -239,6 +254,7 @@ class Log:
                 j = bisect_left(starts, it)
                 params, self.target = configs[starts[j - 1]] if j else ({}, None)
                 enrich(row, params)
+                self.run_info = identity_fields(raw)
                 course = course_fields(raw)
                 stage = course.get("stage")
                 if stage and stage != "toys":
@@ -255,7 +271,7 @@ class Log:
                 # The controller changes LR per rollout. These are not restarts.
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
-                    run_start, stage,
+                    run_start, stage, self.run_info.get("method"), self.run_info.get("experiment_id"),
                     *(None if adaptive and k == "lr" else row.get(k) for k in CONFIG_KEYS),
                 )
                 self.stages.append(stage)
@@ -276,7 +292,7 @@ class Log:
             vals = c[key][start:end]
             if key in EPISODE or key in WEIGHTED:
                 weights = c[WEIGHTED.get(key, "episodes")][start:end]
-                if key == "pff_land_brier":
+                if key in PFF_BRIER:
                     # PPO reports this score only over valid accepted samples.
                     weights = [
                         n * frac if 0 < frac <= 1 else 0
@@ -341,6 +357,7 @@ class Log:
         start = max(requested, current) if scope == "current" else requested
         width = math.ceil((end - start) / 360)
         summary = self.aggregate(start, end, COLUMNS | DERIVED)
+        summary.update(self.run_info)
         if self.stages[-1]:
             summary["stage"] = self.stages[-1]
         summary.update(

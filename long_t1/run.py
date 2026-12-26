@@ -64,15 +64,22 @@ def setup(device, threads, seed):
     torch.manual_seed(seed)
 
 
+def validate_pff(cfg):
+    """Reject incompatible checkpoints before constructing the actor or simulator."""
+    from .pff import HIDDEN, PFF_CONFIG
+
+    if ("toy" not in cfg or "placement" in cfg or cfg.get("ppo", {}).get("risk_field") != 0
+            or cfg.get("pff") != PFF_CONFIG or cfg["train"].get("hidden") != HIDDEN):
+        raise ValueError("Incompatible PFF Lite architecture or competing placement/risk head. "
+                         "PFF15 checkpoints require their original branch.")
+
+
 def make_model(cfg, device):
     train = cfg["train"]
     if "pff" in cfg:
         from .pff import PFF
 
-        if ("toy" not in cfg or "placement" in cfg or cfg["ppo"].get("risk_field") != 0
-                or cfg["pff"] != {"schema": "t1-pff-v1", "recent": 64, "long": 136}
-                or train["hidden"] != 448):
-            raise ValueError("Incompatible PFF architecture or competing placement/risk head")
+        validate_pff(cfg)
         return PFF(initial_std=train["initial_std"]).to(device)
     placement = cfg.get("placement")
     if placement is not None:

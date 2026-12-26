@@ -1,7 +1,20 @@
 # LoNG · QYRO T1 四足自主导航
 
-> **T1-20261226-02 · 分阶段训练**  
-> 四种落足头与 PFF15 共用训练入口，PFF15 需显式指定 `--foothold-method pff15`。新训练从空场开始，旧检查点按原课程续训。请优先使用 [七路启动与验证](docs/StagedTraining.md) 和 [实验记录](docs/ExperimentLog.md)。下文历史参数仅用于复现旧版。
+## PFF-Lite · T1-20261226-03
+
+本分支 `feat/long-pff-lite` 只保留 LoNG 的 448 维 SRU 作为策略记忆。删除 PoseBank、两层位姿注意力、选槽回放和独立落地预测。单个风险头覆盖摆动与落地、后轮接地后的滚动。训练与部署共享同一次选点逻辑。
+
+![PFF-Lite 的感知、SRU、选点和动作路径](docs/figures/pff_lite.svg)
+
+在有 Isaac Lab 3.1 和 Newton MJWarp 的环境中从头训练。显式选择 `pff-lite`，省略该参数仍运行 Risk。请使用新目录。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m long_t1.isaac.toy_train \
+  --foothold-method pff-lite --device cuda:0 --num-envs 128 --steps 32 \
+  --iterations 50000 --out runs/t1_03/pff-lite
+```
+
+[短测、续训、留出评估与导出](docs/StagedTraining.md) · [实验记录与证据边界](docs/ExperimentLog.md) · [原 PFF15 代码与检查点对应版本](https://github.com/ChRis98Wang/LoNG/tree/558b3d302727523c8e886fe0491ae9891fe3af0b)
 
 ## 玩具间精准落足 · 四种方案
 

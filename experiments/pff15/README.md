@@ -1,6 +1,6 @@
 # T1 · 单文件 ONNX 预算实验
 
-> 本目录保留早期预算实验。实际训练入口已移至仓库根目录。请先阅读 [PFF15 训练和导出](../../docs/StagedTraining.md) 与 [实验记录](../../docs/ExperimentLog.md)。
+> 本目录保留早期预算实验。实际训练入口已移至仓库根目录。请先阅读 [本分支 PFF-Lite 训练和导出](../../docs/StagedTraining.md) 或 [原 PFF15 版本](https://github.com/ChRis98Wang/LoNG/tree/558b3d302727523c8e886fe0491ae9891fe3af0b) 与 [实验记录](../../docs/ExperimentLog.md)。
 
 目标为单文件 FP32，严格小于 15,000,000 字节，batch=1，每次推理一个控制步。所有测试采用随机权重，不能用于机器人控制。本包不带模型、训练数据或两个项目的完整源代码。用浏览器打开 ../../docs/LoNG_T1_PFF_15MB.html 查看测量。
 

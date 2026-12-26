@@ -2,6 +2,7 @@
 
 import math
 from functools import lru_cache
+
 import torch
 from torch.nn.functional import normalize
 
@@ -79,16 +80,6 @@ class LegOdometry:
         self.rpy[ids] = 0
         self.speed[ids] = 0
         self.ready[ids] = False
-
-    def snapshot(self):
-        """Estimated lane pose [x, y, yaw] before the current sample, never simulator truth."""
-        return torch.cat((self.pose[:, :2], self.rpy[:, 2:]), -1)
-
-    def increment(self, previous):
-        delta = self.snapshot() - previous
-        c, s = previous[:, 2].cos(), previous[:, 2].sin()
-        dx, dy, dyaw = delta.unbind(-1)
-        return torch.stack((c * dx + s * dy, c * dy - s * dx, dyaw), -1)
 
     def frames(self):
         body = torch.eye(4, device=self.pose.device).repeat(len(self.pose), 1, 1)

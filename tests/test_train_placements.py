@@ -133,11 +133,17 @@ def test_cancel_active_sessions_and_skip_queue(monkeypatch, tmp_path, sig):
 
 def test_pff_is_opt_in_with_shorter_sequence(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    args = ["--methods", "probability,pff15", "--gpus", "1,6", "--out", str(tmp_path), "--dry-run"]
+    args = ["--methods", "probability,pff-lite", "--gpus", "1,6", "--out", str(tmp_path), "--dry-run"]
     assert launcher.main(args) == 0
     _, p, f = capsys.readouterr().out.splitlines()
     assert "--foothold-method probability" in p and "--steps 64" in p
-    assert "--foothold-method pff15" in f and "--num-envs 128 --steps 32" in f
+    assert "--foothold-method pff-lite" in f and "--num-envs 128 --steps 32" in f
     assert f.startswith("CUDA_VISIBLE_DEVICES=6 ")
     assert launcher.main([*args, "--steps", "48"]) == 0
     assert capsys.readouterr().out.count("--steps 48") == 2
+
+
+def test_pff15_launcher_rejected():
+    with pytest.raises(SystemExit) as exc:
+        launcher.main(["--methods", "pff15", "--dry-run"])
+    assert exc.value.code == 2

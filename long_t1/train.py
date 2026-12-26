@@ -6,9 +6,9 @@ from pathlib import Path
 
 import torch
 
-from .ppo import PPOConfig, update
 from .experiment import record_run
 from .isaac.staged import tune_lr
+from .ppo import PPOConfig, update
 from .run import (
     add_phase_args,
     load_config,
@@ -27,7 +27,7 @@ from .terrain import SCENES
 @torch.no_grad()
 def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
     """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
-    means, routes = [], []
+    means = []
     state0 = state
     autoreset = getattr(env, "autoreset", False)
     batch = {key: v.new_empty((steps,*v.shape)) for key,v in obs.items()}
@@ -40,8 +40,6 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
         out = model(obs, state) if trace is None else model(obs, state, placement_trace=trace)
         if policy_snapshot is not None:
             means.append(out.mean)
-        if getattr(model, "_pff_routes", None) is not None:
-            routes.append(model._pff_routes)
         sample = out.dist.sample()
         actions.append(sample)
         logps.append(out.dist.log_prob(sample))
@@ -68,8 +66,6 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
     if policy_snapshot is not None:
         # LoNG uses one state-independent 12-vector of standard deviations per rollout.
         policy_snapshot.update(old_mean=torch.stack(means), old_std=out.dist.stddev[0].clone())
-    if routes:
-        batch["pff_routes"] = torch.stack(routes)
     value = torch.stack(values)
     future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
     for tick, ids, v in finals:

@@ -2,11 +2,11 @@
 import hashlib
 import json
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
-
 EXPERIMENT_ID = "T1-20261226-02"
+PFF_LITE_ID = "T1-20261226-03"
 
 
 def _revision(root):
@@ -42,11 +42,19 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
     schedule = toy.get("curriculum", {})
     staged = bool(schedule.get("staged", False))
     stage = schedule.get("start_stage", "walk") if staged else "toys"
-    method = "pff15" if "pff" in cfg else cfg.get("placement", {}).get("method", baseline)
+    method = cfg.get("placement", {}).get("method", baseline)
+    experiment_id = EXPERIMENT_ID if staged else "legacy"
+    if "pff" in cfg:
+        from .pff import PFF_CONFIG
+
+        if cfg["pff"] == PFF_CONFIG:
+            method, experiment_id = "pff-lite", PFF_LITE_ID
+        else:
+            method = "pff15"
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": EXPERIMENT_ID if staged else "legacy",
-        "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "experiment_id": experiment_id,
+        "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
         "method": method,
         "config_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
@@ -70,6 +78,8 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "phase": _select(cfg.get("phase", {}), "frequency_hz duty offsets hind_shift right_shift trim"),
         "task": _select(cfg.get("task", {}), "pos_tol_m yaw_tol_rad hold_s"),
     }
+    if experiment_id == PFF_LITE_ID:
+        row["pff"] = _select(cfg["pff"], "schema")
     directory = Path(out)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "experiment.jsonl").open("a", encoding="utf-8") as stream:

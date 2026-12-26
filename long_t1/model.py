@@ -235,6 +235,8 @@ class Output(NamedTuple):
 class LoNG(nn.Module):
     """State layout: actor, mirrored actor, stability and navigation (h,c pairs)."""
 
+    condition_dim = 0
+
     def __init__(self, hidden: int = 512, initial_std: float = 1.0,
                  use_risk_field: bool = False, risk_residual_scale: float = 0.15,
                  placement_method=None, action_scale=(0.20, 0.28, 0.32)):
@@ -244,7 +246,7 @@ class LoNG(nn.Module):
         self.hidden = hidden
         self.encoder = GridEncoder(2, hidden // 2)
         self.cell = SRUCell(hidden // 2 + 47 + 5 + 8 + 2, hidden)
-        self.policy_head = head([hidden, hidden, hidden // 2, hidden // 4, 12])
+        self.policy_head = head([hidden + self.condition_dim, hidden, hidden // 2, hidden // 4, 12])
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.02)
         nn.init.zeros_(self.policy_head[-1].bias)
         self.log_std = nn.Parameter(torch.full((12,), float(initial_std)).log())
@@ -266,29 +268,32 @@ class LoNG(nn.Module):
     def initial_state(self, num_envs: int):
         return self.log_std.new_zeros((8, num_envs, self.hidden))
 
-    def _actor(self, obs, state, done, *, memory_only=False):
+    def _actions(self, y, obs, placement_trace):
+        """Return the action mean and any candidate logits used to condition it."""
+        return self.policy_head(y), None
+
+    def _actor(self, obs, state, done, *, memory_only=False, placement_trace=None):
         emb, mid = self.encoder(obs["grid"])
         seq = torch.cat((obs["proprio"], obs["goal"], obs["phase"], obs["timing"], emb), -1)
         y, state = unroll(self.cell, seq.unflatten(0, done.shape), state, done)
         if memory_only:
             return state
-        mean = self.policy_head(y)
+        mean, placement = self._actions(y, obs, placement_trace)
         risk_logits = None
         if self.risk_field is not None and self.risk_field.enabled:
             risk_logits, delta_action = self.risk_field(y, mid, obs["proprio"], obs["phase"])
             mean = mean + delta_action
-        placement = None
         if self.placement is not None:
             placement, delta = self.placement(y, obs["phase"].unflatten(0, done.shape))
             mean = mean + delta
+            if placement_trace is not None:
+                placement_trace.propose(self.placement, obs, placement[0])
         return mean, state, y, mid, risk_logits, placement
 
     def act(self, obs, state, *, placement_trace=None):
         """Deterministic deployment. Only the first two state rows are needed and returned."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, new, _, _, _, raw = self._actor(obs, state[:2], done)
-        if placement_trace is not None and raw is not None:
-            placement_trace.propose(self.placement, obs, raw[0])
+        mean, new, _, _, _, _ = self._actor(obs, state[:2], done, placement_trace=placement_trace)
         return mean[0], new
 
     def _critics(self, obs, state, done):
@@ -307,9 +312,7 @@ class LoNG(nn.Module):
     def forward(self, obs, state, *, placement_trace=None):
         """Collect one transition. Caller masks state on reset after bootstrapping."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, policy_state, _, _, _, raw = self._actor(obs, state[:2], done)
-        if placement_trace is not None and raw is not None:
-            placement_trace.propose(self.placement, obs, raw[0])
+        mean, policy_state, _, _, _, _ = self._actor(obs, state[:2], done, placement_trace=placement_trace)
         mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
         values, critic_state = self._critics(obs, state, done)
         return self._output(mean[0], values[0], torch.cat((policy_state, mirror_state, critic_state)))

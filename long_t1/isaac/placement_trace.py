@@ -62,10 +62,15 @@ class PlacementTrace:
         offset, gate, index = head.select(raw[:n])
         if index is None:  # continuous direct output
             index = torch.full_like(gate, -1)
-        nominal = head.grid(obs["proprio"][:n], obs["goal"][:n])[:, :, 12]
-        weight = (torch.ones_like(gate) if hasattr(head, "_pff_routes")
-                  else swing_gate(obs["phase"][:n]))
-        self.proposal = (index, gate, weight, nominal, nominal + offset)
+        self.record(head.grid, obs, offset, gate, index, swing_gate(obs["phase"][:n]))
+
+    @torch.no_grad()
+    def record(self, grid, obs, offset, gate, index, phase_weight=None):
+        """Cache the selected offset without a second field query or grid expansion."""
+        n = len(gate) if self.score_policy else self.n
+        nominal = grid.nominal(obs["proprio"][:n], obs["goal"][:n])
+        weight = torch.ones_like(gate[:n]) if phase_weight is None else phase_weight[:n]
+        self.proposal = (index[:n], gate[:n], weight, nominal, nominal + offset[:n])
 
     @torch.no_grad()
     def command(self, root, origin, target):

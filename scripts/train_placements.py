@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 METHODS = ("probability", "clearance", "swing", "direct")
-AVAILABLE = METHODS + ("pff15",)
+AVAILABLE = METHODS + ("pff-lite",)
 
 
 def _devices(requested: str) -> list[str]:
@@ -49,7 +49,7 @@ def _command(args: argparse.Namespace, method: str) -> list[str]:
         "--num-envs",
         str(args.envs),
         "--steps",
-        str(args.steps if args.steps is not None else (32 if method == "pff15" else 64)),
+        str(args.steps if args.steps is not None else (32 if method == "pff-lite" else 64)),
         "--minibatches",
         str(args.minibatches),
         "--iterations",
@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gpus", default="0", help="Logical indices within CUDA_VISIBLE_DEVICES, e.g. 0,1")
     parser.add_argument("--methods", nargs="+", default=METHODS, help="Subset of " + ",".join(AVAILABLE))
     parser.add_argument("--envs", type=int, default=128)
-    parser.add_argument("--steps", type=int, help="Override every rollout length (PFF15 32, others 64)")
+    parser.add_argument("--steps", type=int, help="Override every rollout length (PFF Lite 32, others 64)")
     parser.add_argument("--minibatches", type=int, default=4)
     parser.add_argument("--iterations", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=2026)

@@ -1,7 +1,8 @@
 """Sensor-only policy replay. This module has no motor or simulator interface."""
 
-from collections import deque
 import math
+from collections import deque
+
 import torch
 
 from .isaac.frames import HeadToF
@@ -63,9 +64,7 @@ class Shadow:
         self.fault = True
         self.command = self._vector(goal, 3)[None]
         self.last = self.home.new_zeros(1, 12)
-        self.state = self.model.initial_state(1)
-        if "pff" not in self.cfg:
-            self.state = self.state[:2]
+        self.state = self.model.initial_state(1)[:2]
         self.clock.reset(self.ids, phase=self.cfg["robot"]["initial_phase"])
         self.camera.restart()
         self.camera.reset(self.ids)
@@ -104,8 +103,6 @@ class Shadow:
             raise ValueError("Expected projected unit gravity")
         inp = torch.cat((w, g, q - self.home, 0.05 * v, 0.05 * spin, self.last[0]))[None]
         old = self.clock.observe()
-        if "pff" in self.cfg:
-            before = self.odom.snapshot()
         proprio, goal, body, camera = self.odom.measure(inp, old.stance, self.command)
         self.frames.append((now, body, camera))
         self.time = now
@@ -135,12 +132,10 @@ class Shadow:
         if grid[:, 1].count_nonzero() < self.min_visible_cells:
             raise ValueError("Insufficient head ToF coverage in the policy grid")
         phase = old if self.moving is None else self.clock.step(self.moving)
-        self.obs = dict(proprio=proprio, goal=goal, phase=phase.features, grid=grid, timing=timing)
+        self.obs = {"proprio": proprio, "goal": goal, "phase": phase.features, "grid": grid, "timing": timing}
         self.moving = (goal[:, 2].expm1() > self.cfg["task"]["pos_tol_m"]) | (
             torch.atan2(goal[:, 4], goal[:, 3]).abs() > self.cfg["task"]["yaw_tol_rad"]
         )
-        if "pff" in self.cfg:
-            self.obs["estimated_step"] = self.odom.increment(before)
         action, self.state = self.model.act(self.obs, self.state)
         self.last = action.clamp(-1, 1)
         target = self.home + self.scale * self.last

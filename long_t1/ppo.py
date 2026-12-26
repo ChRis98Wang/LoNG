@@ -105,9 +105,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
     risk = getattr(m, "risk_field", None)
     if risk is not None and risk.enabled != (cfg.risk_field > 0):
         raise ValueError("Set the same risk weight in make_model and PPO before collecting rollout actions")
-    pff = hasattr(m, "_seq_pff_logits")
-    if pff and (cfg.risk_field or not {"pff_labels", "pff_valid", "pff_routes"} <= obs.keys()):
-        raise ValueError("PFF requires recorded memory routes, masked labels and no legacy risk field")
+    pff = getattr(m, "pff_lite", False)
+    if pff and (cfg.risk_field or not {"pff_labels", "pff_valid"} <= obs.keys()):
+        raise ValueError("PFF-Lite requires masked labels and no legacy risk field")
     placement = getattr(m, "placement", None)
     if placement is not None and (cfg.risk_field != 0 or "placement_labels" not in obs):
         raise ValueError("Placement requires its training labels and the old risk field disabled")
@@ -160,10 +160,8 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 mass = k3.clamp_min(0)
                 rollout["stop_kl_top_share"] = mass.amax() / mass.sum()
                 # No backward pass will release the saved activations of rejected batches.
-                if placement is not None:
+                if placement is not None or pff:
                     m._seq_placement = None
-                if pff:
-                    m._seq_pff_logits = None
                 if risk is not None:
                     m._seq_risk_logits = None
                 break
@@ -195,7 +193,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             if pff:
                 from .isaac.pff_labels import field_loss
 
-                aux, diagnostics = field_loss(m._seq_pff_logits, batch["pff_labels"],
+                aux, diagnostics = field_loss(m._seq_placement, batch["pff_labels"],
                                               batch["pff_valid"][..., 0])
                 loss = loss + geometry_weight * cfg.placement_weight * aux
                 diagnostics["pff_loss"] = aux.detach()
@@ -213,7 +211,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 diagnostics["placement_action_grad"] = placement.adjust.grad.detach().norm()
             if pff:
                 diagnostics["pff_grad"] = m.field.weight.grad.detach().norm()
-                m._seq_pff_logits = None
+                m._seq_placement = None
             for params in groups.values():
                 if params:
                     torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)

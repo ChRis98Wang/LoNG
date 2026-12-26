@@ -12,7 +12,7 @@ from long_t1.experiment import _revision, record_run
 def test_non_toy_does_not_touch_output(tmp_path):
     assert record_run(tmp_path / "ignored", {}, 0, 1) is None
     assert not (tmp_path / "ignored").exists()
-    assert _revision(tmp_path) == dict(commit=None, branch=None, dirty=None)
+    assert _revision(tmp_path) == {"commit": None, "branch": None, "dirty": None}
 
 
 def test_append_resume_and_config_digest(tmp_path):
@@ -50,8 +50,36 @@ def test_revision_tracks_source_and_dirty_worktree(tmp_path):
     git("init", "-q", "-b", "probe")
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
         "commit", "-qm", "initial", "--allow-empty", "--no-gpg-sign")
-    assert _revision(tmp_path) == dict(commit=git("rev-parse", "HEAD"), branch="probe", dirty=False)
+    assert _revision(tmp_path) == {"commit": git("rev-parse", "HEAD"), "branch": "probe", "dirty": False}
     (tmp_path / "change").touch()
     assert _revision(tmp_path)["dirty"] is True
     git("checkout", "-q", "--detach", "HEAD")
     assert _revision(tmp_path)["branch"] is None
+
+
+def test_pff_lite_method_and_resume(tmp_path):
+    from long_t1.isaac.toy_train import configure_placement
+    from long_t1.run import make_model
+
+    cfg = {"toy": {"curriculum": {"staged": True}}, "train": {"seed": 23}, "ppo": {}}
+    configure_placement(cfg, None)
+    assert record_run(tmp_path, cfg, 0, 3)["method"] == "risk"
+    with pytest.raises(ValueError, match="Unknown foothold method"):
+        configure_placement(cfg, "pff15")
+    configure_placement(cfg, "pff-lite")
+    assert cfg["pff"] == {"schema": "t1-pff-lite-v1"}
+    assert cfg["train"] == {"seed": 23, "hidden": 448, "num_envs": 128, "steps": 32}
+    assert cfg["ppo"] == {"risk_field": 0.0, "placement_weight": 0.5}
+    row = record_run(tmp_path, cfg, 0, 3)
+    assert row["method"] == "pff-lite" and row["experiment_id"] == "T1-20261226-03"
+    assert row["pff"] == cfg["pff"]
+    cfg["train"]["steps"] = 16
+    configure_placement(cfg, None, resuming=True)
+    assert cfg["train"]["steps"] == 16
+    with pytest.raises(ValueError, match="Cannot change"):
+        configure_placement(cfg, "direct", resuming=True)
+    cfg["pff"] = {"schema": "t1-pff-v1", "recent": 64, "long": 136}
+    with pytest.raises(ValueError, match="PFF15"):
+        configure_placement(cfg, None, resuming=True)
+    with pytest.raises(ValueError, match="PFF15"):
+        make_model(cfg, "cpu")
