@@ -1,4 +1,4 @@
-"""LoNG SRU actor, two recurrent critics, reconstruction and Q1 foothold risk residual."""
+"""LoNG SRU actor, two recurrent critics, and a soft visible-terrain risk field."""
 
 from typing import NamedTuple
 
@@ -8,8 +8,7 @@ from torch.distributions import Independent, Normal
 
 from long_t1.model import Decoder, GridEncoder, SRUCell, head, unroll
 
-from .planner import Footholds
-from .sensors import ACTOR_KEYS
+from .sensors import ACTOR_KEYS, RISK_X, RISK_Y
 
 ACTOR_VECTOR = 87
 CRITIC_KEYS = frozenset(("critic", "feet", "terrain", "wide", "remaining"))
@@ -27,6 +26,14 @@ class Sequence(NamedTuple):
     reconstruction: torch.Tensor
     mirrored_mean: torch.Tensor
     risk_logits: torch.Tensor | None
+
+
+class TerrainRisk(NamedTuple):
+    """Sensor-visible hazard probabilities and near-to-far left/right aggregates."""
+
+    probability: torch.Tensor
+    visible: torch.Tensor
+    regions: torch.Tensor
 
 
 class Critic(nn.Module):
@@ -61,24 +68,28 @@ class Critic(nn.Module):
 
 
 class RiskField(nn.Module):
-    """Sole-area risk is detached on the actuator residual path, as in LoNG."""
+    """Condition the policy on detached risk across four broad terrain regions."""
 
     def __init__(self, hidden, channels, residual_scale):
         super().__init__()
         self.decoder = Decoder(hidden, channels)
-        self.residual = nn.Linear(30, 12)
+        self.adapter = nn.Linear(4, hidden, bias=False)
         self.scale = residual_scale
-        nn.init.zeros_(self.residual.weight)
-        nn.init.zeros_(self.residual.bias)
+        nn.init.zeros_(self.adapter.weight)
 
-    def correction(self, plan, q):
-        offsets = (plan.target - plan.current) * 5
-        movement = (plan.path[:, 1:] - plan.path[:, :1]) * 5
-        features = torch.cat((
-            plan.risk.flatten(1), (plan.joints - q).flatten(1), plan.valid.float(),
-            offsets.flatten(1), movement.flatten(1),
-        ), dim=-1)
-        return self.scale * self.residual(features).tanh()
+    @staticmethod
+    def observe(logits, sensors):
+        known = sensors["grid"][:, 1, RISK_X, RISK_Y] > .5
+        fresh = sensors["timing"][:, 2] > .5
+        visible = known & fresh[:, None, None]
+        probability = logits.detach().flatten(0, 1).sigmoid() * visible
+        regions = []
+        for span in (slice(4, 14), slice(14, 24)):
+            for side in (slice(10, 20), slice(0, 10)):
+                risk = probability[:, span, side]
+                # Prefer hazardous patches while keeping the result smooth and bounded.
+                regions.append(risk.square().sum((-2, -1)) / risk.sum((-2, -1)).clamp_min(1e-6))
+        return TerrainRisk(probability, visible, torch.stack(regions, dim=-1))
 
 
 class LoNGQ1(nn.Module):
@@ -86,8 +97,8 @@ class LoNGQ1(nn.Module):
 
     def __init__(self, spec, hidden=64, initial_std=.36, risk_enabled=True, risk_scale=.15):
         super().__init__()
-        if hidden < 16 or initial_std <= 0 or not 0. < risk_scale <= 1.:
-            raise ValueError("use hidden >=16, positive action std and risk scale in (0,1]")
+        if hidden < 16 or not 0. < initial_std < float("inf") or not 0. <= risk_scale <= 1.:
+            raise ValueError("use hidden >=16, finite positive action std and risk scale in [0,1]")
         self.hidden = hidden
         self.encoder = GridEncoder(2, hidden // 2)
         self.cell = SRUCell(hidden // 2 + ACTOR_VECTOR, hidden)
@@ -96,8 +107,6 @@ class LoNGQ1(nn.Module):
         nn.init.zeros_(self.policy_head[-1].bias)
         self.log_std = nn.Parameter(torch.full((22,), float(initial_std)).log())
         self.decoder = Decoder(hidden, self.encoder.mid_channels)
-        self.risk_field = RiskField(hidden, self.encoder.mid_channels, risk_scale) if risk_enabled else None
-        self.footholds = Footholds(spec)
         self.stability = Critic(hidden, navigation=False)
         self.navigation = Critic(hidden, navigation=True)
         self.register_buffer("home", torch.tensor(spec.nominal, dtype=torch.float32))
@@ -113,6 +122,7 @@ class LoNGQ1(nn.Module):
         self.register_buffer("mirror_ids", torch.tensor(paired, dtype=torch.long))
         signs = [-1. if ("roll" in name or "yaw" in name) else 1. for name in spec.joints]
         self.register_buffer("mirror_sign", torch.tensor(signs))
+        self.risk_field = RiskField(hidden, self.encoder.mid_channels, risk_scale) if risk_enabled else None
 
     def initial_state(self, batch, actor_only=False):
         return self.log_std.new_zeros((2 if actor_only else 8, batch, self.hidden))
@@ -135,7 +145,6 @@ class LoNGQ1(nn.Module):
             "timing": sensors["timing"],
             "motion": sensors["motion"] * gait.new_tensor([1, -1, 1]),
             "grid": sensors["grid"].flip(-1),
-            "plan_grid": sensors["plan_grid"].flip(-1),
         }
 
     @staticmethod
@@ -153,25 +162,20 @@ class LoNGQ1(nn.Module):
             sensors["command"], sensors["goal"].clamp(-3., 3.), sensors["gait"], time, sensors["motion"],
         ), -1)
 
-    def _actor(self, sensors, state, done, *, memory_only=False, need_plan=True):
+    def _actor(self, sensors, state, done, *, memory_only=False):
         embedding, mid = self.encoder(sensors["grid"])
         seq = torch.cat((self._vector(sensors), embedding), -1).unflatten(0, done.shape)
         memory, state = unroll(self.cell, seq, state, done)
         if memory_only:
             return state
-        mean = self.policy_head(memory)
-        logits, plan = None, None
+        logits, risk = None, None
+        conditioned = memory
         if self.risk_field is not None:
             logits = self.risk_field.decoder(memory, mid)
-            plan = self.footholds(sensors, logits.flatten(0, 1))
-            corrections = self.risk_field.correction(plan, self.footholds.legs.angles(sensors["q"]))
-            delta = mean.new_zeros((len(corrections), 22))
-            delta[:, self.footholds.legs.leg_ids.flatten()] = corrections
-            mean = mean + delta.unflatten(0, done.shape)
-        elif need_plan:
-            neutral = mean.new_zeros((sensors["q"].shape[0], 27, 20))
-            plan = self.footholds(sensors, neutral)
-        return mean, state, memory, mid, logits, plan
+            risk = self.risk_field.observe(logits, sensors)
+            shift = self.risk_field.scale * self.risk_field.adapter(risk.regions).tanh()
+            conditioned = memory + shift.unflatten(0, done.shape)
+        return self.policy_head(conditioned), state, memory, mid, logits, risk
 
     def _critic_values(self, sensors, truth, state, done):
         vec = self._vector(sensors)
@@ -191,8 +195,8 @@ class LoNGQ1(nn.Module):
     def act(self, sensors, state):
         """Actor-only deterministic forward, no oracle labels or value-network access."""
         self._check(sensors)
-        mean, state, _, _, _, plan = self._actor(sensors, state[:2], self._one_tick(state))
-        return mean[0], state, plan
+        mean, state, _, _, _, risk = self._actor(sensors, state[:2], self._one_tick(state))
+        return mean[0], state, risk
 
     def values(self, sensors, truth, state):
         self._check(sensors, truth)
@@ -201,18 +205,18 @@ class LoNGQ1(nn.Module):
     def forward(self, sensors, truth, state):
         self._check(sensors, truth)
         done = self._one_tick(state)
-        mean, actor_state, _, _, _, plan = self._actor(sensors, state[:2], done)
+        mean, actor_state, _, _, _, risk = self._actor(sensors, state[:2], done)
         mirrored_state = self._actor(self.mirror_sensors(sensors), state[2:4], done, memory_only=True)
         values, critics_state = self._critic_values(sensors, truth, state, done)
-        return self._output(mean[0], values[0], torch.cat((actor_state, mirrored_state, critics_state))), plan
+        return self._output(mean[0], values[0], torch.cat((actor_state, mirrored_state, critics_state))), risk
 
     def sequence(self, sensors, truth, state, done):
         self._check(sensors, truth)
         flat_actor = {key: value.flatten(0, 1) for key, value in sensors.items()}
         flat_truth = {key: value.flatten(0, 1) for key, value in truth.items()}
-        mean, actor_state, memory, mid, logits, _ = self._actor(flat_actor, state[:2], done, need_plan=False)
+        mean, actor_state, memory, mid, logits, _ = self._actor(flat_actor, state[:2], done)
         reflected, reflected_state, _, _, _, _ = self._actor(
-            self.mirror_sensors(flat_actor), state[2:4], done, need_plan=False,
+            self.mirror_sensors(flat_actor), state[2:4], done,
         )
         values, critic_state = self._critic_values(flat_actor, flat_truth, state, done)
         state = torch.cat((actor_state, reflected_state, critic_state))

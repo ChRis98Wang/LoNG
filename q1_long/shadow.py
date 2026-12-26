@@ -9,22 +9,27 @@ import torch
 
 from q1_core import ACTOR_SHAPES
 
-from .runtime import ActorRuntime, commanded_angle_targets, load_checkpoint, plan_row
+from .runtime import ActorRuntime, checkpoint_identity, commanded_angle_targets, load_checkpoint, risk_row
 
 
 class Shadow(ActorRuntime):
+    def __init__(self, model, spec, camera, *, identity):
+        super().__init__(model, spec, camera)
+        self.identity = identity
+
     @classmethod
     def load(cls, checkpoint, device="cpu"):
-        _, model, spec, camera = load_checkpoint(checkpoint, device)
-        return cls(model, spec, camera)
+        data, model, spec, camera = load_checkpoint(checkpoint, device)
+        return cls(model, spec, camera, identity=checkpoint_identity(data))
 
     def predict(self, sensors):
         """Return a prediction using the same raw sensor dictionary as train and evaluation."""
-        action, plan, observed = self.step(sensors)
+        action, risk, observed = self.step(sensors)
         return {
+            **self.identity,
             "action": action.tolist(),
             "joint_target_rad": commanded_angle_targets(self.spec, action).tolist(),
-            "plan": plan_row(plan),
+            "terrain_risk": risk_row(risk),
             "mapped_fraction": float(observed["grid"][1].mean()),
         }
 
@@ -63,6 +68,8 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--stop-after", type=int)
     args = parser.parse_args(argv)
+    if args.threads < 1:
+        parser.error("--threads must be positive")
     torch.set_num_threads(args.threads)
     shadow = Shadow.load(args.checkpoint, args.device)
     args.out.parent.mkdir(parents=True, exist_ok=True)

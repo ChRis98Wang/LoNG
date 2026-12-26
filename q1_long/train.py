@@ -9,26 +9,33 @@ import numpy as np
 import torch
 
 from q1_core import Camera, Q1Env
+from q1_core.registry import DEFAULT_TASK, INPUT_VERSION, TASKS, task_spec
 
 from .ppo import PPOConfig, update
-from .runtime import append_rows, load_checkpoint, make_model, make_spec, save_checkpoint, stack
+from .runtime import CHECKPOINT, append_rows, load_checkpoint, make_model, make_spec, save_checkpoint, stack
 from .sensors import SensorGrid
-from .task import Curriculum, LandingTask, targets
+from .task import Curriculum, NavigationTask, default_max_steps, episode_seed, list_tasks, targets
 
 
 class World:
     """Hold sensor and task histories for one world; reset only after terminal bootstrapping."""
 
-    def __init__(self, env, spec, camera, use_risk):
-        self.env, self.spec = env, spec
+    def __init__(self, env, spec, camera, use_risk, *, seed, worker, generation):
+        self.env = env
         self.sensor = SensorGrid(camera, spec)
         self.use_risk = use_risk
+        self.seed, self.worker, self.generation = seed, worker, generation
+        self.episode = 0
 
     def reset(self, level):
         self.sensor.reset()
-        self.raw, info = self.env.reset(level=level)
-        self.task = LandingTask(self.spec, level)
-        self.task.reset(self.env, self.raw, info)
+        self.layout_seed = episode_seed(
+            self.seed, "train", self.env.task_id, level, self.episode,
+            worker=self.worker, generation=self.generation,
+        )
+        self.raw, info = self.env.reset(level=level, seed=self.layout_seed)
+        self.task = NavigationTask(self.env, info)
+        self.episode += 1
         self.ticks = 0
         self._snapshot(info)
 
@@ -38,13 +45,14 @@ class World:
             self.env, info, 1. - self.ticks / self.env.max_steps, self.use_risk,
         )
 
-    def step(self, action, plan, batch):
-        self.task.observe_plan(plan, self.raw, self.env, batch)
+    def step(self, action):
         self.raw, reward, terminated, truncated, info = self.env.step(action)
         self.ticks += 1
         new_reward = self.task.advance(self.env, reward, info)
         self._snapshot(info)
         record = self.task.result(info, terminated, truncated) if terminated or truncated else None
+        if record is not None:
+            record.update(seed=self.layout_seed, seed_split="train", worker=self.worker)
         return new_reward, terminated, truncated, record
 
 
@@ -67,15 +75,14 @@ def collect(worlds, model, state, steps, curriculum=None, fixed_level=0):
         truths.append(truth)
         if model.risk_field is not None:
             hazards.append(torch.as_tensor(np.stack([world.hazard for world in worlds]), device=device))
-        out, plan = model(actor, truth, state)
+        out, _ = model(actor, truth, state)
         raw = out.dist.sample()
         actions.append(raw)
         means.append(out.mean)
         logp.append(out.dist.log_prob(raw))
         values.append(out.value)
         state = out.state
-        observations = [world.step(vector, plan, batch) for batch, (world, vector)
-                        in enumerate(zip(worlds, raw.cpu().numpy()))]
+        observations = [world.step(vector) for world, vector in zip(worlds, raw.cpu().numpy())]
         reward, term, trunc, info = zip(*observations)
         rewards.append(torch.as_tensor(np.stack(reward), device=device))
         term = torch.as_tensor(term, dtype=torch.bool, device=device)
@@ -118,19 +125,21 @@ def collect(worlds, model, state, steps, curriculum=None, fixed_level=0):
 
 def args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", type=Path, required=True, help="verified external QYRO Q1 V3 XML")
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--model", type=Path, help="verified external QYRO Q1 V3 XML")
+    p.add_argument("--out", type=Path)
     p.add_argument("--resume", type=Path)
     p.add_argument("--device", default="cpu")
-    p.add_argument("--level", choices=("0", "1", "2", "3", "curriculum"))
+    p.add_argument("--task", choices=tuple(TASKS["long"]))
+    p.add_argument("--list-tasks", action="store_true", help="show task names and levels")
+    p.add_argument("--level", help="fixed task difficulty or curriculum")
     p.add_argument("--seed", type=int)
     p.add_argument("--width", type=int)
     p.add_argument("--height", type=int)
     p.add_argument("--camera", type=Path, help="rectified Camera parameters as a JSON object")
     p.add_argument("--hidden", type=int)
-    p.add_argument("--risk-weight", type=float)
+    p.add_argument("--risk-weight", type=float, help="risk BCE weight, 0 disables the risk branch")
     p.add_argument("--initial-std", type=float)
-    p.add_argument("--risk-scale", type=float)
+    p.add_argument("--risk-scale", type=float, help="bounded risk conditioning, 0 runs prediction only")
     p.add_argument("--dr", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--num-envs", type=int, default=2)
     p.add_argument("--max-steps", type=int)
@@ -141,11 +150,16 @@ def args(argv=None):
     p.add_argument("--lr", type=float)
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--smoke", action="store_true", help="require finite rollout and learned gradient checks")
-    return p.parse_args(argv)
+    config = p.parse_args(argv)
+    if not config.list_tasks and (config.model is None or config.out is None):
+        p.error("--model and --out are required for training")
+    return config
 
 
 def main(argv=None):
     p = args(argv)
+    if p.list_tasks:
+        return list_tasks()
     if min(p.num_envs, p.steps, p.iterations, p.epochs, p.minibatches, p.threads) < 1:
         raise ValueError("counts must be positive")
     if p.lr is not None and (not np.isfinite(p.lr) or p.lr <= 0.):
@@ -158,16 +172,18 @@ def main(argv=None):
     if p.camera is not None:
         with p.camera.open(encoding="utf-8") as stream:
             specified_camera = Camera(**json.load(stream))
+    task = p.task if p.task is not None else DEFAULT_TASK["long"]
     defaults = {
         "seed": 19, "hidden": 64, "risk_weight": .25, "risk_scale": .15, "initial_std": .36,
-        "dr": True, "level": "curriculum", "max_steps": 1200,
+        "dr": True, "task": task, "level": "curriculum",
+        "max_steps": default_max_steps(task),
     }
     path = p.out / "latest.pt"
     if path.exists() and (p.resume is None or path.resolve() != p.resume.resolve()):
         raise FileExistsError(f"existing checkpoint {path}; choose a new --out or --resume that checkpoint")
     external_spec = make_spec(p.model)
     if p.resume:
-        data, model, spec, camera = load_checkpoint(p.resume, device)
+        data, model, spec, camera = load_checkpoint(p.resume, device, resume=True)
         if spec.dictionary() != external_spec.dictionary():
             raise ValueError("resume model geometry differs from the verified training geometry")
         if p.width not in (None, camera.width) or p.height not in (None, camera.height):
@@ -181,17 +197,23 @@ def main(argv=None):
                 raise ValueError(f"resume uses saved {key}; start a new checkpoint to change it")
         start = data["iteration"]
         curriculum = Curriculum.restore(data["curriculum"])
+        if curriculum.task != settings["task"]:
+            raise ValueError("checkpoint task and curriculum disagree")
         torch.set_rng_state(data["torch_rng"])
     else:
         settings = {key: value if getattr(p, key) is None else getattr(p, key)
                     for key, value in defaults.items()}
+        task_definition = task_spec("long", settings["task"])
+        level = task_definition.levels[0] if settings["level"] == "curriculum" else int(settings["level"])
+        curriculum = Curriculum(settings["task"], level)
+        if settings["seed"] < 0 or settings["max_steps"] < 1:
+            raise ValueError("seed must be nonnegative and max steps must be positive")
         spec = external_spec
         camera = specified_camera or Camera(width=288 if p.width is None else p.width,
                                             height=190 if p.height is None else p.height)
         torch.manual_seed(settings["seed"])
         model = make_model(spec, settings, device)
         start = 0
-        curriculum = Curriculum(0 if settings["level"] == "curriculum" else int(settings["level"]))
     model.train()
     ppo = PPOConfig(epochs=p.epochs, minibatches=p.minibatches, risk_field=settings["risk_weight"])
     optimizer = torch.optim.Adam(model.parameters(), lr=p.lr if p.lr is not None else 3e-4)
@@ -203,12 +225,13 @@ def main(argv=None):
     p.out.mkdir(parents=True, exist_ok=True)
     worlds = []
     for i in range(p.num_envs):
-        seed = settings["seed"] + i + start * 10_007
         env = Q1Env(
-            p.model, task="long", seed=seed, level=curriculum.level, dr=settings["dr"],
+            p.model, task="long", task_id=settings["task"], level=curriculum.level, dr=settings["dr"],
             max_steps=settings["max_steps"], camera=camera,
         )
-        world = World(env, spec, camera, ppo.risk_field > 0.)
+        world = World(
+            env, spec, camera, ppo.risk_field > 0., seed=settings["seed"], worker=i, generation=start,
+        )
         world.reset(curriculum.level)
         worlds.append(world)
     state = model.initial_state(p.num_envs)
@@ -223,9 +246,14 @@ def main(argv=None):
         after = time.perf_counter()
         metrics.update(
             iteration=iteration, level=curriculum.level, updates=iteration, transitions=p.steps * p.num_envs,
+            task=settings["task"], seed=settings["seed"], seed_split="train",
+            checkpoint_schema=CHECKPOINT, actor_input_version=INPUT_VERSION,
             collect_samples_per_s=p.steps * p.num_envs / (split - begin),
             update_samples_per_s=p.steps * p.num_envs / (after - split),
             episodes=len(episodes),
+            successful=sum(row["success"] for row in episodes),
+            settled=sum(row["settled"] for row in episodes),
+            collisions=sum(row["collisions"] for row in episodes),
             mean_stability_reward=float(batch["reward"][..., 0].mean()),
             mean_navigation_reward=float(batch["reward"][..., 1].mean()),
             camera_cells=float(batch["sensors"]["grid"][..., 1, :, :].mean()),
@@ -244,7 +272,7 @@ def main(argv=None):
         print(
             f"iteration={iteration} samples={metrics['transitions']} "
             f"loss={metrics['loss']:.5f} risk_grad={metrics['risk_grad_norm']:.5f} "
-            f"episodes={len(episodes)} level={curriculum.level}"
+            f"episodes={len(episodes)} task={settings['task']} level={curriculum.level}"
         )
     return metrics
 

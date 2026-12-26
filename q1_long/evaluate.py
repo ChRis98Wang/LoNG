@@ -1,4 +1,4 @@
-"""Evaluate LoNG Q1 by held-out layouts through its actor-only inference path."""
+"""Evaluate LoNG Q1 on held-out layouts through its sensor-only actor."""
 
 import argparse
 from collections import defaultdict
@@ -9,73 +9,111 @@ import numpy as np
 import torch
 
 from q1_core import Q1Env
+from q1_core.registry import TASKS, task_spec
 
-from .runtime import ActorRuntime, commanded_angle_targets, load_checkpoint, make_spec, plan_row
+from .runtime import ActorRuntime, checkpoint_identity, commanded_angle_targets, load_checkpoint, make_spec, risk_row
 from .sensors import DT
-from .task import LandingTask, SCENES
+from .task import NavigationTask, default_max_steps, episode_seed, list_tasks
+
+
+def _mean_metric(records, name):
+    values = [row[name] for row in records if row.get(name) is not None]
+    return float(np.mean(values)) if values else None
 
 
 def _summary(records):
     total = len(records)
     successful = sum(row["success"] for row in records)
     settled = sum(row["settled"] for row in records)
-    result = {
+    collisions = sum(row["collisions"] for row in records)
+    collision_free = sum(row["collisions"] == 0 for row in records)
+    return {
         "episodes": total,
         "successful": successful, "success_rate": successful / total,
         "settled": settled, "settled_rate": settled / total,
         "fallen": sum(row["fell"] for row in records),
         "timed_out": sum(row["truncated"] for row in records),
-        "mean_progress_m": float(np.mean([row["progress_m"] for row in records])),
-        "mean_goal_distance_m": float(np.mean([row["goal_distance_m"] for row in records])),
+        "collisions": collisions, "mean_collisions": collisions / total,
+        "collision_free": collision_free, "collision_free_rate": collision_free / total,
+        "support_assists": sum(row["support_assists"] for row in records),
+        "mean_progress_m": _mean_metric(records, "progress_m"),
+        "mean_route_progress": _mean_metric(records, "route_progress"),
+        "mean_goal_distance_m": _mean_metric(records, "goal_distance_m"),
+        "mean_tracking_score": _mean_metric(records, "tracking_score"),
+        "mean_command_progress": _mean_metric(records, "command_progress"),
+        "left_touchdowns": sum(row["left_touchdowns"] for row in records),
+        "right_touchdowns": sum(row["right_touchdowns"] for row in records),
     }
-    for side in ("left", "right"):
-        touches = sum(row[f"{side}_touchdowns"] for row in records)
-        planned = sum(row[f"{side}_planned_touchdowns"] for row in records)
-        errors = sum((row[f"{side}_mean_landing_error_m"] or 0.) * row[f"{side}_planned_touchdowns"]
-                     for row in records)
-        coverage = sum((row[f"{side}_mean_support_fraction"] or 0.) * row[f"{side}_touchdowns"]
-                       for row in records)
-        steps = sum(row["steps"] for row in records)
-        plan_ticks = sum(row[f"{side}_plan_rate"] * row["steps"] for row in records)
-        result[f"{side}_touchdowns"] = touches
-        result[f"{side}_illegal"] = sum(row[f"{side}_illegal"] for row in records)
-        result[f"{side}_planned_touchdowns"] = planned
-        result[f"{side}_mean_landing_error_m"] = errors / planned if planned else None
-        result[f"{side}_mean_support_fraction"] = coverage / touches if touches else None
-        result[f"{side}_plan_rate"] = plan_ticks / max(1, steps)
-    return result
 
 
-def _trace(step, raw, action, plan, new_info, env, task, spec, prepared):
+def _trace(step, raw, action, risk, info, env, spec, prepared):
+    velocity_task = env.spec.mode == "velocity" and not info["stand"]
     values = {
         "tick": step, "time_s": step * DT, "pose_world": env.pose.tolist(), "action": action.tolist(),
         "joint_target_rad": commanded_angle_targets(spec, action).tolist(),
-        "plan": plan_row(plan), "depth_age_s": float(raw["age"][0]),
+        "terrain_risk": risk_row(risk), "depth_age_s": float(raw["age"][0]),
         "depth_valid": bool(raw["valid"][0]), "mapped_fraction": float(prepared["grid"][1].mean()),
-        "goal_error_m": float(new_info["goal_error_m"]), "double_support": bool(new_info["double_support"]),
-        "settled": bool(new_info["settled"]), "success": bool(new_info["success"] and task._legal_completion()),
-        "touchdowns": task.last_touchdowns,
+        "task": env.task_id, "level": env.level, "stage": info["stage"],
+        "goal_error_m": None if velocity_task else float(info["goal_error_m"]),
+        "route_progress": None if velocity_task else float(info["route_progress"]),
+        "double_support": bool(info["double_support"]),
+        "settled": bool(info["settled"]), "success": bool(info["success"]),
+        "collision": bool(info["collision"]), "collisions": int(info["collisions"]),
+        "support_assists": int(info["support_assists"]), "fell": bool(info["fell"]),
+        "termination": info["termination"], "previous_action": raw["action"].tolist(),
+        "gates_passed": info["gates_passed"], "gates_total": info["gates_total"],
+        "obstacle_force_n": float(info["obstacle_force"]), "gait_metrics": info["metrics"],
+        "task_metrics": info["task_metrics"],
     }
+    if velocity_task:
+        values.update(command_progress=float(info["route_progress"]), tracking_score=float(info["tracking_score"]))
     for name in ("imu", "q", "dq", "command", "goal", "gait"):
         values[name] = raw[name].tolist()
-    for name in ("contact", "heel", "toe", "slip"):
-        values[name] = np.asarray(new_info[name]).tolist()
+    for name in ("contact", "heel", "toe", "slip", "touchdown"):
+        values[name] = np.asarray(info[name]).tolist()
     return values
 
 
-def evaluate(checkpoint, model_path, *, level="all", episodes=1, seed=2029, dr_mode="full",
+def _selection(data, task, level):
+    trained_task = data["settings"]["task"]
+    if task == "all":
+        if level == "all":
+            raise ValueError("--task all requires one difficulty level. The default is level 0.")
+        levels = (0 if level is None else int(level),)
+        tasks = tuple(TASKS["long"])
+    else:
+        task = trained_task if task is None else task
+        spec = task_spec("long", task)
+        if level == "all" or (level is None and task == "legacy"):
+            levels = spec.levels
+        elif level is None:
+            levels = (data["curriculum"]["level"] if task == trained_task else spec.levels[0],)
+        else:
+            levels = (int(level),)
+        tasks = (task,)
+    for task in tasks:
+        valid = task_spec("long", task).levels
+        if any(level not in valid for level in levels):
+            raise ValueError(f"task {task} supports difficulty levels {valid}")
+    return tasks, levels
+
+
+def evaluate(checkpoint, model_path, *, task=None, level=None, episodes=1, seed=2029, dr_mode="full",
              max_steps=None, device="cpu", stand=False, trace=None, sensor_record=None,
              record_steps=48):
+    if episodes < 1 or record_steps < 1 or (max_steps is not None and max_steps < 1):
+        raise ValueError("episodes, record_steps and optional max_steps must be positive")
+    if seed < 0:
+        raise ValueError("evaluation seed must be nonnegative")
+    if dr_mode not in ("full", "clean", "checkpoint"):
+        raise ValueError("expected clean, full or checkpoint randomization mode")
     data, model, spec, camera = load_checkpoint(checkpoint, device)
     if spec.dictionary() != make_spec(model_path).dictionary():
         raise ValueError("evaluation model geometry is incompatible with the checkpoint")
-    if episodes < 1 or record_steps < 1 or (max_steps is not None and max_steps < 1):
-        raise ValueError("episodes, record_steps and optional max_steps must be positive")
-    if dr_mode not in ("full", "clean", "checkpoint"):
-        raise ValueError("expected clean, full or checkpoint randomization mode")
+    identity = checkpoint_identity(data)
+    trained_task = data["settings"]["task"]
     dr = data["settings"]["dr"] if dr_mode == "checkpoint" else dr_mode == "full"
-    limit = max_steps if max_steps is not None else data["settings"]["max_steps"]
-    levels = range(len(SCENES)) if level == "all" else (int(level),)
+    tasks, levels = _selection(data, task, level)
     runtime = ActorRuntime(model, spec, camera)
     records, raw_record = [], defaultdict(list)
     if trace is not None:
@@ -83,34 +121,38 @@ def evaluate(checkpoint, model_path, *, level="all", episodes=1, seed=2029, dr_m
         trace.parent.mkdir(parents=True, exist_ok=True)
     handle = trace.open("x", encoding="utf-8") if trace is not None else None
     try:
-        for level_id in levels:
-            for ordinal in range(episodes):
-                episode_seed = seed + 100_003 * level_id + ordinal
-                env = Q1Env(model_path, task="long", seed=episode_seed, level=level_id,
-                            dr=dr, max_steps=limit, camera=camera)
-                raw, info = env.reset(stand=stand)
-                task = LandingTask(spec, level_id)
-                task.reset(env, raw, info)
-                runtime.reset()
-                for tick in range(limit):
-                    if sensor_record is not None and len(raw_record["reset"]) < record_steps:
-                        for name, value in raw.items():
-                            raw_record[name].append(value.copy())
-                        raw_record["reset"].append(tick == 0)
-                    action, plan, prepared = runtime.step(raw)
-                    task.observe_plan(plan, raw, env)
-                    new_raw, reward, terminated, truncated, info = env.step(action)
-                    task.advance(env, reward, info)
-                    if handle is not None:
-                        row = _trace(tick, raw, action, plan, info, env, task, spec, prepared)
-                        row.update(level=level_id, seed=episode_seed)
-                        handle.write(json.dumps(row, allow_nan=False) + "\n")
-                    raw = new_raw
-                    if terminated or truncated:
-                        record = task.result(info, terminated, truncated)
-                        record["seed"] = episode_seed
-                        records.append(record)
-                        break
+        for task_id in tasks:
+            horizon = data["settings"]["max_steps"] if task_id == trained_task else default_max_steps(task_id)
+            limit = max_steps if max_steps is not None else horizon
+            for level_id in levels:
+                for ordinal in range(episodes):
+                    layout_seed = episode_seed(seed, "evaluation", task_id, level_id, ordinal)
+                    env = Q1Env(
+                        model_path, task="long", task_id=task_id, seed=layout_seed, level=level_id,
+                        dr=dr, max_steps=limit, camera=camera,
+                    )
+                    raw, info = env.reset(stand=stand)
+                    navigation = NavigationTask(env, info)
+                    runtime.reset()
+                    for tick in range(limit):
+                        if sensor_record is not None and len(raw_record["reset"]) < record_steps:
+                            for name, value in raw.items():
+                                raw_record[name].append(value.copy())
+                            raw_record["reset"].append(tick == 0)
+                        action, risk, prepared = runtime.step(raw)
+                        new_raw, reward, terminated, truncated, info = env.step(action)
+                        rewards = navigation.advance(env, reward, info)
+                        if handle is not None:
+                            row = _trace(tick, raw, action, risk, info, env, spec, prepared)
+                            row.update(stability_reward=float(rewards[0]), navigation_reward=float(rewards[1]))
+                            row.update(seed=layout_seed, seed_split="evaluation", episode=ordinal, **identity)
+                            handle.write(json.dumps(row, allow_nan=False) + "\n")
+                        raw = new_raw
+                        if terminated or truncated:
+                            record = navigation.result(info, terminated, truncated)
+                            record.update(seed=layout_seed, seed_split="evaluation", episode=ordinal)
+                            records.append(record)
+                            break
     finally:
         if handle is not None:
             handle.close()
@@ -119,21 +161,35 @@ def evaluate(checkpoint, model_path, *, level="all", episodes=1, seed=2029, dr_m
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as stream:
             np.savez_compressed(stream, **{name: np.asarray(value) for name, value in raw_record.items()})
-    by_scene = {SCENES[level_id]: _summary([row for row in records if row["level"] == level_id])
-                for level_id in levels}
+    by_task = {}
+    for task_id in tasks:
+        task_rows = [row for row in records if row["task"] == task_id]
+        by_task[task_id] = _summary(task_rows)
+        by_task[task_id]["by_level"] = {
+            str(level_id): _summary([row for row in task_rows if row["level"] == level_id])
+            for level_id in levels
+        }
+    scene_rows = defaultdict(list)
+    for record in records:
+        scene_rows[record["scene"]].append(record)
     return {
-        "checkpoint_iteration": data["iteration"], "train_seed": data["settings"]["seed"],
-        "evaluation_seed": seed, "dr_mode": dr_mode, "summary": _summary(records),
-        "by_scene": by_scene, "episodes": records,
+        **identity, "checkpoint_iteration": data["iteration"], "checkpoint_task": trained_task,
+        "risk_weight": data["settings"]["risk_weight"], "risk_scale": data["settings"]["risk_scale"],
+        "train_seed": data["settings"]["seed"], "evaluation_seed": seed, "seed_split": "evaluation",
+        "dr_mode": dr_mode, "summary": _summary(records), "by_task": by_task,
+        "by_scene": {scene: _summary(rows) for scene, rows in scene_rows.items()},
+        "episodes": records,
     }
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--level", choices=("0", "1", "2", "3", "all"), default="all")
-    parser.add_argument("--episodes", type=int, default=1, help="episodes per selected level")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--task", choices=(*TASKS["long"], "all"))
+    parser.add_argument("--list-tasks", action="store_true", help="show task names and levels")
+    parser.add_argument("--level", help="one difficulty or all levels of a single task")
+    parser.add_argument("--episodes", type=int, default=1, help="episodes per task and level")
     parser.add_argument("--seed", type=int, default=2029)
     parser.add_argument("--dr-mode", choices=("clean", "full", "checkpoint"), default="full")
     parser.add_argument("--max-steps", type=int)
@@ -145,7 +201,14 @@ def main(argv=None):
     parser.add_argument("--sensor-record", type=Path, help="write an actor-only NPZ for shadow replay")
     parser.add_argument("--record-steps", type=int, default=48)
     config = parser.parse_args(argv)
+    if config.list_tasks:
+        return list_tasks()
+    if config.model is None or config.checkpoint is None:
+        parser.error("--model and --checkpoint are required for evaluation")
+    if config.threads < 1:
+        parser.error("--threads must be positive")
     opts = vars(config).copy()
+    opts.pop("list_tasks")
     output, threads = opts.pop("output"), opts.pop("threads")
     torch.set_num_threads(threads)
     opts["model_path"] = opts.pop("model")

@@ -96,10 +96,12 @@ def update(model, optimizer, batch, config: PPOConfig):
             "reconstruction", "symmetry", "risk_loss", "risk_brier", "risk_grad_norm",
             "approx_kl", "clip_fraction")
     stats = dict(zip(keys, torch.tensor(accepted, dtype=torch.float64).mean(0).tolist()))
+    hazard = batch["hazard"]
     stats.update(
         optimizer_steps=len(accepted), optimizer_steps_planned=config.epochs * n_minibatches,
         first_exact_kl=first_exact_kl, stop_kl=stop_kl, kl_stop=stop_kl is not None,
         raw_action_saturation=float((actions.abs() > 1.).float().mean()),
-        hazard_positive_fraction=float(batch["hazard"].mean()) if batch["hazard"] is not None else None,
+        hazard_positive_fraction=float((hazard >= .5).float().mean()) if hazard is not None else None,
+        hazard_mean_target=float(hazard.mean()) if hazard is not None else None,
     )
     return stats

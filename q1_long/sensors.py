@@ -11,8 +11,6 @@ DT = 0.02
 LOCAL_ORIGIN = (-0.4, -0.75)
 LOCAL_SHAPE = (40, 30)
 LOCAL_STEP = 0.05
-PLAN_SHAPE = (100, 75)
-PLAN_STEP = 0.02
 RISK_X = slice(0, 27)
 RISK_Y = slice(5, 25)
 HEIGHT_CENTER = 0.36
@@ -20,7 +18,7 @@ FRAME_LIFE = 1.20
 MAX_DEPTH_AGE = 0.30
 
 ACTOR_KEYS = frozenset((
-    "imu", "q", "dq", "action", "command", "goal", "gait", "timing", "motion", "grid", "plan_grid",
+    "imu", "q", "dq", "action", "command", "goal", "gait", "timing", "motion", "grid",
 ))
 
 
@@ -135,24 +133,19 @@ class SensorGrid:
         np.maximum.at(heights, flat, cloud[good, 2])
         return heights
 
-    def _grids(self, now):
+    def _grid(self, now):
         while self.clouds and self.clouds[0][0] < now - FRAME_LIFE:
             self.clouds.popleft()
-        local = np.full(np.prod(LOCAL_SHAPE), -np.inf, dtype=np.float32)
-        detailed = np.full(np.prod(PLAN_SHAPE), -np.inf, dtype=np.float32)
+        height = np.full(np.prod(LOCAL_SHAPE), -np.inf, dtype=np.float32)
         for _, xyz in self.clouds:
             cloud = rotate_yaw(xyz - self.pose[:3], -self.pose[3])
             cloud = cloud[(cloud[:, 2] > -1.25) & (cloud[:, 2] < 0.30)]
-            for dest, shape, step in ((local, LOCAL_SHAPE, LOCAL_STEP), (detailed, PLAN_SHAPE, PLAN_STEP)):
-                cells = self._cells(cloud, shape, step)
-                updated = np.isfinite(cells)
-                dest[updated] = cells[updated]  # Latest exposure wins where it observes a surface.
-        grids = []
-        for height, shape in ((local, LOCAL_SHAPE), (detailed, PLAN_SHAPE)):
-            known = np.isfinite(height)
-            height = np.where(known, height + HEIGHT_CENTER, 0.)
-            grids.append(np.stack((height, known), axis=0).reshape(2, *shape).astype(np.float32))
-        return grids
+            cells = self._cells(cloud, LOCAL_SHAPE, LOCAL_STEP)
+            updated = np.isfinite(cells)
+            height[updated] = cells[updated]  # Latest exposure wins where it observes a surface.
+        known = np.isfinite(height)
+        height = np.where(known, height + HEIGHT_CENTER, 0.)
+        return np.stack((height, known), axis=0).reshape(2, *LOCAL_SHAPE).astype(np.float32)
 
     def observe(self, obs):
         """Accept only the public Q1 sensor contract. Training labels are supplied elsewhere."""
@@ -168,10 +161,8 @@ class SensorGrid:
         now = self.tick * DT
         self._advance(obs, now)
         self._ingest(obs, now)
-        grid, plan_grid = self._grids(now)
+        grid = self._grid(now)
         usable = float(now - self.last_frame <= MAX_DEPTH_AGE)
-        if not usable:
-            plan_grid[:] = 0.
         self.tick += 1
         output = {name: obs[name].copy() for name in ("imu", "q", "dq", "action", "command", "goal", "gait")}
         output["timing"] = np.array(
@@ -180,5 +171,4 @@ class SensorGrid:
         )
         output["motion"] = self.last_motion.copy()
         output["grid"] = grid
-        output["plan_grid"] = plan_grid
         return output
