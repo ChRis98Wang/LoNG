@@ -67,6 +67,7 @@ class T1State:
         validate_mount(self.scene.env_prim_paths[0], settings["camera"])
         self.experimental = "toy_special" in settings or "toy" in settings
         self.risk = "toy" in settings
+        self.hazard_target = self.risk and settings["ppo"].get("risk_field", 0.25) > 0
         offsets, boxes = self.courses(settings)
         self.offsets = offsets.to(self.device)
         self._courses = boxes.to(self.device)
@@ -266,7 +267,7 @@ class T1State:
         targets = terrain_targets(
             self.boxes, pos, yaw, feet, self.h0, lookup=self.lookup if self.experimental else None
         )
-        if self.risk:
+        if self.hazard_target:
             extra["hazard"] = targets["terrain"] + (pos[:, 2] - self.h0)[:, None, None, None]
         return dict(
             proprio=noisy,
@@ -316,7 +317,12 @@ class T1State:
         self.captured |= pose
         self.stopped = pose & (self.speed < 0.15) & (self.angular[:, 2].abs() < 0.3)
         self.hold = torch.where(self.stopped, self.hold + 1, 0)
-        self.success = self.hold >= self.hold_ticks
+        self.settled = self.hold >= self.hold_ticks
+        self.success = self.settled
+        if self.experimental:
+            self.signals.finish(self.settled)
+            self.failed |= self.settled & mask & ~self.signals.clean
+            self.success = self.settled & ~self.failed
         error = ((self.force > 5).float() - self.phase.stance).abs().mean(-1)
         self.stats[:, :3] += torch.stack((self.slip.mean(-1), error, self.tilt), -1)
         self.stats[:, 3] = torch.maximum(self.stats[:, 3], self.force.amax(-1))

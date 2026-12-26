@@ -15,6 +15,8 @@ from .run import make_model
 class Shadow:
     """One robot. Time is monotonic seconds in the same clock for IMU and exposure."""
 
+    CLOCK_TOLERANCE_S = 0.005
+
     @classmethod
     def load(cls, path, goal, device="cpu"):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
@@ -40,7 +42,14 @@ class Shadow:
         self.odom = LegOdometry(1, self.home, cfg["camera"])
         self.camera = HeadToF(cfg, 1, self.device, False)
         self.ids = torch.arange(1, device=self.device)
-        self.frames = deque(maxlen=math.ceil(cfg["camera"]["max_age"] / DT) + 2)
+        # Cover the full freshness window even at the shortest accepted sample interval.
+        self.frames = deque(maxlen=math.ceil(self.camera.sensor.max_age / (DT - self.CLOCK_TOLERANCE_S)) + 2)
+        # Diagnostic floor, not a calibrated hardware threshold. Count projected cells,
+        # since an in-range pixel can still be outside the policy's field of view.
+        cells = math.prod(self.camera.actor.grid.shape[-2:])
+        self.min_visible_cells = cfg["camera"].get("min_visible_cells", math.ceil(0.01 * cells))
+        if not isinstance(self.min_visible_cells, int) or not 1 <= self.min_visible_cells <= cells:
+            raise ValueError(f"Expected min_visible_cells between 1 and {cells}")
         self.reset(goal)
 
     def _vector(self, data, length):
@@ -51,6 +60,7 @@ class Shadow:
 
     @torch.no_grad()
     def reset(self, goal):
+        self.fault = True
         self.command = self._vector(goal, 3)[None]
         self.last = self.home.new_zeros(1, 12)
         self.state = self.model.initial_state(1)[:2]
@@ -59,23 +69,32 @@ class Shadow:
         self.camera.reset(self.ids)
         self.odom.reset(self.ids)
         self.frames.clear()
-        self.time = self.capture = self.moving = None
+        self.started = self.time = self.capture = self.moving = self.obs = None
         self.fault = False
 
     @torch.no_grad()
-    def step(self, now, gyro, gravity, q, dq, wheel, *, depth_z=None, exposure=None):
+    def step(self, now, gyro, gravity, q, dq, wheel, *, depth_z=None, exposure=None) -> torch.Tensor | None:
         """Return a diagnostic prediction in radians, never a hardware command.
         Feed projected gravity and body angular rate, actual joint angles and velocities,
         and two passive wheel rates. Omit both depth arguments between notifications.
-        Any rejected packet latches a fault until explicit reset.
+        At startup, supply every 50 Hz sample. Until a post-reset exposure arrives,
+        return None (no prediction) and buffer body poses without advancing the policy
+        or phase. A pre-reset exposure still in transit is ignored during warm-up.
+        Startup timeout, invalid data and runtime loss latch a fault until reset.
         """
         if self.fault:
             raise RuntimeError("Reset shadow state after a rejected sample")
         self.fault = True
-        if not math.isfinite(now) or (self.time is not None and abs(now - self.time - DT) > 0.005):
+        if not math.isfinite(now) or (
+            self.time is not None and abs(now - self.time - DT) > self.CLOCK_TOLERANCE_S
+        ):
             raise ValueError("Invalid 50 Hz control clock")
         if (depth_z is None) != (exposure is None):
             raise ValueError("Missing depth or exposure time")
+        if self.started is None:
+            self.started = now
+        if self.capture is None and now - self.started > self.camera.sensor.max_age:
+            raise ValueError("Timed out waiting for first head ToF")
         w, g, q, v, spin = [
             self._vector(a, k) for a, k in zip((gyro, gravity, q, dq, wheel), (3, 3, 12, 12, 2))
         ]
@@ -85,6 +104,7 @@ class Shadow:
         old = self.clock.observe()
         proprio, goal, body, camera = self.odom.measure(inp, old.stance, self.command)
         self.frames.append((now, body, camera))
+        self.time = now
         if depth_z is not None:
             if (
                 not math.isfinite(exposure)
@@ -92,23 +112,24 @@ class Shadow:
                 or (self.capture is not None and exposure <= self.capture)
             ):
                 raise ValueError("Stale, future or out-of-order depth")
-            stamp, base, cam = min(self.frames, key=lambda row: abs(row[0] - exposure))
-            if exposure < self.frames[0][0] or abs(stamp - exposure) > 0.0125:
-                raise ValueError("No body pose at exposure")
             depth = torch.as_tensor(depth_z, device=self.device, dtype=torch.float32)
-            sensor = self.camera.sensor
-            if (
-                depth.shape != (self.camera.height, self.camera.width)
-                or not ((depth >= sensor.min_depth) & (depth <= sensor.max_depth)).any()
-            ):
+            if depth.shape != (self.camera.height, self.camera.width):
                 raise ValueError("Expected a valid 190x288 optical-Z image in metres")
-            grid = self.camera.raster(depth[None], cam, base, exposure)
-            self.camera.actor.push(grid, base, exposure, self.ids == 0)
-            self.capture = exposure
-        if self.capture is None or now - self.capture > self.camera.sensor.max_age:
+            if exposure >= self.started:
+                stamp, base, cam = min(self.frames, key=lambda row: abs(row[0] - exposure))
+                if exposure < self.frames[0][0] or abs(stamp - exposure) > 0.0125:
+                    raise ValueError("No body pose at exposure")
+                grid = self.camera.raster(depth[None], cam, base, exposure)
+                self.camera.actor.push(grid, base, exposure, self.ids == 0)
+                self.capture = exposure
+        if self.capture is None:
+            self.fault = False
+            return None
+        if now - self.capture > self.camera.sensor.max_age:
             raise ValueError("No fresh head ToF")
-        self.time = now
         grid, timing = self.camera.actor.observe(body, now)
+        if grid[:, 1].count_nonzero() < self.min_visible_cells:
+            raise ValueError("Insufficient head ToF coverage in the policy grid")
         phase = old if self.moving is None else self.clock.step(self.moving)
         self.obs = dict(proprio=proprio, goal=goal, phase=phase.features, grid=grid, timing=timing)
         self.moving = (goal[:, 2].expm1() > self.cfg["task"]["pos_tol_m"]) | (

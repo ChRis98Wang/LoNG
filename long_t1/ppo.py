@@ -1,6 +1,7 @@
 """Horizon-split PPO with wired 2D Risk Field auxiliary loss and grad-norm logging."""
 
 from dataclasses import dataclass
+from math import isfinite
 
 import torch
 from torch.nn import functional as F
@@ -23,6 +24,10 @@ class PPOConfig:
     target_kl: float = 0.03
     risk_field: float = 0.25
     risk_edge_threshold_m: float = 0.015
+
+    def __post_init__(self):
+        if not isfinite(self.risk_field) or self.risk_field < 0:
+            raise ValueError("risk weight must be finite and nonnegative")
 
 
 @torch.no_grad()
@@ -63,17 +68,18 @@ def terrain_loss(predicted, terrain):
     return error
 
 
-def risk_field_loss(logits, terrain, edge_threshold_m: float = 0.015):
-    """Soft 2D foothold risk supervision on LoNG's 27x20 local terrain crop."""
-    target = terrain[..., 0, :27, 5:25]
-    t_dim, b_dim = target.shape[:2]
-    core = (target > edge_threshold_m).to(logits.dtype).reshape(t_dim * b_dim, 1, 27, 20)
-    ring1 = F.max_pool2d(core, kernel_size=3, stride=1, padding=1)
-    ring2 = F.max_pool2d(ring1, kernel_size=3, stride=1, padding=1)
-    soft = torch.maximum(core, torch.maximum(0.55 * ring1, 0.20 * ring2)).reshape(t_dim, b_dim, 27, 20)
-    loss = F.binary_cross_entropy_with_logits(logits, soft)
+def risk_field_loss(logits, terrain, edge_threshold_m: float = 0.015, *, legacy_pooling=False):
+    """Supervise occupied cell centres. Only the actor applies footprint geometry."""
+    target = (terrain[..., 0, :27, 5:25] > edge_threshold_m).to(logits.dtype)
+    if legacy_pooling:
+        # Preserve the old labels and metrics on unversioned checkpoint resumes.
+        core = target.reshape(-1, 1, 27, 20)
+        ring1 = F.max_pool2d(core, 3, stride=1, padding=1)
+        ring2 = F.max_pool2d(ring1, 3, stride=1, padding=1)
+        target = torch.maximum(core, torch.maximum(0.55 * ring1, 0.20 * ring2)).reshape_as(target)
+    loss = F.binary_cross_entropy_with_logits(logits, target)
     with torch.no_grad():
-        brier = (torch.sigmoid(logits) - soft).square().mean()
+        brier = (torch.sigmoid(logits) - target).square().mean()
     return loss, brier
 
 
@@ -84,6 +90,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
         raise ValueError("epochs and minibatches must be positive")
     if logp.shape != terminated.shape or actions.shape != (*logp.shape, 12):
         raise ValueError("expected logp [T,B] and raw actions [T,B,12]")
+    risk = getattr(m, "risk_field", None)
+    if risk is not None and risk.enabled != (cfg.risk_field > 0):
+        raise ValueError("Set the same risk weight in make_model and PPO before collecting rollout actions")
     adv, returns = gae(rewards, values, next_values, terminated, truncated, cfg)
     done = terminated | truncated
     n = actions.size(1)
@@ -122,7 +131,8 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             risk_logits = getattr(m, "_seq_risk_logits", None)
             if cfg.risk_field > 0.0 and risk_logits is not None:
                 rf_loss, rf_brier = risk_field_loss(
-                    risk_logits, batch["hazard"], edge_threshold_m=cfg.risk_edge_threshold_m
+                    risk_logits, batch["hazard"], edge_threshold_m=cfg.risk_edge_threshold_m,
+                    legacy_pooling=risk.legacy_pooling,
                 )
             else:
                 rf_loss = rec.new_zeros(())

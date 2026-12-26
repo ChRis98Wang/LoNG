@@ -144,11 +144,13 @@ class Decoder(nn.Module):
 
 
 class RiskFieldHead(nn.Module):
-    """Proprio+ToF-only 2D foothold risk field head + detached 12D -> 12D zero-init Actor residual."""
+    """Predict point occupancy from actor features and sample detached foot coverage."""
 
     def __init__(self, hidden: int, channels: int, residual_scale: float = 0.15):
         super().__init__()
         self.frequency_hz = 1.65
+        self.enabled = True
+        self.legacy_pooling = False
         self.residual_scale = float(residual_scale)
         self.memory = nn.Linear(hidden, 27 * 20)
         self.shallow = nn.Conv2d(channels, 1, 1)
@@ -179,33 +181,42 @@ class RiskFieldHead(nn.Module):
         skip = skip[:, 0, :27, 5:25].unflatten(0, y.shape[:2])
         return self.memory(y).unflatten(-1, (27, 20)) + skip
 
+    def footprint_fields(self, prob: Tensor) -> tuple[Tensor, Tensor]:
+        """Approximate occupied area fractions on the 5 cm grid, once per footprint.
+
+        At each grid centre, the 22 mm front sphere projects entirely into
+        its own cell. A level rear wheel spans ±70 mm along x and ±15 mm
+        across y, overlapping three rows by 45, 50 and 45 mm. Fractional
+        coverage stays informative in narrow gaps. It is not a contact test.
+        """
+        if self.legacy_pooling:
+            return (F.max_pool2d(prob, (3, 3), stride=1, padding=(1, 1)),
+                    F.max_pool2d(prob, (5, 3), stride=1, padding=(2, 1)))
+        rows = F.pad(prob, (0, 0, 1, 1), mode="replicate")
+        rear = (45 * (rows[..., :-2, :] + rows[..., 2:, :]) + 50 * prob) / 140
+        return prob, rear
+
+    def _sample(self, field: Tensor, grid: Tensor) -> Tensor:
+        # Use a dimensionless two-cell contrast in [-1,1]. Previous models
+        # used per-metre differences, then clamped the features at +/-2.
+        padded = F.pad(field, (1, 1, 1, 1), mode="replicate")
+        scale = 10.0 if self.legacy_pooling else 1.0
+        gx = (padded[..., 2:, 1:-1] - padded[..., :-2, 1:-1]) * scale
+        gy = (padded[..., 1:-1, 2:] - padded[..., 1:-1, :-2]) * scale
+        features = torch.cat((field, gx, gy), dim=1)
+        return F.grid_sample(
+            features, grid, mode="bilinear", padding_mode="border", align_corners=True
+        ).squeeze(-1).transpose(1, 2)
+
     def forward(self, y: Tensor, mid: Tensor, proprio: Tensor, phase: Tensor) -> tuple[Tensor, Tensor]:
         logits = self.predict_logits(y, mid)
         t_dim, b_dim = logits.shape[:2]
         n_flat = t_dim * b_dim
-        prob = torch.sigmoid(logits).detach().reshape(n_flat, 1, 27, 20)
-        p_front = F.max_pool2d(prob, kernel_size=(3, 3), stride=1, padding=(1, 1))
-        p_rear = F.max_pool2d(prob, kernel_size=(5, 3), stride=1, padding=(2, 1))
-
-        inv_2res = 1.0 / (2.0 * 0.05)
-        gx_f = (F.pad(p_front, (0, 0, 0, 1), mode="replicate")[..., 1:, :]
-                - F.pad(p_front, (0, 0, 1, 0), mode="replicate")[..., :-1, :]) * inv_2res
-        gy_f = (F.pad(p_front, (0, 1, 0, 0), mode="replicate")[..., :, 1:]
-                - F.pad(p_front, (1, 0, 0, 0), mode="replicate")[..., :, :-1]) * inv_2res
-        gx_r = (F.pad(p_rear, (0, 0, 0, 1), mode="replicate")[..., 1:, :]
-                - F.pad(p_rear, (0, 0, 1, 0), mode="replicate")[..., :-1, :]) * inv_2res
-        gy_r = (F.pad(p_rear, (0, 1, 0, 0), mode="replicate")[..., :, 1:]
-                - F.pad(p_rear, (1, 0, 0, 0), mode="replicate")[..., :, :-1]) * inv_2res
-
-        grid = self.foot_grid(proprio,phase)
-        stack_f = torch.cat((p_front, gx_f, gy_f), dim=1)
-        stack_r = torch.cat((p_rear, gx_r, gy_r), dim=1)
-        samp_f = F.grid_sample(
-            stack_f, grid[:, :2], mode="bilinear", padding_mode="border", align_corners=True
-        ).squeeze(-1).transpose(1, 2)
-        samp_r = F.grid_sample(
-            stack_r, grid[:, 2:], mode="bilinear", padding_mode="border", align_corners=True
-        ).squeeze(-1).transpose(1, 2)
+        prob = logits.detach().sigmoid().reshape(n_flat, 1, 27, 20)
+        p_front, p_rear = self.footprint_fields(prob)
+        grid = self.foot_grid(proprio, phase)
+        samp_f = self._sample(p_front, grid[:, :2])
+        samp_r = self._sample(p_rear, grid[:, 2:])
         feat12 = torch.cat((samp_f, samp_r), dim=1).reshape(t_dim, b_dim, 12)
         delta_action = self.residual_scale * self.residual(feat12.clamp(-2,2)).tanh()
         return logits, delta_action
@@ -253,7 +264,7 @@ class LoNG(nn.Module):
             return state
         mean = self.policy_head(y)
         risk_logits = None
-        if self.risk_field is not None:
+        if self.risk_field is not None and self.risk_field.enabled:
             risk_logits, delta_action = self.risk_field(y, mid, obs["proprio"], obs["phase"])
             mean = mean + delta_action
         return mean, state, y, mid, risk_logits

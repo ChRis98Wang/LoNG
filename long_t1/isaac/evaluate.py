@@ -20,6 +20,17 @@ from .toy_world import TOY_SCENES
 from .toy_register import launch_toy
 
 
+def evaluation_ticks(cfg, iteration, mode):
+    """Match the training checkpoint or use the completed visual curriculum."""
+    if mode == "full":
+        return int(cfg["toy"]["domain_randomization"]["visual"]["ramp_control_steps"])
+    if mode == "checkpoint":
+        return int(cfg.get("camera_ticks", iteration * cfg["train"]["steps"]))
+    if mode == "clean":
+        return 0
+    raise ValueError(mode)
+
+
 @torch.no_grad()
 def evaluate(
     checkpoint,
@@ -30,6 +41,7 @@ def evaluate(
     seed=3029,
     output=None,
     layout_seed=None,
+    dr_mode="full",
     **overrides,
 ):
     if episodes < 1 or scene not in SCENES + TOY_SCENES:
@@ -43,6 +55,9 @@ def evaluate(
         raise ValueError("expected an Isaac Lab checkpoint")
     cfg["train"].update(device=device, num_envs=episodes)
     if "toy" in cfg:
+        if dr_mode not in ("full", "checkpoint", "clean"):
+            raise ValueError("Choose full, checkpoint or clean DR")
+        cfg["isaac"]["evaluation_dr"] = dr_mode
         if scene not in TOY_SCENES:
             raise ValueError("Use a toy scene such as toy_l0_4 or toy_l11_96")
         cfg["toy"]["scene"].update(name=scene, layout_seed=seed if layout_seed is None else layout_seed)
@@ -56,6 +71,11 @@ def evaluate(
     rows = {}
     launcher = launch_toy if "toy" in cfg else launch
     with launcher(cfg, seed) as env:
+        if "toy" in cfg:
+            camera = env.command_manager.get_term("goal").state.camera
+            # The first reset samples DR once for the whole evaluation episode.
+            camera.total_steps = evaluation_ticks(cfg, data["iteration"], dr_mode)
+            cfg["isaac"]["evaluation_camera_ticks"] = camera.total_steps
         obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
         initial = env.command_manager.get_command("goal").tolist()
@@ -84,7 +104,15 @@ def evaluate(
         ("mean_peak_sampled_n", "peak_sampled_n"),
     ]:
         summary[metric] = sum(r[field] for r in results) / episodes
-    for key in ("toy_events", "toy_peak_n", "reached", "light_touch_ok", "zero_collision", "odom_error_m"):
+    for key in (
+        "toy_events",
+        "toy_peak_n",
+        "reached",
+        "settled",
+        "light_touch_ok",
+        "zero_collision",
+        "odom_error_m",
+    ):
         if key in results[0]:
             summary[key] = sum(r[key] for r in results) / episodes
     if output:
@@ -113,6 +141,12 @@ def main(argv=None):
     p.add_argument("--episodes", type=int, default=8)
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
+    p.add_argument(
+        "--dr-mode",
+        choices=("full", "checkpoint", "clean"),
+        default="full",
+        help="Toy evaluation only. Full uses the final visual ramp and level-specific DR mix.",
+    )
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--scene", choices=SCENES + TOY_SCENES, default="flat")
     p.add_argument("--output", type=Path)

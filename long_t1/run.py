@@ -4,6 +4,7 @@ import os
 import tomllib
 import warnings
 from dataclasses import asdict
+from math import isfinite
 from pathlib import Path
 
 import torch
@@ -11,6 +12,7 @@ import torch
 from .model import LoNG
 
 PHASE_ARGS = ("frequency_hz", "duty", "hind_shift", "right_shift", "sync_gain")
+RISK_SCHEMA = "occupancy-v2"
 
 
 def add_phase_args(parser):
@@ -63,9 +65,20 @@ def setup(device, threads, seed):
 
 def make_model(cfg, device):
     train = cfg["train"]
-    model = LoNG(hidden=train["hidden"], initial_std=train["initial_std"],use_risk_field="toy" in cfg)
+    model = LoNG(hidden=train["hidden"], initial_std=train["initial_std"], use_risk_field="toy" in cfg)
     if model.risk_field is not None:
+        schema = cfg.get("risk_schema")
+        if schema not in (None, RISK_SCHEMA):
+            raise ValueError(f"Unknown risk field schema: {schema!r}")
+        model.risk_field.legacy_pooling = schema is None
         model.risk_field.frequency_hz = cfg["phase"]["frequency_hz"]
+        weight = float(cfg.get("ppo", {}).get("risk_field", 0.25))
+        if not isfinite(weight) or weight < 0:
+            raise ValueError("risk weight must be finite and nonnegative")
+        # Keep state_dict keys and Adam parameter order stable across resume
+        # while bypassing even a previously trained residual at weight zero.
+        model.risk_field.enabled = weight > 0
+        model.risk_field.requires_grad_(weight > 0)
     return model.to(device)
 
 

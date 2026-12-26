@@ -23,12 +23,52 @@ class ToySignals:
             self.bonus,
             self.route,
         ) = torch.zeros(8, n, device=device)
-        self.active, self.clean, self.paid, self.reached = torch.zeros(4, n, device=device, dtype=torch.bool)
+        self.active, self.clean, self.paid, self.reached, self.eligible = torch.zeros(
+            5, n, device=device, dtype=torch.bool
+        )
 
     def reset(self, ids):
-        for v in vars(self).values():
-            if isinstance(v, torch.Tensor):
-                v[ids] = 0
+        # Only per-environment history is indexed by ids. The radius table
+        # is indexed by leg even when the batch happens to have four rows.
+        for value in (
+            self.previous_x,
+            self.events,
+            self.peak,
+            self.last_peak,
+            self.clear,
+            self.guard,
+            self.near,
+            self.step_pen,
+            self.bonus,
+            self.route,
+            self.active,
+            self.clean,
+            self.paid,
+            self.reached,
+            self.eligible,
+        ):
+            value[ids] = 0
+
+    def clearance(self, feet, boxes):
+        """Gap to the nearest solid toy. Approximate the wheel axle as lane Y."""
+        if not boxes.size(1):
+            return feet.new_full(feet.shape[:2], torch.inf)
+        dx, dy = (
+            ((feet[:, :, None, :2] - boxes[:, None, :, :2]).abs() - boxes[:, None, :, 2:4])
+            .clamp_min(0)
+            .unbind(-1)
+        )
+        dz = (feet[:, :, None, 2] - boxes[:, None, :, 4]).clamp_min(0)
+        empty = boxes[:, None, :, 4] <= 0
+        radial2 = dx.square() + dz.square()
+        front2 = (radial2[:, :2] + dy[:, :2].square()).masked_fill(empty, torch.inf)
+        front = (front2.amin(-1).sqrt() - self.radius[:2]).clamp_min(0)
+        # Rear wheel is a 30 mm wide cylinder. Combine radial and axial
+        # gaps per box before minimizing to avoid mixing unrelated toys.
+        radial = (radial2[:, 2:].sqrt() - self.radius[None, 2:, None]).clamp_min(0)
+        axial = (dy[:, 2:] - 0.015).clamp_min(0)
+        rear2 = (radial.square() + axial.square()).masked_fill(empty, torch.inf)
+        return torch.cat((front, rear2.amin(-1).sqrt()), dim=-1)
 
     def update(self, mask, load, feet, boxes, base, goal, reached, failed):
         cfg = self.cfg
@@ -43,17 +83,8 @@ class ToySignals:
         increase = (torch.log1p(self.last_peak) - torch.log1p(before)).clamp_min(0)
         self.peak = torch.maximum(self.peak, load)
 
-        # Exact distance to the finite toy volume; high swing gets no proximity penalty.
-        if not boxes.size(1):
-            self.step_pen.zero_()
-            self.route.zero_()
-            self.bonus.zero_()
-            return
-        xyd = ((feet[:, :, None, :2] - boxes[:, None, :, :2]).abs() - boxes[:, None, :, 2:4]).clamp_min(0)
-        dz = (feet[:, :, None, 2] - boxes[:, None, :, 4]).clamp_min(0)
-        r = self.radius
-        dist = (xyd.square().sum(-1) + dz.square()).masked_fill(boxes[:, None, :, 4] <= 0, torch.inf)
-        d = dist.amin(-1).sqrt() - r
+        # Shape only the approach. Newton's measured forces determine events.
+        d = self.clearance(feet, boxes)
         warn = cfg.get("proximity_warn_dist_m", 0.08)
         peak = cfg.get("proximity_peak_dist_m", 0.01)
         self.near = ((warn - d) / max(warn - peak, 1.0e-6)).clamp(0, 1).mean(1) * mask
@@ -85,7 +116,13 @@ class ToySignals:
         allowed = (self.events <= cfg.get("light_touch_max_events", 2)) & (
             self.peak <= cfg.get("light_touch_max_peak_n", 60.0)
         )
-        self.clean = self.reached & ~failed & ((self.events == 0) if strict else allowed)
+        self.eligible = ~mask | ((self.events == 0) if strict else allowed)
+
+    def finish(self, settled):
+        """Settle once, after processing all contacts including the final dwell tick."""
+        cfg = self.cfg
+        strict = cfg.get("strict_zero_collision", False)
+        self.clean = self.reached & settled & self.eligible
         self.bonus = (self.clean & ~self.paid) * cfg.get(
             "zero_collision_bonus" if strict else "light_touch_bonus", 0.0
         )
@@ -118,8 +155,14 @@ class HeightIndex:
             for j, (x, y, hx, hy, h) in enumerate(row):
                 if h <= 0:
                     continue
-                x0, x1 = int((x - hx + 4) * 10 - 0.001), int((x + hx + 4) * 10 + 0.001) + 1
-                y0, y1 = int((y - hy + 4) * 10 - 0.001), int((y + hy + 4) * 10 + 0.001) + 1
+                x0, x1 = (
+                    int((x - hx + 4) * 10 - 0.001),
+                    int((x + hx + 4) * 10 + 0.001) + 1,
+                )
+                y0, y1 = (
+                    int((y - hy + 4) * 10 - 0.001),
+                    int((y + hy + 4) * 10 + 0.001) + 1,
+                )
                 assert 0 <= x0 < x1 <= 100 and 0 <= y0 < y1 <= 80
                 sl = (i, slice(x0, x1), slice(y0, y1))
                 runs.append((sl, j + 1))

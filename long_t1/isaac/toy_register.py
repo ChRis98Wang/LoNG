@@ -59,6 +59,8 @@ def launch_toy(settings: dict[str, Any], seed: int) -> Iterator[Any]:
     from isaaclab.app import launch_simulation
 
     cfg = make_toy_env_cfg(settings, seed)
+    if settings.get("isaac", {}).get("evaluation_dr") == "clean":
+        cfg.observations.policy.enable_corruption = False
     with launch_simulation(cfg=cfg, launcher_args={"device": cfg.sim.device, "device_explicit": True}):
         env = gym.make(TOY_TASK_ID, cfg=cfg)
         try:

@@ -10,6 +10,9 @@ def _rates(env):
     if getattr(s, "reward_tick", -1) != s.last_tick:
         s.reward_tick = s.last_tick
         gate = s.arrived | (env.episode_length_buf >= s.limit - s.hold_ticks)
+        # Keep signed progress useful after a collision, but do not pay for
+        # loitering at a goal that can no longer yield a qualified finish.
+        eligible = s.signals.eligible if s.experimental else True
         s.rates, _ = reward_rates(
             robot=s.robot_cfg,
             distance=s.distance,
@@ -24,10 +27,10 @@ def _rates(env):
             action=s._actions,
             previous=s.prev,
             older=s.older,
-            gate=gate,
-            near=s.near,
+            gate=gate & eligible,
+            near=s.near & eligible,
             failed=s.failed,
-            standing=s.stopped,
+            standing=s.stopped & eligible,
         )
         if s.experimental:
             s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - s.signals.step_pen / env.step_dt

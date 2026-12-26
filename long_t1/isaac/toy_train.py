@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import warnings
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -16,7 +17,7 @@ except ImportError:  # pragma: no cover
 
 from .. import train as long_train
 from ..ppo import PPOConfig
-from ..run import load_config, make_model, setup
+from ..run import RISK_SCHEMA, load_config, make_model, setup
 from . import toy_register
 
 
@@ -36,6 +37,7 @@ def build_long_cfg_from_toy_yaml(
     cfg = load_config(None) if base_cfg is None else base_cfg
     cfg["backend"] = "isaaclab"
     cfg["toy"] = toy_cfg
+    cfg["risk_schema"] = RISK_SCHEMA
     if toy_cfg["task"]["mode"] != "fan_oneway":
         raise ValueError("This branch supports one-way traversal")
     cfg["task"]["pos_tol_m"] = 0.14
@@ -123,7 +125,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--minibatches", type=int, default=None)
-    parser.add_argument("--risk-weight", type=float, default=None)
+    parser.add_argument("--risk-weight", type=float, default=None,
+                        help="Risk loss coefficient. Zero disables both supervision and the action residual.")
     parser.add_argument("--layout-seed", type=int)
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
@@ -136,6 +139,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         cfg = ckpt["config"]
         if cfg.get("actor_schema") != "t1-odo-z-v1":
             raise ValueError("Legacy ground-truth inputs are incompatible. Train this task from scratch.")
+        if "risk_schema" not in cfg:
+            warnings.warn("Resuming with legacy pooled risk fields. Fresh runs use occupancy targets.",
+                          stacklevel=2)
     else:
         raw_settings = load_settings(args.config)
         cfg = build_long_cfg_from_toy_yaml(raw_settings)

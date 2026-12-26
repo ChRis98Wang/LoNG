@@ -110,8 +110,8 @@ reward:
   collision_event_penalty: 0.25
   collision_log_peak_weight: 0.20
   collision_duration_weight: 0.50
-  proximity_warn_dist_m: 0.24
-  proximity_peak_dist_m: 0.06
+  proximity_warn_dist_m: 0.04
+  proximity_peak_dist_m: 0.0
   proximity_weight: 0.60
   # Navigation channel additions (gamma=0.997)
   light_touch_bonus: 2.0
