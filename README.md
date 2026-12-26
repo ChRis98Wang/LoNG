@@ -1,5 +1,7 @@
 # LoNG · QYRO T1 四足自主导航
 
+> **T1-20261226-08 · Task FMN 训练效率**　[单卡测速与续训](docs/Performance08.md) · [实验记录](docs/ExperimentLog.md)
+
 > **T1-20261226-02 · 分阶段训练**  
 > 本分支运行 Task FMN。新训练从空场开始，旧检查点按原课程续训。请优先使用 [七路启动与验证](docs/StagedTraining.md) 和 [实验记录](docs/ExperimentLog.md)。下文历史参数仅用于复现旧版。
 

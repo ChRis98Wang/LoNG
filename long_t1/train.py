@@ -6,12 +6,13 @@ from pathlib import Path
 
 import torch
 
-from .ppo import PPOConfig, update
 from .experiment import record_run
 from .isaac.staged import tune_lr
+from .ppo import PPOConfig, update
 from .rollout_timing import profile_rollout, section
 from .run import (
     add_phase_args,
+    append_episodes,
     load_config,
     make_model,
     on_device,
@@ -52,26 +53,40 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
         terminal.append(term)
         timeout.append(trunc)
         state = out.state
-        done = term | trunc
-        if info and any(row["reason"] != "failure" for row in info):
-            # Snapshot *before* resetting both the environment and recurrent state.
-            idx = trunc.nonzero().flatten()
-            terminal_obs = env.final_obs if autoreset else next_obs
-            final = on_device({k: v[idx] for k, v in terminal_obs.items()}, device)
-            ids = idx.to(device)
-            finals.append((tick, ids, model.values(final, state[:, ids])))
         if info:
-            state = state.masked_fill(done.to(device)[None, :, None], 0)
-            if not autoreset:
-                next_obs = env.reset(done)
+            with section("reset"):
+                # Manager episode IDs are already on the host. Avoid nonzero()
+                # synchronizations and one tiny critic forward per truncation tick.
+                # Both success and timeout use time_out=True in T1ToyEnvCfg.
+                ended = [r for r in info if r["reason"] != "failure"]
+                if ended:
+                    if autoreset and all("env" in row for row in ended):
+                        idx = torch.tensor([row["env"] for row in ended], dtype=torch.long).to(
+                            trunc.device, non_blocking=True
+                        )
+                    else:
+                        idx = trunc.nonzero().flatten()
+                    terminal_obs = env.final_obs if autoreset else next_obs
+                    ids = idx.to(device)
+                    # Only the two critics are bootstrapped. Only critic rows 4–7 are read.
+                    snapshot = {k: v.index_select(0, idx).to(device) for k, v in terminal_obs.items()}
+                    finals.append((tick, ids, snapshot, state[:8].index_select(1, ids)))
+                done = term | trunc
+                state = state.masked_fill(done.to(device)[None, :, None], 0)
+                if not autoreset:
+                    next_obs = env.reset(done)
         obs = on_device(next_obs, device)
     if policy_snapshot is not None:
         # LoNG uses one state-independent 12-vector of standard deviations per rollout.
         policy_snapshot.update(old_mean=torch.stack(means), old_std=out.dist.stddev[0].clone())
     value = torch.stack(values)
-    future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
-    for tick, ids, v in finals:
-        future[tick, ids] = v
+    with section("bootstrap"):
+        future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
+        if finals:
+            terminal_batch = {k: torch.cat([f[2][k] for f in finals]) for k in finals[0][2]}
+            final_values = model.values(terminal_batch, torch.cat([f[3] for f in finals], dim=1))
+            for (tick, ids, _, _), v in zip(finals, final_values.split([f[1].numel() for f in finals]), strict=True):
+                future[tick, ids] = v
     args = (batch, state0, torch.stack(actions), torch.stack(logps), value,
             torch.stack(rewards).to(device), future, torch.stack(terminal).to(device),
             torch.stack(timeout).to(device))
@@ -206,6 +221,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
     obs = on_device(env.reset(), device)
     state = model.initial_state(n)
     end = start + train["iterations"]
+    previous_start = None
     for it in range(start + 1, end + 1):
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
@@ -233,15 +249,20 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         metrics.update(iteration=it, samples=n*steps, episodes=len(records),
                        num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
-                       update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
-                       reward_stab=batch[5][..., 0].mean().item(),
-                       reward_nav=batch[5][..., 1].mean().item(),
-                       visible_fraction=batch[0]["grid"][:, :, 1].mean().item(),
-                       new_frame_fraction=batch[0]["timing"][..., 1].mean().item(),
-                       positive_nav_fraction=(batch[5][..., 1] > 0).float().mean().item())
+                       update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1))
+        summary = torch.stack((batch[5][..., 0].mean(), batch[5][..., 1].mean(),
+                               batch[0]["grid"][:, :, 1].mean(), batch[0]["timing"][..., 1].mean(),
+                               (batch[5][..., 1] > 0).float().mean()))
+        keys = ("reward_stab", "reward_nav", "visible_fraction", "new_frame_fraction", "positive_nav_fraction")
+        metrics.update(zip(keys, summary.tolist(), strict=True))
         if torch.device(device).type == "cuda":
             metrics["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)
             metrics["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved(device)/2**20)
+        metrics["accepted_update_samples_per_s"] = round(metrics["accepted_samples"] / (t2 - t1), 1)
+        # The previous full interval includes logging, saving and synchronization.
+        if previous_start is not None:
+            metrics["previous_iter_wall_s"] = round(t0 - previous_start, 4)
+        previous_start = t0
         tune_lr(train, optimizer, metrics)
         if experiment:
             metrics["experiment_id"] = experiment["experiment_id"]
@@ -261,8 +282,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                     metrics[key]=sum(values)/len(values)
             if any("toy_peak_n" in r for r in records):
                 metrics["toy_peak_n"]=max(r.get("toy_peak_n",0) for r in records)
-            for record in records:
-                write_json(out / "episodes.jsonl", dict(iteration=it, **record), append=True)
+            append_episodes(out / "episodes.jsonl", it, records)
         print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
         if it % train["save_every"] == 0 or it == end:
             if "toy" in cfg:

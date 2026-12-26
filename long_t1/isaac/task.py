@@ -93,6 +93,13 @@ def terrain_targets(boxes: Tensor, pos: Tensor, yaw: Tensor, feet: Tensor,
     shares the body's yaw. All heights use the same plane as the depth grid.
     """
     n = pos.size(0)
+    if boxes.size(1) == 0 and lookup is None:
+        # Flat lanes still have a varying root height. Preserve that exact
+        # critic/reconstruction target without projecting 2368 XY samples.
+        z = (nominal_height - pos[:, 2]).view(n, 1, 1)
+        return {"terrain": z[:, None].expand(-1, 1, 40, 30),
+                "wide": z[:, None].expand(-1, 1, 32, 32),
+                "feet": z.expand(-1, 4, 36)}
     samples = _lattices(pos.device, pos.dtype)
     c, s = yaw.cos(), yaw.sin()
     rotation = torch.stack((c, s, -s, c), -1).reshape(n, 2, 2)
@@ -121,6 +128,8 @@ def _geometry(device, dtype):
 def ground_clearance(boxes: Tensor, pos: Tensor, feet: Tensor) -> tuple[Tensor, Tensor]:
     """Body height [N] and vertical gaps [N,4] under the feet and rear wheels."""
     radii = _geometry(pos.device, pos.dtype)[0]
+    if boxes.size(1) == 0:
+        return pos[:, 2], feet[..., 2] - radii
     z = elevation(boxes, torch.cat((pos[:, None, :2], feet[..., :2]), 1))
     return pos[:, 2] - z[:, 0], feet[..., 2] - radii - z[:, 1:]
 

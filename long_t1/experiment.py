@@ -2,11 +2,10 @@
 import hashlib
 import json
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
-
-EXPERIMENT_ID = "T1-20261226-02"
+EXPERIMENT_ID = "T1-20261226-08"
 
 
 def _revision(root):
@@ -46,7 +45,7 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
         "experiment_id": EXPERIMENT_ID if staged else "legacy",
-        "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
         "method": method,
         "config_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),

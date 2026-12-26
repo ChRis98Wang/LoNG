@@ -72,9 +72,16 @@ def on_device(obs, device):
 
 def save(path, cfg, iteration, model, optimizer, curriculum):
     temp = path.with_suffix(".tmp")
-    torch.save(dict(config=cfg, iteration=iteration, model=model.state_dict(),
-                    optimizer=optimizer.state_dict(), curriculum=asdict(curriculum)), temp)
+    torch.save({"config": cfg, "iteration": iteration, "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(), "curriculum": asdict(curriculum)}, temp)
     os.replace(temp, path)
+
+
+def append_episodes(path, iteration, records):
+    """One append per rollout. Keep each episode on its own complete JSONL line."""
+    with Path(path).open("a", encoding="utf-8") as stream:
+        stream.writelines(json.dumps(dict(iteration=iteration, **row), ensure_ascii=False,
+                                     allow_nan=False) + "\n" for row in records)
 
 
 def write_json(path, item, append=False):
