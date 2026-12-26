@@ -10,20 +10,35 @@ Matches ChRis98Wang/forget-me-not TOY_DISTILL / T1.md geometry:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 import numpy as np
 
 TOY_COUNTS: tuple[int, ...] = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96)
 TOY_SCENES: tuple[str, ...] = tuple(f"toy_l{i}_{n}" for i, n in enumerate(TOY_COUNTS))
+# Keep the original numeric indices for all toy lanes, including old checkpoints.
+BOOTSTRAP_STAGES = ("walk", "brake", "full")
+BOOTSTRAP_SCENES = tuple(f"toy_empty_{name}" for name in BOOTSTRAP_STAGES)
+ALL_TOY_SCENES = TOY_SCENES + BOOTSTRAP_SCENES
 MAX_TOY_BOXES: int = 96
+
+
+def course_key(scene: str, staged: bool) -> str:
+    """One shared key for the physics scene, ray mesh and per-row label tables."""
+    return "staged_curriculum" if staged and scene == "curriculum" else scene
+
+
+def scene_stage(name: str) -> str:
+    return BOOTSTRAP_STAGES[BOOTSTRAP_SCENES.index(name)] if name in BOOTSTRAP_SCENES else "toys"
+
 
 # Progressive timeouts aligned with TOY_DISTILL.md (--progressive-timeout)
 TOY_BUDGET_S: dict[str, float] = {
     name: (22.0 if count <= 12 else 20.0 if count <= 32 else 18.0)
     for name, count in zip(TOY_SCENES, TOY_COUNTS)
 }
+TOY_BUDGET_S.update(zip(BOOTSTRAP_SCENES, (10.0, 14.0, 22.0), strict=True))
 
 
 @dataclass(frozen=True)
@@ -104,20 +119,33 @@ def toy_courses(
     max_boxes: int = MAX_TOY_BOXES,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Return (lane_y_offsets, boxes[L, max_boxes, 5], num_lanes) matching world.courses."""
-    if scene == "curriculum":
-        counts: Sequence[int] = TOY_COUNTS
+    if scene == "staged_curriculum":
+        # Preserve seed, layout and Y translation of every original lane. Three
+        # virtual rows share a separate physical strip. Its nearest obstacle lane
+        # is 16 m away. A distinct row ID tags each in-flight episode's stage.
+        counts: Sequence[int] = TOY_COUNTS + (0,) * len(BOOTSTRAP_SCENES)
+    elif scene == "curriculum":
+        counts = TOY_COUNTS
+    elif scene in BOOTSTRAP_SCENES:
+        counts = (0,)
     elif scene in TOY_SCENES:
         idx = TOY_SCENES.index(scene)
         counts = (TOY_COUNTS[idx],)
     else:
-        raise ValueError(f"Unknown toy scene '{scene}'. Expected 'curriculum' or one of {TOY_SCENES}")
+        raise ValueError(f"Unknown toy scene '{scene}'. Expected 'curriculum' or one of {ALL_TOY_SCENES}")
 
     num_lanes = len(counts)
     offsets = np.arange(num_lanes, dtype=np.float32) * spec.lane_spacing
     offsets -= 0.5 * (num_lanes - 1) * spec.lane_spacing
 
+    if scene == "staged_curriculum":
+        offsets += 0.5 * spec.lane_spacing * len(BOOTSTRAP_SCENES)
+        offsets[len(TOY_COUNTS):] = offsets[len(TOY_COUNTS)]
+
     boxes = np.zeros((num_lanes, max_boxes, 5), dtype=np.float32)
     for j, cnt in enumerate(counts):
+        if cnt == 0:
+            continue
         boxes[j] = toy_layout(cnt, seed=seed + TOY_COUNTS.index(cnt) * 1009, spec=spec, max_boxes=max_boxes)
     return offsets, boxes, num_lanes
 

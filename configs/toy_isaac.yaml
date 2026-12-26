@@ -30,6 +30,8 @@ scene:
   depth_mode: "axial"
 
 curriculum:
+  staged: true
+  start_stage: walk
   toy_counts: [4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96]
   start_level: 0
   min_window_episodes: 2048
@@ -126,8 +128,8 @@ ppo:
   lam_stab: 0.95
   gamma_nav: 0.997
   lam_nav: 0.97
-  epochs: 5
-  minibatches: 16
+  epochs: 3
+  minibatches: 4
   clip: 0.2
   value_clip: 0.5
   entropy: 0.015
@@ -138,7 +140,8 @@ ppo:
 
 train:
   device: "cuda:0"
-  num_envs: 1024
-  iterations: 2000
+  lr: 0.00002
+  num_envs: 512
+  iterations: 50000
   rollout_steps: 64
   seed: 2026

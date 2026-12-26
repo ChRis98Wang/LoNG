@@ -16,7 +16,9 @@ from ..run import (
 )
 from ..terrain import SCENES
 from .launcher import launch
-from .toy_world import TOY_SCENES
+from .toy_world import BOOTSTRAP_SCENES, TOY_SCENES
+
+EVAL_SCENES = TOY_SCENES + BOOTSTRAP_SCENES
 from .toy_register import launch_toy
 
 
@@ -44,7 +46,7 @@ def evaluate(
     dr_mode="full",
     **overrides,
 ):
-    if episodes < 1 or scene not in SCENES + TOY_SCENES:
+    if episodes < 1 or scene not in SCENES + EVAL_SCENES:
         raise ValueError("select a fixed scene and positive episode count")
     if output and Path(output).suffix.lower() != ".json":
         raise ValueError("expected a .json result file")
@@ -58,7 +60,7 @@ def evaluate(
         if dr_mode not in ("full", "checkpoint", "clean"):
             raise ValueError("Choose full, checkpoint or clean DR")
         cfg["isaac"]["evaluation_dr"] = dr_mode
-        if scene not in TOY_SCENES:
+        if scene not in EVAL_SCENES:
             raise ValueError("Use a toy scene such as toy_l0_4 or toy_l11_96")
         cfg["toy"]["scene"].update(name=scene, layout_seed=seed if layout_seed is None else layout_seed)
     else:
@@ -148,7 +150,7 @@ def main(argv=None):
         help="Toy evaluation only. Full uses the final visual ramp and level-specific DR mix.",
     )
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--scene", choices=SCENES + TOY_SCENES, default="flat")
+    p.add_argument("--scene", choices=SCENES + EVAL_SCENES, default="flat")
     p.add_argument("--output", type=Path)
     add_phase_args(p)
     print(json.dumps(evaluate(**vars(p.parse_args(argv))), allow_nan=False, indent=2))

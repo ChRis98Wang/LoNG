@@ -1,5 +1,8 @@
 # LoNG · QYRO T1 四足自主导航
 
+> **T1-20261226-02 · 分阶段训练**  
+> 本分支运行 Task FMN。新训练从空场开始，旧检查点按原课程续训。请优先使用 [七路启动与验证](docs/StagedTraining.md) 和 [实验记录](docs/ExperimentLog.md)。下文历史参数仅用于复现旧版。
+
 [双卡监控与每卡 20 GiB 校准](docs/Monitoring.md) · 在仓库根目录运行 `python scripts/monitor_long.py --root runs`，打开 [本机看板](http://127.0.0.1:16008)。支持历史对比、按回合加权、KL 诊断和一键复制摘要或表格。可直接读取已有日志。
 
 ## 本分支的训练入口 · LoNG-Toy-T1-v0

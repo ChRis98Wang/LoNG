@@ -1,6 +1,7 @@
 """LoNG reward rates. Isaac Lab applies the control timestep to the scalar total."""
 
 from ..foothold import trot_rate
+from ..staged import step_rate
 from ..task import reward_rates
 from .state import task_state
 
@@ -13,6 +14,9 @@ def _rates(env):
         # Keep signed progress useful after a collision, but do not pay for
         # loitering at a goal that can no longer yield a qualified finish.
         eligible = s.signals.eligible if s.experimental else True
+        if getattr(s, "staged", False):
+            # The staged profile supplies its own approach and dwell terms.
+            eligible = False
         s.rates, _ = reward_rates(
             robot=s.robot_cfg,
             distance=s.distance,
@@ -32,6 +36,8 @@ def _rates(env):
             failed=s.failed,
             standing=s.stopped & eligible,
         )
+        if getattr(s, "staged", False):
+            s.rates[:, 1] += step_rate(s)
         if s.experimental:
             s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - s.signals.step_pen / env.step_dt
             s.rates[:, 1] += (s.signals.bonus + s.signals.route) / env.step_dt

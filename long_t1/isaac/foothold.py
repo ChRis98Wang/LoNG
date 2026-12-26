@@ -111,9 +111,10 @@ class ToySignals:
             * float(cfg.get("route_guard_enabled", True))
         )
         # Signed progress provides navigation signal before the sparse goal gate opens.
-        dx = (base[:, 0].clamp(0, 3.12) - self.previous_x).clamp(-0.05, 0.05)
+        x = torch.minimum(base[:, 0].clamp_min(0), (goal[:, 0] - 0.15).clamp_min(0))
+        dx = (x - self.previous_x).clamp(-0.05, 0.05)
         self.route += dx * mask * cfg.get("progress_per_m", 1.0)
-        self.previous_x = base[:, 0].clamp(0, 3.12)
+        self.previous_x = x
         torch.maximum(self.peak_x_m, base[:, 0], out=self.peak_x_m)
         self.guard = guard
         self.reached |= mask & reached & ~failed

@@ -517,6 +517,7 @@
     const labels = {
       iteration: "最新轮次",
       level: "课程等级",
+      toy_count: "玩具数",
       episodes: "结算回合",
       samples: "采集步数",
       num_envs: "环境数",
@@ -566,6 +567,13 @@
       passed_1m: "曾前进至 1 m 的回合比例",
       risk_field_loss: "风险场损失",
       risk_field_brier: "风险场 Brier",
+      placement_moving_touchdowns: "运动中落地数",
+      selected_tracked: "选点跟踪落地数",
+      selected_hit_rate_2cm: "选点 2 cm 命中率",
+      selected_error_mm: "选点误差 · mm",
+      selected_coverage: "选点覆盖率",
+      pff_valid_fraction: "PFF 有效样本率",
+      pff_land_brier: "PFF 落地 Brier",
       risk_head_grad_norm: "风险头梯度范数",
       reward_stab: "稳定奖励",
       reward_nav: "导航奖励",
@@ -590,6 +598,8 @@
       起步进展: ["peak_x_m", "final_x_m", "passed_1m", "hazard_positive_fraction"],
       采样分析: ["profile_collect_ms", "profile_env_ms", "profile_tof_ms", "profile_policy_ms"],
       玩具与落足: ["toy_events", "toy_peak_n", "phase_mae", "slip_m_s"],
+      精准落足: ["selected_hit_rate_2cm", "selected_error_mm", "selected_coverage", "selected_tracked"],
+      "PFF 概率场": ["pff_valid_fraction", "pff_land_brier", "selected_coverage", "selected_hit_rate_2cm"],
       风险与奖励: ["risk_field_brier", "risk_field_loss", "reward_nav", "reward_stab"],
       显存与吞吐: ["peak_reserved_mib", "peak_cuda_mib", "samples_per_s", "accepted_sps"],
     };
@@ -598,13 +608,24 @@
       stop_kl_p95: "触发早停 KL P95",
       stop_kl_max: "触发早停 KL 最大值",
     };
-    const allLabels = { ...labels, ...summaryLabels };
+    const allLabels = { stage: "训练阶段", ...labels, ...summaryLabels };
+    const stageLabels = new Map([
+      ["walk", "空场行走"],
+      ["brake", "短程刹停"],
+      ["full", "空场全程"],
+      ["toys", "玩具课程"],
+    ]);
+    function course(s) {
+      const count = Number.isFinite(s.toy_count) ? " · " + fmt("toy_count", s.toy_count) + " 个玩具" : "";
+      if (stageLabels.has(s.stage) && s.stage !== "toys") return stageLabels.get(s.stage) + count;
+      return "L" + fmt("level", s.level) + count;
+    }
     const options = Object.keys(labels)
       .filter((k) => !["iteration"].includes(k))
       .map((k) => '<option value="' + k + '">' + labels[k] + "</option>")
       .join("");
     const pct = new Set(
-      "single_step_rate stop_kl_top_share raw_action_saturation hazard_positive_fraction passed_1m collect_share coverage kl_stop clip_fraction reached settled success_rate zero_collision light_touch_ok failure_rate timeout_rate visible_fraction new_frame_fraction".split(
+      "selected_hit_rate_2cm selected_coverage pff_valid_fraction single_step_rate stop_kl_top_share raw_action_saturation hazard_positive_fraction passed_1m collect_share coverage kl_stop clip_fraction reached settled success_rate zero_collision light_touch_ok failure_rate timeout_rate visible_fraction new_frame_fraction".split(
         " ",
       ),
     );
@@ -613,6 +634,7 @@
         ? v.toLocaleString("en-US", { maximumFractionDigits: n, minimumFractionDigits: n })
         : "—";
     function fmt(k, v) {
+      if (k === "stage") return stageLabels.get(v) ?? "—";
       if (!Number.isFinite(v)) return "—";
       if (pct.has(k)) return num(v * 100, 1) + "%";
       if (v === 0) return "0";
@@ -645,6 +667,7 @@
             mark(r) +
             " <small>" +
             (r.age == null ? "无日志" : r.live ? "活跃" : "历史") +
+            (r.stage ? " · " + course(r) : "") +
             "</small></label>",
         )
         .join("");
@@ -665,9 +688,10 @@
     }
     function alerts(s, run) {
       const a = [];
-      if (s.episodes > 0 && s.reached === 0 && s.toy_events === 0)
+      const empty = stageLabels.has(s.stage) && s.stage !== "toys";
+      if (!empty && s.episodes > 0 && s.reached === 0 && s.toy_events === 0)
         a.push("未到达且未记录碰撞。先查最远前进距离。");
-      if (s.hazard_positive_fraction === 0) a.push("风险标签没有正格，低 Brier 无法验证障碍识别。");
+      if (!empty && s.hazard_positive_fraction === 0) a.push("风险标签没有正格，低 Brier 无法验证障碍识别。");
       if (s.kl_stop >= 0.8 && s.optimizer_steps <= 1.1) a.push("几乎每轮仅更新一次。检查首批和触发早停的 KL。");
       if (s.kl_stop > 0 && s.stop_kl_n < Math.round(s.kl_stop * s.kl_stop_n))
         a.push("部分或全部旧日志未记录触发早停的 KL。");
@@ -734,6 +758,16 @@
         ["coverage", "样本覆盖"],
         ["stop_kl", "触发早停 KL"],
       ];
+      if (Number.isFinite(s.selected_tracked))
+        mini.push(
+          ["placement_moving_touchdowns", "运动中落地数"],
+          ["selected_tracked", "选点跟踪落地数"],
+          ["selected_coverage", "选点覆盖率"],
+          ["selected_hit_rate_2cm", "选点 2 cm 命中率"],
+          ["selected_error_mm", "选点误差 · mm"],
+        );
+      if (Number.isFinite(s.pff_valid_fraction))
+        mini.push(["pff_valid_fraction", "PFF 有效样本率"], ["pff_land_brier", "PFF 落地 Brier"]);
       const warn = alerts(s, r);
       return (
         '<article class="card" style="--c:' +
@@ -743,8 +777,8 @@
         '<div class="row between" style="margin-top:12px"><b>第 ' +
         f("iteration") +
         (total ? " / " + num(total, 0) : "") +
-        " 轮</b><small>L" +
-        f("level") +
+        " 轮</b><small>" +
+        course(s) +
         "　" +
         f("num_envs") +
         " × " +
@@ -977,7 +1011,7 @@
       $("help").textContent =
         "每 5 秒刷新 · " +
         index.active_seconds +
-        " 秒内写入视为活跃 · 训练段随续训或采样、优化参数变化而切分。缺失值用 — 表示。回合指标按结算数加权，等级和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。";
+        " 秒内写入视为活跃 · 续训、阶段切换或采样与优化配置变化会切分训练段。自适应学习率变化不切段。缺失值用 — 表示。回合指标按结算数加权，阶段、等级、玩具数和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。";
       setCopyEnabled(runs.some((r) => r.summary.rows));
     }
     const get = async (url) => {
@@ -1049,7 +1083,10 @@
         ["排除前段轮数", (r) => r.summary.excluded_rows],
         ["触发 KL 有记录轮数", (r) => r.summary.stop_kl_n],
         ["分段计时轮数", (r) => r.summary.profile_env_ms_n],
-        ...Object.entries(allLabels).map(([key, label]) => [label, (r) => r.summary[key]]),
+        ...Object.entries(allLabels).map(([key, label]) => [
+          label,
+          (r) => (key === "stage" ? fmt(key, r.summary[key]) : r.summary[key]),
+        ]),
       ];
       return fields
         .map(([label, getValue]) => [label, ...data.map((r) => clean(getValue(r)))].join("\t"))
@@ -1059,7 +1096,7 @@
       const keys = Object.keys(allLabels);
       const lines = [
         "LoNG · T1 训练进度与效果　" + date(),
-        "回合比例按结算数加权，KL 触发值只统计有记录的拒绝批次。",
+        "回合比例按结算数加权，落足指标按对应落地数加权，PFF Brier 仅统计有效样本，KL 触发值只统计有记录的拒绝批次。",
       ];
       for (const r of data) {
         const s = r.summary;

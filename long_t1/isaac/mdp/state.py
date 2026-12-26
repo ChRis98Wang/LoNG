@@ -13,6 +13,7 @@ from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
 from ..camera import validate_mount
 from ..env import rotate
+from ..staged import distance_gate, nonfoot_failure, staged
 from ..foothold import HeightIndex, ToySignals
 from ..frames import HeadToF
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
@@ -65,6 +66,7 @@ class T1State:
         settings = cfg.settings
         self.scene = env.scene
         validate_mount(self.scene.env_prim_paths[0], settings["camera"])
+        self.staged = staged(settings)
         self.experimental = "toy_special" in settings or "toy" in settings
         self.toy_course = "toy" in settings
         offsets, boxes = self.courses(settings)
@@ -85,6 +87,7 @@ class T1State:
         sensors = self._contact_sensor.sensor_names
         if "BASELINK" not in sensors or len(self._robot.joint_names) != 14:
             raise RuntimeError(f"Unexpected T1 articulation or contact sensor names {sensors}")
+        self.base_link = sensors.index("BASELINK")
         others = [i for i, name in enumerate(sensors) if name not in FEET]
         self.legs, self.wheels, self.feet, self.soles, self.others = (
             torch.tensor(ids, device=device, dtype=torch.long) for ids in (legs, wheels, feet, soles, others)
@@ -190,7 +193,8 @@ class T1State:
         self.tilt = 1.0 + gravity[:, 2]
         self.outside = (pos[:, 0].abs() > 6.0) | (pos[:, 1].abs() > 4.0)
         vel = data.root_link_vel_w.torch
-        self.speed = vel[:, :2].norm(dim=-1)
+        self.planar_velocity = vel[:, :2]
+        self.speed = self.planar_velocity.norm(dim=-1)
         self.angular = rotate(quat, vel[:, 3:], inverse=True)
         linear = rotate(quat, vel[:, :3], inverse=True)
 
@@ -298,20 +302,30 @@ class T1State:
         if self.toy_audit is not None:
             actor_goal = self._obs["goal"]
             previous_hold = self.hold
+        if self.staged:
+            self.previous_distance, self.prior_hold = self.distance, self.hold
         self._obs = self._observe()
         self.phase = self.clock.step(self.moving, None if self.experimental else self.force > 5)
         self._obs["phase"] = self.phase.features
         self.near = self.distance <= self.task["pos_tol_m"]
-        self.failed = self.bad | (self.tilt > 0.5) | (self.height < 0.21) | self.outside
+        self.failed = (self.tilt > 0.5) | (self.height < 0.21) | self.outside
+        if not self.staged:
+            self.failed |= self.bad
         if self.experimental:
             mask = torch.ones_like(self.near) if self.toy_course else self.levels == self.scenes.index("toy")
-            self.near &= ~mask | (self.pos[:, 0] >= 3.12)
+            self.near &= ~mask | distance_gate(self.pos[:, 0], self.goals[:, 0], toy=self.toy_audit is not None)
             self.failed |= mask & (self.pos[:, 1].abs() > 0.55)
             contact = self._contact_sensor.data
             # The only external shapes in a toy lane are the floor and the toys.
             net = contact.net_normal_forces_w_history.torch
             floor = contact.normal_force_matrix_w_history.torch.sum(3)
             residual = net - floor
+            if self.staged:
+                self.bad = nonfoot_failure(
+                    floor, residual, self.others, self.base_link,
+                    self.signals.cfg.get("light_touch_max_peak_n", 60.0),
+                )
+                self.failed |= self.bad
             load = residual.norm(dim=-1).amax((1, 2))
             if self.signals.cfg.get("terminate_on_toy_contact", False):
                 self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])
