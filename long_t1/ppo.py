@@ -86,8 +86,17 @@ def risk_field_loss(logits, terrain, edge_threshold_m: float = 0.015, *, legacy_
     return loss, brier
 
 
+@torch.no_grad()
+def _exact_kl(old_mean, old_std, out):
+    """Mean KL(old || new) of the 12-D diagonal Gaussians before action clamping."""
+    std = out.dist.stddev
+    log_var_ratio = 2 * (old_std / std).log()
+    shift = ((old_mean - out.mean) / std).square()
+    return 0.5 * (shift + (log_var_ratio.expm1() - log_var_ratio)).sum(-1).mean()
+
+
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
-           terminated, truncated, cfg=PPOConfig()):
+           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None):
     """Use whole environments as minibatch units, never shuffled time steps."""
     if cfg.epochs < 1 or cfg.minibatches < 1:
         raise ValueError("epochs and minibatches must be positive")
@@ -107,13 +116,25 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
         prefix = name.split(".", 1)[0]
         groups[prefix if prefix in groups else "actor"].append(p)
 
+    # Keep rollout telemetry independent of each placement head's accepted-batch metrics.
+    rollout = {"raw_action_saturation": (actions.detach().abs() >= 1).float().mean()}
+    has_snapshot = old_mean is not None and old_std is not None
+    if has_snapshot:
+        rollout["policy_std_min"] = old_std.detach().amin()
+    if cfg.risk_field > 0 and "hazard" in obs:
+        occupied = obs["hazard"][..., 0, :27, 5:25] > cfg.risk_edge_threshold_m
+        rollout["hazard_positive_fraction"] = occupied.sum(dtype=torch.float32) / occupied.numel()
+        del occupied
     totals = []
     counts = []
     diagnostics = {}
-    stop = False
+    minibatches = min(n, cfg.minibatches)
+    accepted_samples = 0
+    accepted_kls = []
+    stop_kl = None
     for _ in range(cfg.epochs):
         order = torch.randperm(n, device=actions.device)
-        for ids in order.tensor_split(min(n, cfg.minibatches)):
+        for ids in order.tensor_split(minibatches):
             batch = {k: v[:, ids] for k, v in obs.items()}
             out, prediction, mirrored = m.sequence(batch, state0[:, ids].detach(), done[:, ids])
             a = adv[:, ids]
@@ -122,11 +143,24 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             new_logp = out.dist.log_prob(actions[:, ids])
             logratio = new_logp - logp[:, ids]
             ratio = logratio.exp()
-            kl = (ratio.detach() - 1 - logratio.detach()).mean()
-            if not torch.isfinite(kl):
+            k3 = ratio.detach() - 1 - logratio.detach()
+            kl = k3.mean()
+            kl_value = kl.item()
+            if not isfinite(kl_value):
                 raise FloatingPointError("non-finite PPO ratio")
-            if totals and cfg.target_kl > 0 and kl.item() > cfg.target_kl:
-                stop = True
+            reject = bool(totals) and cfg.target_kl > 0 and kl_value > cfg.target_kl
+            if has_snapshot and (not totals or reject):
+                key = "stop_exact_kl" if reject else "first_exact_kl"
+                rollout[key] = _exact_kl(old_mean[:, ids], old_std, out)
+            if reject:
+                stop_kl = kl_value
+                mass = k3.clamp_min(0)
+                rollout["stop_kl_top_share"] = mass.amax() / mass.sum()
+                # No backward pass will release the saved activations of rejected batches.
+                if placement is not None:
+                    m._seq_placement = None
+                if risk is not None:
+                    m._seq_risk_logits = None
                 break
             policy = clipped_policy(ratio, a, cfg.clip)
             old, target = values[:, ids], returns[:, ids]
@@ -169,20 +203,30 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 if params:
                     torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             optimizer.step()
+            accepted_samples += ratio.numel()
+            accepted_kls.append(kl_value)
             with torch.no_grad():
                 clip_fraction = ((ratio - 1).abs() > cfg.clip).float().mean()
                 counts.append(ids.numel())
                 totals.append(torch.stack((loss, *policy, *value, rec, sym, entropy,
                                            kl, clip_fraction, rf_loss.detach(), rf_brier, rf_grad_norm,
                                            *diagnostics.values())))
-        if stop:
+        if stop_kl is not None:
             break
     keys = ("loss", "policy_stab", "policy_nav", "value_stab", "value_nav",
             "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction",
             "risk_field_loss", "risk_field_brier", "risk_head_grad_norm")
     pooled = torch.stack(totals)
-    metrics = dict(zip((*keys, *diagnostics), pooled.mean(0).tolist(), strict=True),
-                   optimizer_steps=len(totals), kl_stop=stop)
+    summary = torch.cat((pooled.mean(0), torch.stack(tuple(rollout.values()))))
+    metrics = dict(zip((*keys, *diagnostics, *rollout), summary.tolist(), strict=True))
+    metrics.update(
+        optimizer_steps=len(totals), optimizer_steps_planned=cfg.epochs * minibatches,
+        epochs=cfg.epochs, minibatches=minibatches, target_kl=cfg.target_kl,
+        accepted_samples=accepted_samples, effective_epochs=accepted_samples / logp.numel(),
+        first_kl=accepted_kls[0], last_accepted_kl=accepted_kls[-1], kl_stop=stop_kl is not None,
+    )
+    if stop_kl is not None:
+        metrics["stop_kl"] = stop_kl
     if placement is not None:
         # Pool numerators and denominators separately. An abstention must not
         # appear as a zero-error choice, even when a whole batch abstains.

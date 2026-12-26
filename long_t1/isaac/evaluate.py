@@ -83,8 +83,9 @@ def evaluate(
         obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
         initial = env.command_manager.get_command("goal").tolist()
+        trace = getattr(env.command_manager.get_term("goal").state, "placement_trace", None)
         while len(rows) < episodes:
-            action, state = model.act(obs["policy"], state)
+            action, state = model.act(obs["policy"], state, placement_trace=trace)
             obs, _, term, trunc, extras = env.step(action)
             finished = extras["episodes"]
             for row in finished:

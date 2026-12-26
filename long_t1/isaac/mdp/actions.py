@@ -66,6 +66,8 @@ class T1JointPositionAction(ActionTerm):
             )
         self._start = self._target
         self._target = command.clamp(state.lo, state.hi)
+        if state.placement_trace is not None:
+            state.placement_trace.command(self._asset.data.root_link_pose_w.torch, state.origin, self._target)
         self._substep = 0
 
     def apply_actions(self):

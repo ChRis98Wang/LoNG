@@ -283,10 +283,12 @@ class LoNG(nn.Module):
             mean = mean + delta
         return mean, state, y, mid, risk_logits, placement
 
-    def act(self, obs, state):
+    def act(self, obs, state, *, placement_trace=None):
         """Deterministic deployment. Only the first two state rows are needed and returned."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, new, _, _, _, _ = self._actor(obs, state[:2], done)
+        mean, new, _, _, _, raw = self._actor(obs, state[:2], done)
+        if placement_trace is not None and raw is not None:
+            placement_trace.propose(self.placement, obs, raw[0])
         return mean[0], new
 
     def _critics(self, obs, state, done):
@@ -302,10 +304,12 @@ class LoNG(nn.Module):
         dist = Independent(Normal(mean, self.log_std.clamp(-6, 2).exp(), validate_args=False), 1)
         return Output(mean, dist, values, state)
 
-    def forward(self, obs, state):
+    def forward(self, obs, state, *, placement_trace=None):
         """Collect one transition. Caller masks state on reset after bootstrapping."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, policy_state, _, _, _, _ = self._actor(obs, state[:2], done)
+        mean, policy_state, _, _, _, raw = self._actor(obs, state[:2], done)
+        if placement_trace is not None and raw is not None:
+            placement_trace.propose(self.placement, obs, raw[0])
         mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
         values, critic_state = self._critics(obs, state, done)
         return self._output(mean[0], values[0], torch.cat((policy_state, mirror_state, critic_state)))

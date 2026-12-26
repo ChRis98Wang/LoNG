@@ -34,8 +34,12 @@ def reset_robot(env, env_ids):
     if state.experimental:
         state.odom.reset(ids)
         state.signals.reset(ids)
+        if state.toy_audit is not None:
+            state.toy_audit.reset(ids)
         if getattr(state, "placement", None) is not None:
             state.placement.reset(ids)
+            if state.placement_trace is not None:
+                state.placement_trace.reset(ids)
         physical, heavy = state.dr_probabilities()
         if state.dr is not None:
             state.dr.reset(ids, q, v, physical)

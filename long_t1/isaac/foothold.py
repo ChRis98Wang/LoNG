@@ -85,6 +85,7 @@ class ToySignals:
 
         # Shape only the approach. Newton's measured forces determine events.
         d = self.clearance(feet, boxes)
+        self.foot_clearance = d  # reuse for exposure diagnostics without a second geometry pass
         warn = cfg.get("proximity_warn_dist_m", 0.08)
         peak = cfg.get("proximity_peak_dist_m", 0.01)
         self.near = ((warn - d) / max(warn - peak, 1.0e-6)).clamp(0, 1).mean(1) * mask

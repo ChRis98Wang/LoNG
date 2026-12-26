@@ -62,7 +62,7 @@ class PlacementTracker:
         return self._totals
 
     @torch.no_grad()
-    def update(self, feet, force, targets, valid, load, moving) -> torch.Tensor:
+    def update(self, feet, force, targets, valid, load, moving, *, trace=None, ticks=None) -> torch.Tensor:
         """Return per-environment impulses, once per confirmed touchdown.
 
         Feet [N,4,3] and target xy [N,4,2] share the absolute lane frame.
@@ -101,6 +101,9 @@ class PlacementTracker:
         swing_collision = landed & self._swing_toy
         impact_collision = landed & (self._impact_toy | toy)
         clean = hit & ~swing_collision & ~impact_collision
+        if trace is not None:
+            trace.observe(ticks, first, impact, landed, moving, valid, targets, feet,
+                          swing_collision, impact_collision)
         columns = (
             tracked,
             error,
