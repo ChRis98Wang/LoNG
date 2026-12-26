@@ -28,6 +28,8 @@ def episode_records(state, ids):
         t = state.signals
         drift = (state.odom.pose[ids, :2] - state.pos[ids, :2]).norm(dim=-1)
         fields = (t.events[ids], t.peak[ids], t.reached[ids], t.clean[ids], drift)
+    if state.precision is not None:
+        fields = (*fields, *state.precision.summary(ids))
     summary = torch.stack(
         (
             ids,
@@ -64,7 +66,11 @@ def episode_records(state, ids):
         )
         reached, clean = False, False
         if toy:
-            events, force, reached, clean, drift = toy
+            events, force, reached, clean, drift, *steps = toy
+            if steps:
+                from ..precision import episode
+
+                episode(rows[-1], int(j), steps)
             rows[-1]["odom_error_m"] = drift
             if name.startswith("toy"):
                 rows[-1].update(
@@ -74,6 +80,6 @@ def episode_records(state, ids):
                     light_touch_ok=bool(clean),
                     zero_collision=bool(reached and not bad and not events),
                 )
-        if state.scene_name == "curriculum" and int(j) == state.curriculum.level:
+        if state.scene_name in ("curriculum", "stones") and int(j) == state.curriculum.level:
             state.record(name, bool(ok), bool(reached), bool(clean))
     return rows

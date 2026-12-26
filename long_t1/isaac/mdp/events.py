@@ -9,7 +9,7 @@ def reset_robot(env, env_ids):
     state = task_state(env)
     ids = indices(env, env_ids)
     robot = env.scene["robot"]
-    if state.scene_name == "curriculum":
+    if state.scene_name in ("curriculum", "stones"):
         level = state.curriculum.level
     else:
         level = state.scenes.index(state.scene_name)
@@ -34,6 +34,8 @@ def reset_robot(env, env_ids):
     if state.experimental:
         state.odom.reset(ids)
         state.signals.reset(ids)
+        if state.precision is not None:
+            state.precision.reset(ids)
         physical, heavy = state.dr_probabilities()
         if state.dr is not None:
             state.dr.reset(ids, q, v, physical)

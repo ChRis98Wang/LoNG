@@ -16,6 +16,7 @@ from ..run import (
 )
 from ..terrain import SCENES
 from .launcher import launch
+from .precision import SCENES as STONES, aggregate
 
 
 @torch.no_grad()
@@ -30,7 +31,7 @@ def evaluate(
     layout_seed=None,
     **overrides,
 ):
-    if episodes < 1 or scene not in SCENES:
+    if episodes < 1 or scene not in SCENES + STONES:
         raise ValueError("select a fixed scene and positive episode count")
     if output and Path(output).suffix.lower() != ".json":
         raise ValueError("expected a .json result file")
@@ -50,6 +51,10 @@ def evaluate(
     from .pure_toy_trot_register import launch_pure_toy_trot
 
     launcher = launch_pure_toy_trot if "toy_special" in cfg else launch
+    if "precision" in cfg:
+        from .precision_train import launch_precision
+
+        launcher = launch_precision
     with launcher(cfg, seed) as env:
         obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
@@ -82,6 +87,7 @@ def evaluate(
     for key in ("toy_events", "toy_peak_n", "reached", "light_touch_ok", "zero_collision", "odom_error_m"):
         if key in results[0]:
             summary[key] = sum(r[key] for r in results) / episodes
+    summary.update(aggregate(results))
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -109,7 +115,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--scene", choices=SCENES, default="flat")
+    p.add_argument("--scene", choices=SCENES + STONES, default="flat")
     p.add_argument("--output", type=Path)
     add_phase_args(p)
     print(json.dumps(evaluate(**vars(p.parse_args(argv))), allow_nan=False, indent=2))

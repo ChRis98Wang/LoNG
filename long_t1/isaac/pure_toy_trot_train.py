@@ -53,12 +53,16 @@ def _build_ppo_cfg(cfg: dict) -> PPOConfig:
     return PPOConfig(**filtered)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def main(argv: Sequence[str] | None = None, *, precision=False) -> None:
     parser = argparse.ArgumentParser(
-        description="Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains up to 96 toys + universal trot)"
+        description="Train LoNG-Precision-T1-v0"
+        if precision
+        else "Train LoNG-Pure-Toy-Trot-T1-v0 (7 terrains up to 96 toys + universal trot)"
     )
-    parser.add_argument("--config", type=Path, default=Path("configs/t1_pure_toy_trot.toml"))
-    parser.add_argument("--out", type=Path, default=Path("runs/long_pure_toy_trot"))
+    parser.add_argument("--config", type=Path, default=Path("configs/t1_precision.toml" if precision else "configs/t1_pure_toy_trot.toml"))
+    parser.add_argument(
+        "--out", type=Path, default=Path("runs/long_precision" if precision else "runs/long_pure_toy_trot")
+    )
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--minibatches", type=int)
     parser.add_argument("--scene", type=str, default=None)
@@ -82,6 +86,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         cfg = _deep_merge(load_config(None), _load_settings(args.config))
         cfg["backend"] = "isaaclab"
+    if ckpt is not None and precision != ("precision" in cfg):
+        raise ValueError("Select the task that created this checkpoint")
+    if precision and ckpt is None:
+        cfg["precision"] = True
     cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"
 
     cfg["actor_schema"] = "t1-odo-z-v1"
@@ -125,7 +133,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     from .env import PPOAdapter
     from .pure_toy_trot_register import launch_pure_toy_trot
 
-    with launch_pure_toy_trot(cfg, seed) as raw:
+    if precision:
+        from .precision_train import launch_precision
+
+        launcher = launch_precision
+    else:
+        launcher = launch_pure_toy_trot
+    with launcher(cfg, seed) as raw:
         env = PPOAdapter(raw)
         long_train.run(env, cfg, model, optimizer, ppo, args.out, start, ckpt)
 

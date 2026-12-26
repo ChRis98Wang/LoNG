@@ -10,6 +10,12 @@ def _rates(env):
     if getattr(s, "reward_tick", -1) != s.last_tick:
         s.reward_tick = s.last_tick
         gate = s.arrived | (env.episode_length_buf >= s.limit - s.hold_ticks)
+        near, standing = s.near, s.stopped
+        if s.precision is not None:
+            passed = s.precision.passed(s.levels)
+            gate = gate & passed
+            near = near & passed
+            standing = standing & passed
         s.rates, _ = reward_rates(
             robot=s.robot_cfg,
             distance=s.distance,
@@ -25,11 +31,14 @@ def _rates(env):
             previous=s.prev,
             older=s.older,
             gate=gate,
-            near=s.near,
+            near=near,
             failed=s.failed,
-            standing=s.stopped,
+            standing=standing,
         )
-        if s.experimental:
+        if s.precision is not None:
+            s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg)
+            s.rates[:, 1] += s.precision.reward / env.step_dt
+        elif s.experimental:
             s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - s.signals.step_pen / env.step_dt
             s.rates[:, 1] += (s.signals.bonus + s.signals.route) / env.step_dt
     return s.rates

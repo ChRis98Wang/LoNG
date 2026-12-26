@@ -63,7 +63,7 @@ def setup(device, threads, seed):
 
 def make_model(cfg, device):
     train = cfg["train"]
-    return LoNG(hidden=train["hidden"], initial_std=train["initial_std"]).to(device)
+    return LoNG(hidden=train["hidden"], initial_std=train["initial_std"],precision="precision" in cfg).to(device)
 
 
 def on_device(obs, device):

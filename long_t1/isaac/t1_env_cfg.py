@@ -203,7 +203,9 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
         self.decimation = self.sim.render_interval = hz // 50
         self.sim.physics = newton_physics(self.sim.device.startswith("cuda"))
         self.episode_length_s = (
-            max(BUDGET_S.values()) if task["scene"] == "curriculum" else BUDGET_S[task["scene"]]
+            22.0
+            if "precision" in self.settings
+            else (max(BUDGET_S.values()) if task["scene"] == "curriculum" else BUDGET_S[task["scene"]])
         )
         self.actions.joint_pos.interpolate = hz != 500
         self.actions.joint_pos.action_scale = tuple(r["action_scale"])
@@ -214,10 +216,12 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
         self.scene.robot = t1_robot_cfg(r["kp"], r["kd"])
         if "toy" not in self.settings:
             self.scene.configure_course(task["scene"], lab["layout_seed"])
-        if "toy" in self.settings or "toy_special" in self.settings:
+        if "precision" in self.settings or "toy" in self.settings or "toy_special" in self.settings:
             self.scene.contact_sensor.history_length = self.decimation
             self.scene.contact_sensor.filter_shape_prim_expr = ["{ENV_REGEX_NS}/Floor.*"]
             self.observations.critic.clean_grid = ObsTerm(func=mdp.snapshot, params={"key": "clean_grid"})
+            if "precision" in self.settings:
+                self.observations.critic.landing = ObsTerm(func=mdp.snapshot, params={"key": "landing"})
             if "toy" in self.settings:
                 self.observations.critic.hazard = ObsTerm(func=mdp.snapshot, params={"key": "hazard"})
 

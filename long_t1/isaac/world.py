@@ -29,6 +29,10 @@ def specification():
 
 def courses(scene, seed):
     """Each level has its own lane with up to 96 obstacle slots. Resets move between lanes without rebuilding."""
+    if scene == "stones" or scene.startswith("stones_"):
+        from .precision import courses as stone_courses
+
+        return stone_courses(scene, seed)
     if scene not in (*SCENES, "curriculum"):
         raise ValueError(f"unknown scene {scene}")
     names = SCENES if scene == "curriculum" else (scene,)

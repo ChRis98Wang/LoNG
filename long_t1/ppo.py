@@ -21,6 +21,7 @@ class PPOConfig:
     symmetry: float = 0.5
     max_grad_norm: float = 1.0
     target_kl: float = 0.03
+    landing: float = 0.5
 
 
 @torch.no_grad()
@@ -105,11 +106,20 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             limited = old + (out.value - old).clamp(-cfg.value_clip, cfg.value_clip)
             value = torch.maximum((out.value - target).square(), (limited - target).square())
             value = 0.5 * value.mean((0, 1))
+            landing=actions.new_zeros(())
+            valid_fraction=actions.new_zeros(())
+            if m.landing is not None:
+                prediction,offsets=prediction
+                target=batch["landing"]
+                mask=target[...,2]
+                valid_fraction=mask.mean()
+                error=F.smooth_l1_loss(offsets,target[...,:2],reduction="none",beta=.03)
+                landing=(error.sum(-1)*mask).sum()/mask.sum().clamp_min(1.)
             rec = terrain_loss(prediction, batch["terrain"])
             sym = F.mse_loss(mirrored, mirror_action(out.mean.detach()))
             entropy = out.dist.entropy().mean()
             loss = (policy.sum() + value.sum() - cfg.entropy * entropy
-                    + cfg.reconstruction * rec + cfg.symmetry * sym)
+                    + cfg.reconstruction * rec + cfg.symmetry * sym + cfg.landing*landing)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -119,9 +129,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             with torch.no_grad():
                 clip_fraction = ((ratio - 1).abs() > cfg.clip).float().mean()
                 totals.append(torch.stack((loss, *policy, *value, rec, sym, entropy,
-                                           kl, clip_fraction)))
+                                           kl, clip_fraction,landing,valid_fraction)))
         if stop:
             break
     keys = ("loss", "policy_stab", "policy_nav", "value_stab", "value_nav",
-            "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction")
+            "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction","landing_loss","landing_valid_fraction")
     return dict(zip(keys, torch.stack(totals).mean(0).tolist()), optimizer_steps=len(totals), kl_stop=stop)

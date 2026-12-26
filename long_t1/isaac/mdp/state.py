@@ -39,12 +39,24 @@ class T1State:
     def courses(self, settings):
         self.scene_name = settings["task"]["scene"]
         t = settings["task"]
+        if "precision" in settings:
+            from ..precision import SCENES as stones, StoneCurriculum, Touchdown
+
+            self.scenes = stones
+            if self.scene_name not in ("stones", *stones):
+                raise ValueError("Select stones or stones_0 ... stones_5")
+            self.precision = Touchdown(self.num_envs, self.device)
+            self.curriculum = StoneCurriculum(t["window"], t["promote"], t["demote"])
+            self.budgets = torch.full((len(stones),), round(22 / DT), device=self.device)
+            return courses(self.scene_name, settings["isaac"]["layout_seed"])[:2]
         self.curriculum = Curriculum(t["window"], t["promote"], t["demote"])
         self.budgets = torch.tensor([round(BUDGET_S[k] / DT) for k in self.scenes], device=self.device)
         return courses(self.scene_name, settings["isaac"]["layout_seed"])[:2]
 
     def sample(self, ids):
         levels = self.levels[ids]
+        if self.precision is not None:
+            return self.precision.goals(levels)
         goals = sample_goals(levels, generator=self.rng, warmup=self.warmup)
         if "toy" in self.scenes:
             toy = levels == self.scenes.index("toy")
@@ -65,7 +77,8 @@ class T1State:
         settings = cfg.settings
         self.scene = env.scene
         validate_mount(self.scene.env_prim_paths[0], settings["camera"])
-        self.experimental = "toy_special" in settings or "toy" in settings
+        self.experimental = "precision" in settings or "toy_special" in settings or "toy" in settings
+        self.precision = None
         self.risk = "toy" in settings
         offsets, boxes = self.courses(settings)
         self.offsets = offsets.to(self.device)
@@ -266,6 +279,9 @@ class T1State:
         targets = terrain_targets(
             self.boxes, pos, yaw, feet, self.h0, lookup=self.lookup if self.experimental else None
         )
+        if self.precision is not None:
+            self.yaw = yaw
+            extra["landing"] = self.precision.supervision(self.boxes, feet, yaw)
         if self.risk:
             extra["hazard"] = targets["terrain"] + (pos[:, 2] - self.h0)[:, None, None, None]
         return dict(
@@ -296,7 +312,17 @@ class T1State:
         self._obs["phase"] = self.phase.features
         self.near = self.distance <= self.task["pos_tol_m"]
         self.failed = self.bad | (self.tilt > 0.5) | (self.height < 0.21) | self.outside
-        if self.experimental:
+        if self.precision is not None:
+            self.failed |= self.pos[:, 1].abs() > 0.46
+            data = self._contact_sensor.data
+            upward = (data.net_normal_forces_w.torch - data.normal_force_matrix_w.torch.sum(2))[
+                :, self.soles, 2
+            ].abs()
+            self.precision.update(
+                self.levels, self.boxes, self.foot_pos, self.force, self.phase.phase, self.pos[:, 0], upward
+            )
+            self._obs["landing"] = self.precision.supervision(self.boxes, self.foot_pos, self.yaw)
+        elif self.experimental:
             mask = torch.ones_like(self.near) if self.risk else self.levels == self.scenes.index("toy")
             self.near &= ~mask | (self.pos[:, 0] >= 3.12)
             self.failed |= mask & (self.pos[:, 1].abs() > 0.55)
@@ -317,6 +343,8 @@ class T1State:
         self.stopped = pose & (self.speed < 0.15) & (self.angular[:, 2].abs() < 0.3)
         self.hold = torch.where(self.stopped, self.hold + 1, 0)
         self.success = self.hold >= self.hold_ticks
+        if self.precision is not None:
+            self.success &= self.precision.passed(self.levels)
         error = ((self.force > 5).float() - self.phase.stance).abs().mean(-1)
         self.stats[:, :3] += torch.stack((self.slip.mean(-1), error, self.tilt), -1)
         self.stats[:, 3] = torch.maximum(self.stats[:, 3], self.force.amax(-1))

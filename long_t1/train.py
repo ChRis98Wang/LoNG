@@ -171,7 +171,11 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 setattr(env.curriculum,key,value)
             env.env.command_manager.get_term("goal").state.camera.total_steps = cfg.get("camera_ticks",start*steps)
         else:
-            env.curriculum = Curriculum(**saved)
+            if "precision" in cfg:
+                from .isaac.precision import StoneCurriculum
+                env.curriculum=StoneCurriculum(**saved)
+            else:
+                env.curriculum = Curriculum(**saved)
     out.mkdir(exist_ok=True, parents=True)
     write_json(out / f"settings_{start:07d}.json", cfg)
     print(f"device={device} physics={physics} camera=tof_main "
@@ -216,6 +220,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                     metrics[key]=sum(values)/len(values)
             if any("toy_peak_n" in r for r in records):
                 metrics["toy_peak_n"]=max(r.get("toy_peak_n",0) for r in records)
+            if "precision" in cfg:
+                from .isaac.precision import aggregate
+                metrics.update(aggregate(records))
             for record in records:
                 write_json(out / "episodes.jsonl", dict(iteration=it, **record), append=True)
         print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)

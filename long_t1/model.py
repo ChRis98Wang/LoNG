@@ -153,7 +153,7 @@ class Output(NamedTuple):
 class LoNG(nn.Module):
     """State layout: actor, mirrored actor, stability and navigation (h,c pairs)."""
 
-    def __init__(self, hidden: int = 512, initial_std: float = 1.0):
+    def __init__(self, hidden: int = 512, initial_std: float = 1.0, precision=False):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
@@ -165,6 +165,10 @@ class LoNG(nn.Module):
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.02)
         nn.init.zeros_(self.policy_head[-1].bias)
         self.log_std = nn.Parameter(torch.full((12,), float(initial_std)).log())
+        self.landing = nn.Linear(hidden,8) if precision else None
+        self.landing_action = nn.Linear(8,12,bias=False) if precision else None
+        if precision:
+            nn.init.zeros_(self.landing_action.weight)
         self.decoder = Decoder(hidden, self.encoder.mid_channels)
         self.stability = Critic(hidden, navigation=False)
         self.navigation = Critic(hidden, navigation=True)
@@ -176,7 +180,12 @@ class LoNG(nn.Module):
         emb, mid = self.encoder(obs["grid"])
         seq = torch.cat((obs["proprio"], obs["goal"], obs["phase"], obs["timing"], emb), -1)
         y, state = unroll(self.cell, seq.unflatten(0, done.shape), state, done)
-        return self.policy_head(y), state, y, mid
+        mean=self.policy_head(y)
+        if self.landing is not None:
+            # Only predicted offsets are fed back. No true stones or foot positions here.
+            predicted=self.landing(y).tanh()
+            mean=mean+.15*self.landing_action(predicted.detach()).tanh()
+        return mean, state, y, mid
 
     def act(self, obs, state):
         """Deterministic deployment. Only the first two state rows are needed and returned."""
@@ -212,4 +221,7 @@ class LoNG(nn.Module):
         reflected, mirror_state, _, _ = self._actor(mirror_obs(flat), state[2:4], done)
         values, critic_state = self._critics(flat, state, done)
         out = self._output(mean, values, torch.cat((policy_state, mirror_state, critic_state)))
-        return out, self.decoder(y, mid), reflected
+        terrain=self.decoder(y,mid)
+        if self.landing is not None:
+            terrain=(terrain,1.25*self.landing(y).tanh().unflatten(-1,(4,2)))
+        return out, terrain, reflected
