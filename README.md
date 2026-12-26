@@ -6,7 +6,7 @@
 
 ```bash
 python -m pip install -e '.[lab,test]'
-python -m long_t1.isaac.precision_train --device cpu --num-envs 2 --steps 10 --iterations 2 --smoke --out runs/check
+python -m long_t1.isaac.precision_train --device cpu --num-envs 8 --steps 10 --iterations 2 --smoke --out runs/check
 python -m long_t1.isaac.precision_train --device cuda:0 --num-envs 128 --minibatches 4 --steps 64 --iterations 2000 --out runs/precision
 python -m long_t1.isaac.precision_train --resume runs/precision/latest.pt --iterations 500 --out runs/precision
 python -m long_t1.isaac.evaluate --checkpoint runs/precision/latest.pt --scene stones_5 --layout-seed 9481 --episodes 16 --device cuda:0
@@ -21,19 +21,19 @@ python -m long_t1.isaac.evaluate --checkpoint runs/precision/latest.pt --scene s
 | stones_4 | 8 | 12 cm | 4.5 cm | 7 |
 | stones_5 | 8 | 10 cm | 5 cm | 8 |
 
-默认 `--scene stones` 按 64 回合窗口自动升降级，成功率 ≥65% 升级，<20% 降级。第一排 x=0.98 m，间距 22 cm，中心 y=±15 cm，后续等级加入横向抖动。同侧前足与后轮各有独立的下一排目标。策略只收到终点和终点朝向，无外部逐足落点序列。测试时换布局种子并与遮挡深度的结果比较，检查是否记住固定间距。
+默认 `--scene stones` 按 64 回合窗口自动升降级，成功率 ≥65% 升级，<20% 降级。标称首排 x=0.98 m，间距 22 cm，中心 y=±15 cm。第 2 至 5 级加入纵向变化，间距范围 19–25 cm。第 4 和 5 级双轨一起转弯，横向偏移最多 6 cm。末排 x 不变，终点在末排后 65 cm。旧权重回放也会使用新布局与计分。同侧前足与后轮各有独立的下一排目标。策略只收到终点和终点朝向，无外部逐足落点序列。测试时换布局种子并与遮挡深度的结果比较，检查是否记住固定间距。
 
 ### 落点监督与奖励
 
 1. 用单头深度栅格和本体更新 LoNG 循环状态。辅助头预测四个足端到下一踏面中心的相对 xy。每腿只监督 1.25 m 内的目标，真值只在训练端计算。预测量停止梯度后经过零初始化的小幅残差修正 12 维动作。PPO 继续更新动作头及循环特征，辅助头由 Smooth L1 监督。
-2. 足端连续两个控制步卸载到 2 N 以下、再次加载超过 5 N 时检查落地。要求非地面竖向力超过 5 N，足心投影距边缘至少 8 mm，扣除半径的高度误差小于 12 mm。每脚每排只计一次，越过未命中目标记漏踩。后轮按轮心投影近似，鞋底实际接触斑和滚动期间的轨迹没有精确重建。
+2. 足端连续两个控制步卸载到 2 N 以下、再次加载超过 5 N 时检查落地。要求非地面竖向力超过 5 N，足心投影距边缘至少 8 mm，扣除半径的高度误差小于 12 mm。卸载后经过 2–5 N 区间仍会等待首次加载。每脚每排只计一次，以相邻排实际中点划分归属，漏排单独记录为 `skipped_rows`。落点误差按落地所在排计算，`planned_error_mm` 另计对原目标的误差。后轮按轮心投影近似，鞋底实际接触斑和滚动期间的轨迹没有精确重建。
 3. 接触奖励区分中心偏差、相位和踏面间落地。各腿达到命中数门槛，且至少一半门槛次数的落地在触地相位 ±0.16 周期以内，最后一级还要求踏面区无脚踩底板。到达终点并稳定 2 秒才记成功。场景保留底板，实际空隙跌落风险须另测。
 4. 同时读 `stone_coverage`、`phase_coverage`、`floor_contact_s` 和每腿覆盖率。落点误差按发生的落地尝试加权，没有尝试时为 null。检查 `landing_valid_fraction` 与 `landing_loss`，不得用辅助损失替代命中率。
 
 ### 如何判断能否上机
 
 - 本分支新检查点使用 `t1-odo-z-v1`。旧检查点即使维度相同也不得直接续训。原导航基线仍保留仿真真值观测。
-- `long_t1.shadow.Shadow.load(path, [x, y, yaw])` 用起始朝向坐标系的单个目标初始化。调用 `step(now, gyro, gravity, q, dq, wheel, depth_z=..., exposure=...)`。时间共用单调时钟，单位 s。关节按 FL、FR、RL、RR 排列，每腿 roll、pitch、knee，单位 rad 和 rad/s。后轮编码器为 RL、RR。陀螺仪为机体系 rad/s，重力为机体系单位向量。没有新图时省略两个深度参数。
+- `long_t1.shadow.Shadow.load(path, [x, y, yaw])` 用起始朝向坐标系的单个目标初始化。调用 `step(now, gyro, gravity, q, dq, wheel, depth_z=..., exposure=...)`。时间共用单调时钟，单位 s。关节按 FL、FR、RL、RR 排列，每腿 roll、pitch、knee，单位 rad 和 rad/s。后轮编码器为 RL、RR。陀螺仪为机体系 rad/s，重力为机体系单位向量。没有新图时省略两个深度参数。启动阶段仍需按 50 Hz 输入本体，首个重置后曝光的有效帧到达前返回 `None`，不得把它解释成零关节角。超时 300 ms 或运行中有效格不足时锁存故障。默认至少需要 12 个有效格，需用真机录包校准。
 - 50 Hz 本体，10 Hz 头部主 ToF。输入为校正后的 190 行 × 288 列光轴 Z 米值，范围 0.25–6 m。默认安装在机身 (0.286, 0, −0.014) m，前向下俯 7.5°。真机要复核内外参、深度定义、输出延迟和时钟同步。仅使用起始目标、腿轮里程计、相位和历史动作。无接触力、全局位姿、真值速度或地形输入。干净观测和地形供价值网络、奖励和辅助训练使用。
 - 回放入口只返回预测关节目标，无电机写入。时序异常、断流、无效图像和非有限输入会锁存错误，需要显式 reset。真机里程计打滑、时延和关节标定尚未验证。先核对实录与仿真输入，做留出布局闭环测试、急停和限幅测试，再考虑有保护的台架实验。
 - 动作和反馈延迟用相邻采样线性插值。400 Hz 法向力历史扣除地面分量取各连杆峰值，按 50 Hz 控制步合并触碰。踏石使用当前控制步的非地面竖向分量判定命中。

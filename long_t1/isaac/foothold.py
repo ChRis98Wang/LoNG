@@ -26,9 +26,25 @@ class ToySignals:
         self.active, self.clean, self.paid, self.reached = torch.zeros(4, n, device=device, dtype=torch.bool)
 
     def reset(self, ids):
-        for v in vars(self).values():
-            if isinstance(v, torch.Tensor):
-                v[ids] = 0
+        # Only per-environment history is indexed by ids. The radius table
+        # is indexed by leg even when the batch happens to have four rows.
+        for value in (
+            self.previous_x,
+            self.events,
+            self.peak,
+            self.last_peak,
+            self.clear,
+            self.guard,
+            self.near,
+            self.step_pen,
+            self.bonus,
+            self.route,
+            self.active,
+            self.clean,
+            self.paid,
+            self.reached,
+        ):
+            value[ids] = 0
 
     def update(self, mask, load, feet, boxes, base, goal, reached, failed):
         cfg = self.cfg
@@ -118,8 +134,14 @@ class HeightIndex:
             for j, (x, y, hx, hy, h) in enumerate(row):
                 if h <= 0:
                     continue
-                x0, x1 = int((x - hx + 4) * 10 - 0.001), int((x + hx + 4) * 10 + 0.001) + 1
-                y0, y1 = int((y - hy + 4) * 10 - 0.001), int((y + hy + 4) * 10 + 0.001) + 1
+                x0, x1 = (
+                    int((x - hx + 4) * 10 - 0.001),
+                    int((x + hx + 4) * 10 + 0.001) + 1,
+                )
+                y0, y1 = (
+                    int((y - hy + 4) * 10 - 0.001),
+                    int((y + hy + 4) * 10 + 0.001) + 1,
+                )
                 assert 0 <= x0 < x1 <= 100 and 0 <= y0 < y1 <= 80
                 sl = (i, slice(x0, x1), slice(y0, y1))
                 runs.append((sl, j + 1))
