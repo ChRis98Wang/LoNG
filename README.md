@@ -1,5 +1,7 @@
 # LoNG · QYRO T1 四足自主导航
 
+[双卡监控与每卡 20 GiB 校准](docs/Monitoring.md) · 在仓库根目录运行 `python scripts/monitor_long.py --root runs`，打开 [本机看板](http://127.0.0.1:16008)。支持历史对比、按回合加权、KL 诊断和 TXT / CSV 摘要导出。可直接读取已有日志。
+
 ## 本分支的训练入口 · LoNG-Toy-T1-v0
 
 使用 Python 3.12、Isaac Lab 3.1、Newton 1.9 和 MJWarp 4.1。环境注册到官方 `ManagerBasedRLEnv`。下文旧版导航基线使用独立入口，不能替代本分支的训练命令。

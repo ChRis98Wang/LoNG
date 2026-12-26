@@ -1,0 +1,419 @@
+"""Read-only, dependency-free dashboard for LoNG metrics.jsonl files."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import time
+from array import array
+from bisect import bisect_left
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from urllib.parse import parse_qs, urlsplit
+
+PAGE = Path(__file__).with_name("monitor_long.html")
+# Only expose known scalar metrics. No browser-supplied path is ever opened.
+EPISODE = {
+    "success_rate",
+    "failure_rate",
+    "timeout_rate",
+    "reached",
+    "settled",
+    "light_touch_ok",
+    "zero_collision",
+    "toy_events",
+    "slip_m_s",
+    "phase_mae",
+    "distance_m",
+    "odom_error_m",
+    "peak_sampled_n",
+}
+PEAK = {"toy_peak_n", "peak_cuda_mib", "peak_reserved_mib"}
+LAST = {
+    "level",
+    "lr",
+    "num_envs",
+    "steps",
+    "minibatches",
+    "epochs",
+    "target_kl",
+    "optimizer_steps_planned",
+}
+SUM = {"samples", "episodes"}
+MEAN = {
+    "collect_s",
+    "update_s",
+    "optimizer_steps",
+    "effective_epochs",
+    "kl_stop",
+    "first_kl",
+    "approx_kl",
+    "stop_kl",
+    "last_accepted_kl",
+    "clip_fraction",
+    "risk_field_loss",
+    "risk_field_brier",
+    "risk_head_grad_norm",
+    "reward_stab",
+    "reward_nav",
+    "reconstruction",
+    "entropy",
+    "loss",
+    "symmetry",
+    "visible_fraction",
+    "new_frame_fraction",
+    "profile_policy_ms",
+    "profile_env_ms",
+    "profile_tof_ms",
+    "policy_nav",
+    "policy_stab",
+    "value_stab",
+    "value_nav",
+    "positive_nav_fraction",
+}
+COLUMNS = EPISODE | PEAK | LAST | SUM | MEAN | {"iteration", "accepted_samples"}
+DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
+MISSING = float("nan")
+
+
+def settings(directory):
+    """Only use settings that apply to the row, including on resumed runs."""
+    starts = {}
+    for path in directory.glob("settings_*.json"):
+        try:
+            start = int(path.stem.split("_")[-1])
+            config = json.loads(path.read_text())
+            train = config["train"]
+            params = {
+                k: train.get(k)
+                for k in ("lr", "epochs", "steps", "minibatches", "num_envs")
+            }
+            params["target_kl"] = config.get("ppo", {}).get("target_kl")
+            starts[start] = (params, start + int(train.get("iterations", 0)))
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return starts
+
+
+def enrich(row, params):
+    """Infer legacy sample counts only when equal-size partitions are known."""
+    for k, v in params.items():
+        if isinstance(v, (int, float)):
+            row.setdefault(k, v)
+    n, parts, count = (
+        row.get(k, 0) for k in ("num_envs", "minibatches", "optimizer_steps")
+    )
+    samples = row.get("samples", 0)
+    if n > 0 and parts > 0:
+        parts = row["minibatches"] = min(n, parts)
+        if row.get("epochs", 0) > 0:
+            row.setdefault("optimizer_steps_planned", parts * row["epochs"])
+        if n % parts == 0 and count and samples == n * row.get("steps", 0):
+            row.setdefault("effective_epochs", count / parts)
+            row.setdefault("accepted_samples", samples * count / parts)
+
+
+class Log:
+    """Append-only numeric columns. Replay rewinds after a restart, skip partial lines."""
+
+    def __init__(self, path):
+        self.path = path
+        self.identity = None
+        self.stamp = None
+        self.offset = self.bad = 0
+        self.columns = {key: array("d") for key in COLUMNS}
+        self.iters = self.columns["iteration"]
+        self.target = None
+
+    def read(self):
+        st = self.path.stat()
+        identity = (st.st_dev, st.st_ino)
+        if (
+            identity != self.identity
+            or st.st_size < self.offset
+            or (st.st_size == self.offset and self.stamp != st.st_mtime_ns)
+        ):
+            self.__init__(self.path)
+            self.identity = identity
+        self.stamp = st.st_mtime_ns
+        if st.st_size == self.offset:
+            return
+        configs = settings(self.path.parent)
+        starts = sorted(configs)
+        with self.path.open("rb") as stream:
+            stream.seek(self.offset)
+            while stream.tell() < st.st_size:
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    break
+                self.offset = stream.tell()
+                try:
+                    raw = json.loads(line)
+                    row = {
+                        k: float(v)
+                        for k, v in raw.items()
+                        if k in COLUMNS
+                        and isinstance(v, (float, int))
+                        and math.isfinite(v)
+                    }
+                    it = row["iteration"]
+                except (ValueError, KeyError, AttributeError, OverflowError):
+                    self.bad += 1
+                    continue
+                j = bisect_left(starts, it)
+                params, self.target = configs[starts[j - 1]] if j else ({}, None)
+                enrich(row, params)
+                if self.iters and it <= self.iters[-1]:
+                    pos = bisect_left(self.iters, it)
+                    for column in self.columns.values():
+                        del column[pos:]
+                for k, column in self.columns.items():
+                    column.append(row.get(k, MISSING))
+
+    def aggregate(self, start, end, keys):
+        c = self.columns
+        result = {"iteration": int(self.iters[end - 1])}
+        for key in keys & (COLUMNS - {"iteration"}):
+            if key in LAST:
+                val = c[key][end - 1]
+                if math.isfinite(val):
+                    result[key] = val
+                continue
+            vals = c[key][start:end]
+            if key in EPISODE:
+                pairs = [
+                    (v, w)
+                    for v, w in zip(vals, c["episodes"][start:end])
+                    if math.isfinite(v) and w > 0
+                ]
+                if pairs:
+                    result[key] = sum(v * w for v, w in pairs) / sum(
+                        w for _, w in pairs
+                    )
+            else:
+                good = [v for v in vals if math.isfinite(v)]
+                if good:
+                    if key in PEAK:
+                        result[key] = max(good)
+                    elif key in SUM or key == "accepted_samples":
+                        result[key] = sum(good)
+                    else:
+                        result[key] = sum(good) / len(good)
+        if keys & DERIVED:
+            elapsed = collect = samples = used_time = accepted = covered = available = 0
+            cycles = 0
+            for i in range(start, end):
+                dt = c["collect_s"][i] + c["update_s"][i]
+                n, used = c["samples"][i], c["accepted_samples"][i]
+                if n > 0 and used >= 0:
+                    available += n
+                    covered += min(n, used)
+                if dt > 0 and n > 0:
+                    elapsed += dt
+                    cycles += 1
+                    collect += c["collect_s"][i]
+                    samples += n
+                    if used >= 0:
+                        used_time += dt
+                        accepted += used
+            if elapsed:
+                result.update(
+                    cycle_s=elapsed / cycles,
+                    collect_share=collect / elapsed,
+                    samples_per_s=samples / elapsed,
+                )
+            if used_time:
+                result["accepted_sps"] = accepted / used_time
+            if available:
+                result["coverage"] = covered / available
+        return result
+
+    def report(self, window, metrics):
+        self.read()
+        end = len(self.iters)
+        if not end:
+            return {"summary": {}, "points": [], "bad": self.bad}
+        start = max(0, end - window) if window else 0
+        width = math.ceil((end - start) / 360)
+        summary = self.aggregate(start, end, COLUMNS | DERIVED)
+        summary.update(
+            begin=int(self.iters[start]), rows=end - start, target=self.target
+        )
+        for k in ("stop_kl", "first_kl", "kl_stop", "profile_env_ms"):
+            summary[k + "_n"] = sum(map(math.isfinite, self.columns[k][start:end]))
+        points = []
+        for i in range(start, end, width):
+            values = self.aggregate(i, min(i + width, end), metrics)
+            points.append(
+                {k: v for k, v in values.items() if k in metrics or k == "iteration"}
+            )
+        return {"summary": summary, "points": points, "bad": self.bad, "bin": width}
+
+
+def gpu_status():
+    try:
+        raw = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.used,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=2,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    cards = {}
+    for line in raw.splitlines():
+        try:
+            idx, used, total, util = map(str.strip, line.split(","))
+            cards[idx] = {
+                "used": int(used),
+                "total": int(total),
+                "util": int(util) if util.isdigit() else None,
+            }
+        except ValueError:
+            continue
+    return cards
+
+
+class Dashboard:
+    def __init__(self, args):
+        self.args = args
+        self.paths = {}
+        self.log = lru_cache(maxsize=8)(Log)
+        self.lock = Lock()
+
+    def index(self):
+        entries = {Path(d).resolve(): (gpu, label) for gpu, label, d in self.args.run}
+        for root in self.args.root:
+            for file in sorted(root.rglob("metrics.jsonl")):
+                d = file.parent.resolve()
+                if d.is_relative_to(root.resolve()) and not file.is_symlink():
+                    entries.setdefault(
+                        d, (None, str(file.parent.relative_to(root.parent)))
+                    )
+        runs = []
+        for directory, (gpu, name) in entries.items():
+            path = directory / "metrics.jsonl"
+            if path.is_symlink():
+                continue
+            idx = self.paths.setdefault(path, str(len(self.paths)))
+            try:
+                age = max(0, round(time.time() - path.stat().st_mtime))
+            except OSError:
+                age = None
+            runs.append(
+                {
+                    "id": idx,
+                    "name": name,
+                    "gpu": gpu,
+                    "age": age,
+                    "live": age is not None and age <= self.args.active_seconds,
+                }
+            )
+        runs.sort(key=lambda r: (not r["live"], int(r["id"])))
+        return {
+            "runs": runs,
+            "gpus": gpu_status(),
+            "active_seconds": self.args.active_seconds,
+            "target_gib": self.args.target_gib,
+        }
+
+    def data(self, query):
+        path = next(
+            (p for p, i in self.paths.items() if i == query.get("id", [""])[0]), None
+        )
+        if path is None or not path.is_file() or path.is_symlink():
+            raise ValueError("未找到日志")
+        window = int(query.get("window", ["100"])[0])
+        metrics = set(query.get("metrics", ["samples_per_s"])[0].split(","))
+        if window not in (0, 100, 500, 1000, 5000) or not metrics <= COLUMNS | DERIVED:
+            raise ValueError("不支持的窗口或指标")
+        return self.log(path).report(window, metrics)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = urlsplit(self.path)
+        mime = "application/json"
+        code = 200
+        try:
+            if url.path == "/":
+                body, mime = PAGE.read_bytes(), "text/html"
+            elif url.path == "/api/index":
+                with self.server.app.lock:
+                    body = json.dumps(self.server.app.index(), allow_nan=False).encode()
+            elif url.path == "/api/data":
+                with self.server.app.lock:
+                    data = self.server.app.data(parse_qs(url.query))
+                body = json.dumps(data, allow_nan=False).encode()
+            else:
+                body, code = b"{}", 404
+        except (ValueError, OSError):
+            body, code = b"{}", 400
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *_):
+        pass
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--run",
+        nargs=3,
+        action="append",
+        default=[],
+        metavar=("GPU", "NAME", "DIR"),
+        help="physical GPU index, display name and run directory. Repeat per job.",
+    )
+    p.add_argument(
+        "--root",
+        type=Path,
+        action="append",
+        default=[],
+        help="recursively discover logs",
+    )
+    p.add_argument("--active-seconds", type=int, default=120)
+    p.add_argument("--target-gib", type=float, default=20)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=16008)
+    args = p.parse_args()
+    if not (
+        math.isfinite(args.target_gib)
+        and args.target_gib > 0
+        and args.active_seconds > 0
+    ):
+        p.error("target-gib and active-seconds must be positive")
+    if not args.root and not args.run:
+        args.root = [Path("runs")]
+    with ThreadingHTTPServer((args.host, args.port), Handler) as httpd:
+        httpd.app = Dashboard(args)
+        print(f"LoNG dashboard at http://{args.host}:{httpd.server_port}", flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

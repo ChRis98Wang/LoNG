@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 
 from .ppo import PPOConfig, update
+from .rollout_timing import profile_rollout, section
 from .run import (
     add_phase_args,
     load_config,
@@ -33,12 +34,14 @@ def collect(env, model, state, obs, steps, device):
     for tick in range(steps):
         for key,v in obs.items():
             batch[key][tick].copy_(v)
-        out = model(obs, state)
-        sample = out.dist.sample()
-        actions.append(sample)
-        logps.append(out.dist.log_prob(sample))
-        values.append(out.value)
-        next_obs, reward, term, trunc, info = env.step(sample)
+        with section("policy"):
+            out = model(obs, state)
+            sample = out.dist.sample()
+            actions.append(sample)
+            logps.append(out.dist.log_prob(sample))
+            values.append(out.value)
+        with section("env"):
+            next_obs, reward, term, trunc, info = env.step(sample)
         records.extend(info)
         rewards.append(reward)
         terminal.append(term)
@@ -193,7 +196,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
-        batch, state, obs, records = collect(env, model, state, obs, steps, device)
+        with profile_rollout(it, device) as timings:
+            batch, state, obs, records = collect(env, model, state, obs, steps, device)
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t1 = time.perf_counter()
@@ -201,9 +205,14 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t2 = time.perf_counter()
+        if timings is not None:
+            metrics.update(timings.metrics())
         metrics.update(collect_samples_per_s=round(n*steps/(t1-t0),1),
                        update_samples_per_s=round(n*steps/(t2-t1),1))
+        # update() returns numeric stats only. Keep the JSON schema stable across early stops.
+        metrics.setdefault("stop_kl", None)
         metrics.update(iteration=it, samples=n*steps, episodes=len(records),
+                       num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
                        update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
                        reward_stab=batch[5][..., 0].mean().item(),
@@ -213,6 +222,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                        positive_nav_fraction=(batch[5][..., 1] > 0).float().mean().item())
         if torch.device(device).type == "cuda":
             metrics["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)
+            metrics["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved(device)/2**20)
         if records:
             for reason in ("success", "failure", "timeout"):
                 metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)

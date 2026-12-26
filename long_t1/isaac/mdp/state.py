@@ -6,16 +6,16 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.utils.math import matrix_from_quat
 
+from ...odometry import LegOdometry, rotation
 from ...phase import PhaseClock, PhaseConfig
+from ...rollout_timing import section
 from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
-from ...odometry import LegOdometry, rotation
-from ..foothold import HeightIndex, ToySignals
-from ..frames import HeadToF
-from ..task import sample_goals
 from ..camera import validate_mount
 from ..env import rotate
-from ..task import DT, goal_features, ground_clearance, terrain_targets
+from ..foothold import HeightIndex, ToySignals
+from ..frames import HeadToF
+from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
 from ..world import FEET, WHEELS, courses, specification
 
@@ -249,7 +249,8 @@ class T1State:
             truth = body.clone()
             truth[:, :3, 3] = pos
             truth[:, :3, :3] = rotation(torch.stack((yaw * 0, yaw * 0, yaw), -1))
-            grid, timing, extra["clean_grid"] = self.camera.sample(self._read_tof, body, camera, truth)
+            with section("tof"):
+                grid, timing, extra["clean_grid"] = self.camera.sample(self._read_tof, body, camera, truth)
         elif advance:
             # Convert Isaac Lab XYZW to WXYZ only at the ToF projection boundary.
             grid, timing = self.camera.update(pos, quat.roll(1, dims=-1), self.boxes, source=self._read_tof)

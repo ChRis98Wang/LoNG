@@ -1,0 +1,1026 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LoNG · T1 训练监控</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --fg: #122a3b;
+      --dim: #587082;
+      --line: #dce4eb;
+      --green: #07785e;
+      --blue: #165dc3;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f4f7fa;
+      color: var(--fg);
+      font:
+        14px/1.55 system-ui,
+        "Noto Sans CJK SC",
+        sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    header {
+      background: #102737;
+      color: white;
+    }
+    main,
+    .top {
+      max-width: 1460px;
+      margin: auto;
+      padding: 0 3.4vw;
+    }
+    .top,
+    .row,
+    nav,
+    .actions,
+    .legend,
+    .tags {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .top {
+      min-height: 70px;
+      padding-block: 12px;
+    }
+    .brand {
+      font-weight: 800;
+      font-size: 24px;
+      letter-spacing: -0.5px;
+    }
+    .top strong {
+      border-left: 1px solid #597080;
+      padding-left: 16px;
+      font-size: 16px;
+      font-weight: 550;
+    }
+    .spacer {
+      flex: 1;
+    }
+    .top small {
+      color: #bdd3df;
+    }
+    .top button {
+      background: transparent;
+      border-color: #6f8792;
+      color: white;
+    }
+    nav {
+      margin: 22px 0 14px;
+    }
+    .actions {
+      gap: 8px;
+    }
+    .tags,
+    .legend {
+      gap: 10px;
+    }
+    button,
+    select {
+      font: inherit;
+      color: inherit;
+      border-radius: 7px;
+      border: 1px solid #cbd6df;
+      background: white;
+      padding: 7px 12px;
+      cursor: pointer;
+    }
+    button:hover,
+    select:hover {
+      border-color: var(--blue);
+    }
+    button.primary {
+      background: #175ac2;
+      border-color: transparent;
+      color: white;
+    }
+    button:disabled {
+      cursor: default;
+      opacity: 0.45;
+    }
+    input {
+      accent-color: var(--blue);
+      margin: 0 6px 0 0;
+      vertical-align: middle;
+    }
+    label {
+      cursor: pointer;
+    }
+    small,
+    .dim,
+    footer {
+      color: var(--dim);
+      font-size: 12px;
+    }
+    .pill {
+      border-radius: 18px;
+      background: white;
+      border: 1px solid var(--line);
+      padding: 5px 12px;
+    }
+    .dot {
+      display: inline-block;
+      height: 9px;
+      width: 9px;
+      border-radius: 50%;
+      background: var(--c);
+      margin-right: 6px;
+    }
+    h2 {
+      font-size: 17px;
+      margin: 0;
+      font-weight: 660;
+    }
+    h3 {
+      margin: 0;
+      font-size: 15px;
+    }
+    section {
+      margin-top: 18px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 490px), 1fr));
+      gap: 16px;
+    }
+    .card,
+    .chart,
+    details,
+    .empty {
+      background: white;
+      border-radius: 13px;
+      border: 1px solid var(--line);
+      box-shadow: 0 2px 4px #10273704;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .card {
+      padding: 18px 20px;
+      border-top: 3px solid var(--c);
+    }
+    .tag {
+      color: #305065;
+      background: #eaf0f6;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 640;
+    }
+    .live {
+      color: var(--green);
+      background: #e2f6ee;
+    }
+    .title {
+      font-weight: 680;
+      font-size: 18px;
+      overflow-wrap: anywhere;
+      max-width: 100%;
+    }
+    .row {
+      gap: 9px;
+    }
+    .between {
+      justify-content: space-between;
+    }
+    .bar {
+      height: 6px;
+      border-radius: 4px;
+      background: #e8eef3;
+      position: relative;
+      overflow: hidden;
+      margin: 7px 0;
+    }
+    .bar i {
+      display: block;
+      background: var(--c);
+      height: 100%;
+      border-radius: 4px;
+    }
+    .bar em {
+      position: absolute;
+      top: 0;
+      height: 100%;
+      width: 2px;
+      background: #263e51;
+    }
+    .major {
+      display: grid;
+      grid-template-columns: 1.12fr repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 15px;
+    }
+    .major b {
+      display: block;
+      font-size: clamp(19px, 2.15vw, 28px);
+      line-height: 1.35;
+      letter-spacing: -0.6px;
+    }
+    .major small {
+      display: block;
+    }
+    .mem {
+      background: #f4f7fa;
+      border-radius: 8px;
+      padding: 10px 13px;
+      margin-block: 14px;
+    }
+    .mini {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+    }
+    .mini b {
+      display: block;
+      font-size: 16px;
+    }
+    .warn,
+    .note {
+      background: #fff4de;
+      color: #904700;
+      font-size: 13px;
+      padding: 9px 12px;
+      margin-top: 12px;
+      border-radius: 7px;
+      overflow-wrap: anywhere;
+    }
+    .note {
+      background: #eaf3ff;
+      color: #245991;
+    }
+    .chart {
+      padding: 15px 17px;
+    }
+    .chart svg {
+      display: block;
+      width: 100%;
+      overflow: visible;
+      touch-action: pan-y;
+    }
+    .plot {
+      position: relative;
+    }
+    .tip {
+      position: absolute;
+      pointer-events: none;
+      top: 0;
+      background: #112e42f5;
+      color: white;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 12px;
+      white-space: nowrap;
+      z-index: 2;
+    }
+    .chart select {
+      border: 0;
+      font-weight: 650;
+      padding: 2px 5px 2px 0;
+      max-width: 100%;
+    }
+    .chart .empty {
+      margin: 12px 0;
+      border: 0;
+      background: #f6f8fb;
+      padding: 66px 0;
+    }
+    .empty {
+      text-align: center;
+      color: var(--dim);
+      padding: 36px 8px;
+    }
+    .legend {
+      margin: 8px 0 13px;
+    }
+    .legend span {
+      font-size: 13px;
+    }
+    .legend small {
+      margin-left: auto;
+    }
+    details {
+      margin-top: 15px;
+      padding: 13px 17px;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 620;
+    }
+    .scroll {
+      overflow: auto;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      white-space: nowrap;
+      text-align: right;
+      margin: 10px 0;
+    }
+    th,
+    td {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+    th:first-child,
+    td:first-child {
+      text-align: left;
+    }
+    th {
+      color: var(--dim);
+      font-weight: 500;
+    }
+    footer {
+      padding: 18px 0 34px;
+    }
+    #error:empty {
+      display: none;
+    }
+    #error {
+      color: #ae451c;
+      margin: 10px 0;
+    }
+    .tabs {
+      display: flex;
+      gap: 2px;
+      background: #e6edf3;
+      padding: 3px;
+      border-radius: 9px;
+    }
+    .tabs button {
+      background: transparent;
+      border-color: transparent;
+      padding: 5px 13px;
+      color: var(--dim);
+    }
+    .tabs button.on {
+      background: white;
+      color: var(--fg);
+      box-shadow: 0 1px 3px #11263c14;
+    }
+    @media (max-width: 660px) {
+      .top {
+        gap: 8px;
+      }
+      .top small {
+        width: 100%;
+        order: 3;
+      }
+      .card {
+        padding: 14px;
+      }
+      .major,
+      .mini {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      .major b {
+        font-size: 23px;
+      }
+      .top strong {
+        font-size: 14px;
+      }
+      .legend small {
+        margin: 0;
+      }
+      .chart {
+        padding: 13px;
+      }
+      nav {
+        gap: 8px;
+      }
+      button,
+      select {
+        font-size: 13px;
+        padding: 7px 9px;
+      }
+      nav .spacer {
+        display: none;
+      }
+      .title {
+        font-size: 16px;
+      }
+      .actions {
+        flex-wrap: wrap;
+      }
+    }
+  </style>
+  <header>
+    <div class="top">
+      <span class="brand">LoNG</span><strong>T1 四足训练监控</strong><span class="spacer"></span
+      ><small id="time">连接日志中…</small><button id="pause">暂停刷新</button>
+    </div>
+  </header>
+  <main>
+    <nav>
+      <div class="tabs">
+        <button class="on" id="active">活跃训练</button><button id="history">含历史</button>
+      </div>
+      <select id="window" aria-label="统计窗口">
+        <option value="100">近 100 轮</option>
+        <option value="500">近 500 轮</option>
+        <option value="1000">近 1,000 轮</option>
+        <option value="5000">近 5,000 轮</option>
+        <option value="0">全部轮次</option>
+      </select>
+      <div class="spacer"></div>
+      <div class="actions">
+        <button id="all">全选</button><button id="none">清空</button><button id="csv">导出 CSV</button
+        ><button id="txt" class="primary">导出选中摘要</button>
+      </div>
+    </nav>
+    <div class="tags" id="choices"></div>
+    <div id="error" role="alert"></div>
+    <section id="cards" class="grid"></section>
+    <section>
+      <div class="row between">
+        <h2>训练曲线</h2>
+        <div class="actions">
+          <select id="group" aria-label="曲线分组"></select
+          ><select id="axis" aria-label="横轴">
+            <option value="abs">实际轮次</option>
+            <option value="rel">窗口起点对齐</option>
+          </select>
+        </div>
+      </div>
+      <div id="legend" class="legend"></div>
+      <div class="grid" id="plots"></div>
+    </section>
+    <details id="more">
+      <summary>全部指标与采样耗时</summary>
+      <div class="scroll" id="table"></div>
+    </details>
+    <footer id="help"></footer>
+  </main>
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const esc = (x) =>
+      String(x).replace(
+        /[&<>"']/g,
+        (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+      );
+    const colors = ["#2065d8", "#05856f", "#a54ac5", "#c46908", "#0785ab", "#b03d60", "#657c27", "#5051bb"];
+    const labels = {
+      iteration: "最新轮次",
+      level: "课程等级",
+      episodes: "结算回合",
+      samples: "采集步数",
+      num_envs: "环境数",
+      steps: "采样长度",
+      lr: "学习率",
+      minibatches: "每遍分批数",
+      epochs: "计划遍数",
+      samples_per_s: "采样步数 / 秒（含更新）",
+      accepted_sps: "采纳样本 / 秒（含重复）",
+      cycle_s: "采样 + 更新 · s",
+      collect_s: "采样耗时 · s",
+      update_s: "PPO 耗时 · s",
+      collect_share: "采样耗时占比",
+      optimizer_steps: "更新次数 / 轮",
+      optimizer_steps_planned: "计划更新 / 轮",
+      effective_epochs: "有效遍数 / 轮",
+      coverage: "首遍样本覆盖率",
+      kl_stop: "KL 早停率",
+      target_kl: "KL 阈值",
+      first_kl: "首批 KL",
+      approx_kl: "已采纳 KL",
+      last_accepted_kl: "最后采纳 KL",
+      stop_kl: "触发早停 KL",
+      clip_fraction: "裁剪比例",
+      reached: "到达率",
+      settled: "站稳率",
+      success_rate: "成功率",
+      zero_collision: "零碰撞成功率",
+      light_touch_ok: "碰撞合格且成功",
+      failure_rate: "失败率",
+      timeout_rate: "超时率",
+      toy_events: "碰撞次数 / 局",
+      toy_peak_n: "玩具碰撞最大力 · N",
+      slip_m_s: "打滑 · m/s",
+      phase_mae: "相位 MAE",
+      odom_error_m: "里程计误差 · m",
+      distance_m: "终点距离 · m",
+      risk_field_loss: "风险场损失",
+      risk_field_brier: "风险场 Brier",
+      risk_head_grad_norm: "风险头梯度范数",
+      reward_stab: "稳定奖励",
+      reward_nav: "导航奖励",
+      loss: "总损失",
+      reconstruction: "地形重建损失",
+      entropy: "策略熵",
+      symmetry: "对称损失",
+      visible_fraction: "可见格比例",
+      new_frame_fraction: "新帧比例",
+      peak_cuda_mib: "PyTorch 分配峰值 · MiB",
+      peak_reserved_mib: "PyTorch 保留峰值 · MiB",
+      profile_policy_ms: "策略采样 · ms",
+      profile_env_ms: "环境步进 · ms",
+      profile_tof_ms: "主 ToF · ms（含在环境内）",
+    };
+    const groups = {
+      训练效率: ["samples_per_s", "effective_epochs", "kl_stop", "stop_kl"],
+      任务表现: ["reached", "settled", "success_rate", "zero_collision"],
+      "PPO 诊断": ["first_kl", "approx_kl", "stop_kl", "clip_fraction"],
+      采样分析: ["collect_s", "profile_env_ms", "profile_tof_ms", "profile_policy_ms"],
+      玩具与落足: ["toy_events", "toy_peak_n", "phase_mae", "slip_m_s"],
+      风险与奖励: ["risk_field_brier", "risk_field_loss", "reward_nav", "reward_stab"],
+      显存与吞吐: ["peak_reserved_mib", "peak_cuda_mib", "samples_per_s", "accepted_sps"],
+    };
+    const options = Object.keys(labels)
+      .filter((k) => !["iteration"].includes(k))
+      .map((k) => '<option value="' + k + '">' + labels[k] + "</option>")
+      .join("");
+    const pct = new Set(
+      "collect_share coverage kl_stop clip_fraction reached settled success_rate zero_collision light_touch_ok failure_rate timeout_rate visible_fraction new_frame_fraction".split(
+        " ",
+      ),
+    );
+    const num = (v, n = 1) =>
+      Number.isFinite(v)
+        ? v.toLocaleString("en-US", { maximumFractionDigits: n, minimumFractionDigits: n })
+        : "—";
+    function fmt(k, v) {
+      if (!Number.isFinite(v)) return "—";
+      if (pct.has(k)) return num(v * 100, 1) + "%";
+      if (v === 0) return "0";
+      if (k === "lr" || Math.abs(v) < 0.0001) return v.toExponential(2);
+      if (k.includes("kl") || k.includes("brier")) return num(v, 5);
+      if (Number.isInteger(v) || Math.abs(v) >= 1000) return num(v, 0);
+      return num(v, Math.abs(v) < 0.1 ? 4 : 2);
+    }
+    const date = () => new Date().toLocaleString("zh-CN", { hour12: false });
+    let index = { runs: [], gpus: {} },
+      runs = [],
+      historyOn = false,
+      paused = false,
+      version = 0,
+      loading = false;
+    const choice = new Map();
+    let plots = groups["训练效率"].slice();
+    const visible = () => index.runs.filter((r) => historyOn || r.live);
+    const chosen = (r) => choice.get(r.id) ?? r.live;
+    const mark = (r) => '<i class="dot" style="--c:' + r.color + '"></i>' + esc(r.name);
+    function tags() {
+      $("choices").innerHTML = visible()
+        .map(
+          (r) =>
+            '<label class="pill"><input type="checkbox" value="' +
+            r.id +
+            '" ' +
+            (chosen(r) ? "checked" : "") +
+            ">" +
+            mark(r) +
+            " <small>" +
+            (r.age == null ? "无日志" : r.live ? "活跃" : "历史") +
+            "</small></label>",
+        )
+        .join("");
+      $("active").textContent = "活跃训练 · " + index.runs.filter((r) => r.live).length;
+      $("history").textContent = "含历史 · " + index.runs.length;
+    }
+    function alerts(s, run) {
+      const a = [];
+      if (s.kl_stop >= 0.8 && s.optimizer_steps <= 1.1) a.push("几乎每轮仅更新一次。检查首批和触发早停的 KL。");
+      if (s.kl_stop > 0 && s.stop_kl_n < Math.round(s.kl_stop * s.kl_stop_n))
+        a.push("部分或全部旧日志未记录触发早停的 KL。");
+      if (s.target_kl > 0 && s.first_kl > s.target_kl) a.push("首批 KL 已超阈值，先核查策略重放。");
+      if (run.bad) a.push("已跳过 " + run.bad + " 条异常日志。");
+      if (run.board && run.board.used >= index.target_gib * 1024) a.push("当前整卡占用已达显存目标。");
+      return a.join(" ");
+    }
+    function card(r) {
+      const s = r.summary,
+        f = (k) => fmt(k, s[k]),
+        gpu = r.board;
+      const head =
+        '<div class="row"><span class="tag">' +
+        (r.gpu != null ? "GPU " + esc(r.gpu) : "训练") +
+        '</span><span class="title">' +
+        esc(r.name) +
+        '</span><div class="spacer"></div><span class="tag ' +
+        (r.live ? "live" : "") +
+        '">' +
+        (r.live ? "活跃 · " + r.age + " s 前" : "历史") +
+        "</span></div>";
+      if (!s.rows)
+        return (
+          '<article class="card" style="--c:' +
+          r.color +
+          '">' +
+          head +
+          "<p>" +
+          (r.error ? "读取失败，请确认日志仍可访问。" : "等待完整的 metrics.jsonl 记录") +
+          "</p></article>"
+        );
+      const total = s.target >= s.iteration ? s.target : null,
+        eta = total && s.cycle_s ? ((total - s.iteration) * s.cycle_s) / 3600 : null;
+      const prog = total
+        ? '<div class="bar"><i style="width:' + (100 * s.iteration) / total + '%"></i></div>'
+        : "";
+      const mem = gpu
+        ? '<div class="row between"><strong>整卡 ' +
+          num(gpu.used / 1024, 2) +
+          " / " +
+          num(gpu.total / 1024, 1) +
+          " GiB</strong><span>GPU 利用率 " +
+          (gpu.util == null ? "—" : gpu.util + "%") +
+          '</span></div><div class="bar"><i style="width:' +
+          Math.min(100, (100 * gpu.used) / gpu.total) +
+          '%"></i><em style="left:' +
+          (100 * index.target_gib * 1024) / gpu.total +
+          '%"></em></div>'
+        : "";
+      const main = [
+        ["samples_per_s", "步 / 秒"],
+        ["optimizer_steps", "更新 / 轮"],
+        ["effective_epochs", "有效遍数"],
+        ["kl_stop", "KL 早停率"],
+      ];
+      const mini = [
+        ["reached", "到达"],
+        ["settled", "站稳"],
+        ["success_rate", "成功"],
+        ["zero_collision", "零碰撞成功"],
+        ["collect_s", "采样 · s"],
+        ["update_s", "更新 · s"],
+        ["coverage", "样本覆盖"],
+        ["stop_kl", "触发早停 KL"],
+      ];
+      const warn = alerts(s, r);
+      return (
+        '<article class="card" style="--c:' +
+        r.color +
+        '">' +
+        head +
+        '<div class="row between" style="margin-top:12px"><b>第 ' +
+        f("iteration") +
+        (total ? " / " + num(total, 0) : "") +
+        " 轮</b><small>L" +
+        f("level") +
+        "　" +
+        f("num_envs") +
+        " × " +
+        f("steps") +
+        "　" +
+        f("episodes") +
+        " 局" +
+        (r.live && eta > 0 ? "　约剩 " + num(eta, 1) + " h" : "") +
+        "</small></div>" +
+        prog +
+        '<div class="major">' +
+        main.map(([k, t]) => "<div><small>" + t + "</small><b>" + f(k) + "</b></div>").join("") +
+        "</div>" +
+        '<div class="mem">' +
+        mem +
+        "<small>" +
+        (gpu ? "目标 " + index.target_gib + " GiB" : "整卡快照不可用") +
+        "　PyTorch 分配 / 保留峰值　" +
+        num(s.peak_cuda_mib / 1024, 2) +
+        " / " +
+        num(s.peak_reserved_mib / 1024, 2) +
+        " GiB</small></div>" +
+        '<div class="mini">' +
+        mini.map(([k, t]) => "<div><small>" + t + "</small><b>" + f(k) + "</b></div>").join("") +
+        "</div>" +
+        '<div class="dim" style="margin-top:12px">首批 KL ' +
+        f("first_kl") +
+        "　已采纳 " +
+        f("approx_kl") +
+        "　阈值 " +
+        f("target_kl") +
+        "　学习率 " +
+        f("lr") +
+        "</div>" +
+        (warn ? '<div class="warn">' + warn + "</div>" : "") +
+        "</article>"
+      );
+    }
+    function plot(el, k) {
+      const rel = $("axis").value === "rel";
+      const series = runs.map((r) => ({
+        ...r,
+        xy: r.points.map((p) => [p.iteration - (rel ? r.summary.begin : 0), p[k], p.iteration]),
+      }));
+      const all = series.flatMap((r) => r.xy).filter((p) => Number.isFinite(p[1]));
+      if (!all.length) {
+        el.innerHTML =
+          '<div class="empty">' + (k === "stop_kl" ? "暂无拒绝批次记录" : "此窗口暂无该指标") + "</div>";
+        return;
+      }
+      const W = Math.max(270, el.clientWidth),
+        H = 201,
+        L = 63,
+        R = W - 13,
+        B = H - 26,
+        U = 16;
+      let lo = Infinity,
+        hi = -Infinity,
+        start = Infinity,
+        end = -Infinity;
+      for (const [x, y] of all) {
+        lo = Math.min(lo, y);
+        hi = Math.max(hi, y);
+        start = Math.min(start, x);
+        end = Math.max(end, x);
+      }
+      if (k === "stop_kl")
+        for (const r of runs)
+          if (Number.isFinite(r.summary.target_kl)) {
+            lo = Math.min(lo, r.summary.target_kl);
+            hi = Math.max(hi, r.summary.target_kl);
+          }
+      const pad = hi === lo ? Math.abs(hi) * 0.06 || 0.01 : (hi - lo) * 0.08;
+      lo = lo >= 0 ? Math.max(0, lo - pad) : lo - pad;
+      hi += pad;
+      if (pct.has(k)) hi = Math.min(1, hi);
+      const X = (x) => (start === end ? (L + R) / 2 : L + ((x - start) / (end - start)) * (R - L)),
+        Y = (y) => B - ((y - lo) / (hi - lo)) * (B - U);
+      let svg =
+        '<svg viewBox="0 0 ' +
+        W +
+        " " +
+        H +
+        '" role="img" aria-label="' +
+        labels[k] +
+        '"><g fill="#587082" font-size="11">';
+      for (let i = 0; i <= 4; i++) {
+        const val = lo + ((hi - lo) * i) / 4,
+          y = Y(val);
+        svg +=
+          '<path stroke="#e2e9ef" d="M' +
+          L +
+          " " +
+          y +
+          "H" +
+          R +
+          '"/><text x="' +
+          (L - 8) +
+          '" y="' +
+          (y + 4) +
+          '" text-anchor="end">' +
+          (pct.has(k) ? num(val * 100, 1) + "%" : Number(val.toPrecision(3))) +
+          "</text>";
+      }
+      const ticks = Math.min(end - start, W < 400 ? 2 : 4);
+      for (let i = 0; i <= ticks; i++) {
+        const n = Math.round(start + ((end - start) * i) / (ticks || 1));
+        svg +=
+          '<text x="' +
+          X(n) +
+          '" y="' +
+          (H - 5) +
+          '" text-anchor="' +
+          (!ticks ? "middle" : !i ? "start" : i === ticks ? "end" : "middle") +
+          '">' +
+          num(n, 0) +
+          "</text>";
+      }
+      svg += "</g>";
+      for (const r of series) {
+        if (k === "stop_kl" && Number.isFinite(r.summary.target_kl))
+          svg +=
+            '<path stroke="' +
+            r.color +
+            '" stroke-dasharray="5 4" opacity=".7" d="M' +
+            L +
+            " " +
+            Y(r.summary.target_kl) +
+            "H" +
+            R +
+            '"/>';
+        let path = "",
+          pen = false;
+        const dots = r.xy.length < 5 || r.xy.some((p) => !Number.isFinite(p[1]));
+        for (const [x, y] of r.xy) {
+          if (!Number.isFinite(y)) {
+            pen = false;
+            continue;
+          }
+          path += (pen ? "L" : "M") + X(x) + "," + Y(y);
+          pen = true;
+          if (dots) svg += '<circle cx="' + X(x) + '" cy="' + Y(y) + '" r="2.25" fill="' + r.color + '"/>';
+        }
+        svg +=
+          '<path d="' +
+          path +
+          '" stroke="' +
+          r.color +
+          '" fill="none" stroke-width="2" stroke-linejoin="round"/>';
+      }
+      el.innerHTML =
+        svg +
+        '<path class="cursor" stroke="#91a5b6" stroke-dasharray="3 3"/></svg><div hidden class="tip"></div>';
+      const tip = el.querySelector(".tip"),
+        cursor = el.querySelector(".cursor");
+      el.onpointermove = (e) => {
+        const x = e.clientX - el.getBoundingClientRect().left;
+        const nearest = all.reduce((a, b) => (Math.abs(X(a[0]) - x) <= Math.abs(X(b[0]) - x) ? a : b))[0];
+        cursor.setAttribute("d", "M" + X(nearest) + " " + U + "V" + B);
+        tip.innerHTML = series
+          .map((r) => {
+            const p = r.xy.find((v) => v[0] === nearest);
+            return p && Number.isFinite(p[1]) ? mark(r) + "　#" + p[2] + "　" + fmt(k, p[1]) : "";
+          })
+          .filter(Boolean)
+          .join("<br>");
+        tip.hidden = false;
+        tip.style.left = Math.max(0, Math.min(x + 12, W - tip.offsetWidth)) + "px";
+      };
+      el.onpointerleave = () => {
+        tip.hidden = true;
+        cursor.removeAttribute("d");
+      };
+    }
+    function charts() {
+      $("plots").innerHTML = plots
+        .map(
+          (k, i) =>
+            '<div class="chart"><div class="row between"><select aria-label="曲线 ' +
+            (i + 1) +
+            '" data-index="' +
+            i +
+            '">' +
+            options +
+            "</select><small>" +
+            (k === "stop_kl" ? "虚线为阈值" : "按轮次") +
+            '</small></div><div class="plot"></div></div>',
+        )
+        .join("");
+      document.querySelectorAll(".chart").forEach((el, i) => {
+        el.querySelector("select").value = plots[i];
+        plot(el.querySelector(".plot"), plots[i]);
+      });
+    }
+    function render() {
+      tags();
+      $("cards").innerHTML =
+        runs.map(card).join("") ||
+        '<div class="empty">' +
+          (visible().length
+            ? "选择上方任务以查看曲线"
+            : "没有近期写入的日志。可切换到「含历史」或检查训练输出目录。") +
+          "</div>";
+      $("legend").innerHTML =
+        runs.map((r) => "<span>" + mark(r) + "</span>").join("") +
+        "<small>每条曲线最多 360 点，长窗口按连续轮次聚合</small>";
+      $("plots").hidden = !runs.length;
+      if (runs.length) charts();
+      else $("plots").innerHTML = "";
+      $("table").innerHTML =
+        "<table><tr><th>指标</th>" +
+        runs.map((r) => "<th>" + mark(r) + "</th>").join("") +
+        "</tr>" +
+        Object.entries(labels)
+          .map(
+            ([k, v]) =>
+              "<tr><td>" +
+              v +
+              "</td>" +
+              runs.map((r) => "<td>" + fmt(k, r.summary[k]) + "</td>").join("") +
+              "</tr>",
+          )
+          .join("") +
+        "</table>";
+      $("help").textContent =
+        "每 5 秒刷新 · " +
+        index.active_seconds +
+        " 秒内写入视为活跃 · 缺失值用 — 表示。回合指标按结算数加权，等级和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。";
+      $("txt").disabled = $("csv").disabled = !runs.some((r) => r.summary.rows);
+    }
+    const get = async (url) => {
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) throw Error("日志暂时不可用");
+      return response.json();
+    };
+    async function refresh(manual = true) {
+      if (!manual && (paused || loading || document.hidden)) return;
+      const my = ++version;
+      loading = true;
+      try {
+        const next = await get("/api/index");
+        if (my !== version) return;
+        index = next;
+        index.runs.forEach((r) => (r.color = colors[Number(r.id) % colors.length]));
+        const active = visible().filter(chosen);
+        const result = await Promise.all(
+          active.map(async (r) => {
+            const data =
+              r.age == null
+                ? { summary: {}, points: [] }
+                : await get(
+                    "/api/data?id=" + r.id + "&window=" + $("window").value + "&metrics=" + plots.join(","),
+                  ).catch(() => ({ summary: {}, points: [], error: true }));
+            return { ...r, ...data, board: r.live ? index.gpus[r.gpu] : null };
+          }),
+        );
+        if (my !== version) return;
+        runs = result;
+        render();
+        $("time").textContent = "更新于 " + date();
+        $("error").textContent = "";
+      } catch (e) {
+        $("error").textContent = "刷新失败，保留上次结果。" + e.message;
+      } finally {
+        if (my === version) loading = false;
+      }
+    }
+    function exportFile(csv) {
+      const data = runs.filter((r) => r.summary.rows);
+      const keys = Object.keys(labels);
+      const cell = (x) => '"' + String(x ?? "").replace(/"/g, '""') + '"';
+      const clean = (x) => (/^[\s=+@-]/.test(x) ? "'" + x : x);
+      const lines = csv
+        ? ["任务,GPU,起始轮,统计轮数,触发KL记录数," + keys.join(",")]
+        : ["LoNG · T1 训练进度与效果　" + date(), "回合比例按结算数加权，KL 触发值只统计有记录的拒绝批次。"];
+      for (const r of data) {
+        const s = r.summary;
+        if (csv)
+          lines.push(
+            [clean(r.name), clean(r.gpu ?? ""), s.begin, s.rows, s.stop_kl_n, ...keys.map((k) => s[k])]
+              .map(cell)
+              .join(","),
+          );
+        else
+          lines.push(
+            "",
+            "【" +
+              r.name +
+              " · GPU " +
+              (r.gpu ?? "—") +
+              "】 " +
+              s.begin +
+              "–" +
+              s.iteration +
+              " 轮，" +
+              s.rows +
+              " 条记录",
+            r.board
+              ? "整卡占用 " + num(r.board.used / 1024, 2) + " GiB，GPU 利用率 " + num(r.board.util, 0) + "%"
+              : "整卡快照不可用",
+            "触发 KL 有记录 " + s.stop_kl_n + " 轮，分段计时 " + s.profile_env_ms_n + " 轮",
+            ...keys.map((k) => labels[k] + "　" + fmt(k, s[k])),
+            alerts(s, r),
+          );
+      }
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(
+        new Blob(["\uFEFF" + lines.join("\r\n")], { type: csv ? "text/csv" : "text/plain" }),
+      );
+      a.download = "LoNG-" + Date.now() + (csv ? ".csv" : ".txt");
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    }
+    $("pause").onclick = () => {
+      paused = !paused;
+      $("pause").textContent = paused ? "继续刷新" : "暂停刷新";
+      if (!paused) refresh();
+    };
+    $("all").onclick = $("none").onclick = (e) => {
+      visible().forEach((r) => choice.set(r.id, e.target.id === "all"));
+      refresh();
+    };
+    $("active").onclick = $("history").onclick = (e) => {
+      historyOn = e.target.id === "history";
+      $("active").classList.toggle("on", !historyOn);
+      $("history").classList.toggle("on", historyOn);
+      refresh();
+    };
+    $("choices").onchange = (e) => {
+      choice.set(e.target.value, e.target.checked);
+      refresh();
+    };
+    $("group").innerHTML =
+      Object.keys(groups)
+        .map((g) => "<option>" + g + "</option>")
+        .join("") + "<option disabled>自定义</option>";
+    $("group").onchange = () => {
+      plots = groups[$("group").value].slice();
+      refresh();
+    };
+    $("plots").onchange = (e) => {
+      plots[Number(e.target.dataset.index)] = e.target.value;
+      $("group").value = "自定义";
+      refresh();
+    };
+    $("axis").onchange = charts;
+    $("window").onchange = () => refresh();
+    $("txt").onclick = () => exportFile(false);
+    $("csv").onclick = () => exportFile(true);
+    let resize;
+    window.onresize = () => {
+      clearTimeout(resize);
+      resize = setTimeout(() => {
+        if (runs.length) charts();
+      }, 150);
+    };
+    refresh();
+    setInterval(() => refresh(false), 5000);
+  </script>
+</html>
