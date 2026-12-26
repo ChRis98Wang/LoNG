@@ -167,11 +167,19 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             from dataclasses import asdict
             if set(saved)!=set(asdict(env.curriculum)):
                 raise ValueError("Incompatible toy curriculum. Restart with the sensor-only task.")
-            for key, value in saved.items():
-                setattr(env.curriculum,key,value)
+            # A fixed scene owns its DR tier. Discard partial windows from
+            # checkpoints that used entry into the goal circle for promotion.
+            if cfg["toy"]["scene"]["name"] == "curriculum":
+                if cfg.get("toy_outcome_schema") == "settled-v1":
+                    for key, value in saved.items():
+                        setattr(env.curriculum, key, value)
+                else:
+                    env.curriculum.level = saved["level"]
             env.env.command_manager.get_term("goal").state.camera.total_steps = cfg.get("camera_ticks",start*steps)
         else:
             env.curriculum = Curriculum(**saved)
+    if "toy" in cfg:
+        cfg["toy_outcome_schema"] = "settled-v1"
     out.mkdir(exist_ok=True, parents=True)
     write_json(out / f"settings_{start:07d}.json", cfg)
     print(f"device={device} physics={physics} camera=tof_main "
@@ -210,7 +218,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)
             for key in ("slip_m_s", "phase_mae", "distance_m", "peak_sampled_n"):
                 metrics[key] = sum(r[key] for r in records)/len(records)
-            for key in ("toy_events","reached","light_touch_ok","zero_collision","odom_error_m"):
+            for key in ("toy_events","reached","settled","light_touch_ok","zero_collision","odom_error_m"):
                 values = [r[key] for r in records if key in r]
                 if values:
                     metrics[key]=sum(values)/len(values)

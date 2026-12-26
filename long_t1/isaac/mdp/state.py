@@ -314,7 +314,12 @@ class T1State:
         self.captured |= pose
         self.stopped = pose & (self.speed < 0.15) & (self.angular[:, 2].abs() < 0.3)
         self.hold = torch.where(self.stopped, self.hold + 1, 0)
-        self.success = self.hold >= self.hold_ticks
+        self.settled = self.hold >= self.hold_ticks
+        self.success = self.settled
+        if self.experimental:
+            self.signals.finish(self.settled)
+            self.failed |= self.settled & mask & ~self.signals.clean
+            self.success = self.settled & ~self.failed
         error = ((self.force > 5).float() - self.phase.stance).abs().mean(-1)
         self.stats[:, :3] += torch.stack((self.slip.mean(-1), error, self.tilt), -1)
         self.stats[:, 3] = torch.maximum(self.stats[:, 3], self.force.amax(-1))

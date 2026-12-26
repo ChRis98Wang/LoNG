@@ -27,7 +27,7 @@ def episode_records(state, ids):
     if state.experimental:
         t = state.signals
         drift = (state.odom.pose[ids, :2] - state.pos[ids, :2]).norm(dim=-1)
-        fields = (t.events[ids], t.peak[ids], t.reached[ids], t.clean[ids], drift)
+        fields = (t.events[ids], t.peak[ids], t.reached[ids], t.clean[ids], state.settled[ids], drift)
     summary = torch.stack(
         (
             ids,
@@ -62,18 +62,19 @@ def episode_records(state, ids):
                 warmup=state.warmup,
             )
         )
-        reached, clean = False, False
+        settled, clean = False, False
         if toy:
-            events, force, reached, clean, drift = toy
+            events, force, reached, clean, settled, drift = toy
             rows[-1]["odom_error_m"] = drift
             if name.startswith("toy"):
                 rows[-1].update(
                     toy_events=int(events),
                     toy_peak_n=force,
                     reached=bool(reached),
-                    light_touch_ok=bool(clean),
-                    zero_collision=bool(reached and not bad and not events),
+                    settled=bool(settled),
+                    light_touch_ok=bool(ok and clean),
+                    zero_collision=bool(ok and not events),
                 )
         if state.scene_name == "curriculum" and int(j) == state.curriculum.level:
-            state.record(name, bool(ok), bool(reached), bool(clean))
+            state.record(name, bool(ok), bool(settled), bool(clean))
     return rows

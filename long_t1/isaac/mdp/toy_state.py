@@ -48,5 +48,5 @@ class T1ToyState(T1State):
         ) * math.atan2(0.40, 3.27)
         return torch.stack((torch.full_like(yaw, 3.27), 3.27 * yaw.tan(), yaw), -1)
 
-    def record(self, name, ok, reached, clean):
-        self.curriculum.record(reached, clean)
+    def record(self, name, ok, settled, clean):
+        self.curriculum.record(settled, ok and clean)
