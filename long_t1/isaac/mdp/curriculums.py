@@ -83,4 +83,7 @@ def episode_records(state, ids):
                 )
         if state.scene_name == "curriculum" and int(j) == state.curriculum.level:
             state.record(name, bool(ok), bool(settled), bool(clean))
+    if getattr(state, "toy_audit", None) is not None:
+        for row, detail in zip(rows, state.toy_audit.records(state, ids), strict=True):
+            row.update(detail)
     return rows

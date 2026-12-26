@@ -124,6 +124,11 @@ class T1State:
         if not self.corrupt:
             self.camera.drop = self.camera.noise = 0.0
         self.camera.rng.manual_seed(cfg.seed + 1)
+        self.toy_audit = None
+        if "toy" in settings:
+            from ..toy_audit import ToyAudit
+
+            self.toy_audit = ToyAudit(n, device)
         self.hold_ticks = round(self.task["hold_s"] / DT)
         if self.hold_ticks < 1:
             raise ValueError("hold_s must be at least one policy step")
@@ -293,6 +298,9 @@ class T1State:
             return self
         self.last_tick = self.env.common_step_counter
         self.pending_transition = True
+        if self.toy_audit is not None:
+            actor_goal = self._obs["goal"]
+            previous_hold = self.hold
         self._obs = self._observe()
         self.phase = self.clock.step(self.moving, None if self.experimental else self.force > 5)
         self._obs["phase"] = self.phase.features
@@ -304,9 +312,9 @@ class T1State:
             self.failed |= mask & (self.pos[:, 1].abs() > 0.55)
             contact = self._contact_sensor.data
             # The only external shapes in a toy lane are the floor and the toys.
-            residual = (
-                contact.net_normal_forces_w_history.torch - contact.normal_force_matrix_w_history.torch.sum(3)
-            )
+            net = contact.net_normal_forces_w_history.torch
+            floor = contact.normal_force_matrix_w_history.torch.sum(3)
+            residual = net - floor
             load = residual.norm(dim=-1).amax((1, 2))
             if self.signals.cfg.get("terminate_on_toy_contact", False):
                 self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])
@@ -324,6 +332,8 @@ class T1State:
             self.signals.finish(self.settled)
             self.failed |= self.settled & mask & ~self.signals.clean
             self.success = self.settled & ~self.failed
+            if self.toy_audit is not None:
+                self.toy_audit.observe(self, actor_goal, previous_hold, pose, net, floor, load)
         error = ((self.force > 5).float() - self.phase.stance).abs().mean(-1)
         self.stats[:, :3] += torch.stack((self.slip.mean(-1), error, self.tilt), -1)
         self.stats[:, 3] = torch.maximum(self.stats[:, 3], self.force.amax(-1))
