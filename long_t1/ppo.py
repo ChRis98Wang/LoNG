@@ -62,8 +62,17 @@ def terrain_loss(predicted, terrain):
     return error
 
 
+@torch.no_grad()
+def _exact_kl(old_mean, old_std, out):
+    """Mean KL(old || new) of the 12-D diagonal Gaussians before action clamping."""
+    std = out.dist.stddev
+    log_var_ratio = 2 * (old_std / std).log()
+    shift = ((old_mean - out.mean) / std).square()
+    return 0.5 * (shift + (log_var_ratio.expm1() - log_var_ratio)).sum(-1).mean()
+
+
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
-           terminated, truncated, cfg=PPOConfig()):
+           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None):
     """Use whole environments as minibatch units, never shuffled time steps.
 
     Inputs are detached rollout data in [time, env, ...] order except the initial
@@ -81,6 +90,11 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
         prefix = name.split(".", 1)[0]
         groups[prefix if prefix in groups else "actor"].append(p)
 
+    # Diagnostics never participate in the loss, rejection test or optimizer.
+    diagnostics = {"raw_action_saturation": (actions.detach().abs() >= 1).float().mean()}
+    has_snapshot = old_mean is not None and old_std is not None
+    if has_snapshot:
+        diagnostics["policy_std_min"] = old_std.detach().amin()
     totals = []
     minibatches = min(n, cfg.minibatches)
     accepted_samples = 0
@@ -98,13 +112,21 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             logratio = new_logp - logp[:, ids]
             ratio = logratio.exp()
             # Reject extra passes after the policy moves too far from this rollout.
-            kl = (ratio.detach() - 1 - logratio.detach()).mean()
+            k3 = ratio.detach() - 1 - logratio.detach()
+            kl = k3.mean()
             # Reuse one host read for the existing finite check, early stop and diagnostics.
             kl_value = kl.item()
             if not isfinite(kl_value):
                 raise FloatingPointError("non-finite PPO ratio")
-            if totals and cfg.target_kl > 0 and kl_value > cfg.target_kl:
+            reject = bool(totals) and cfg.target_kl > 0 and kl_value > cfg.target_kl
+            if has_snapshot and (not totals or reject):
+                key = "stop_exact_kl" if reject else "first_exact_kl"
+                diagnostics[key] = _exact_kl(old_mean[:, ids], old_std, out)
+            if reject:
                 stop_kl = kl_value
+                # Fraction of the rejected k3 mass due to one time/environment sample.
+                mass = k3.clamp_min(0)
+                diagnostics["stop_kl_top_share"] = mass.amax() / mass.sum()
                 break
             policy = clipped_policy(ratio, a, cfg.clip)
             old, target = values[:, ids], returns[:, ids]
@@ -132,7 +154,8 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             break
     keys = ("loss", "policy_stab", "policy_nav", "value_stab", "value_nav",
             "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction")
-    stats = dict(zip(keys, torch.stack(totals).mean(0).tolist()))
+    summary = torch.cat((torch.stack(totals).mean(0), torch.stack(tuple(diagnostics.values()))))
+    stats = dict(zip((*keys, *diagnostics), summary.tolist()))
     stats.update(
         optimizer_steps=len(totals), optimizer_steps_planned=cfg.epochs * minibatches,
         epochs=cfg.epochs, minibatches=minibatches, target_kl=cfg.target_kl,

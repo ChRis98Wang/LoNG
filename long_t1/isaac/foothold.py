@@ -12,6 +12,8 @@ class ToySignals:
         self.cfg = cfg
         self.radius = torch.tensor([0.022, 0.022, 0.07, 0.07], device=device)
         self.previous_x = torch.zeros(n, device=device)
+        # Training telemetry only. The lane origin is x=0, including at reset.
+        self.peak_x_m = torch.zeros_like(self.previous_x)
         self.events = torch.zeros(n, device=device, dtype=torch.long)
         (
             self.peak,
@@ -32,6 +34,7 @@ class ToySignals:
         # is indexed by leg even when the batch happens to have four rows.
         for value in (
             self.previous_x,
+            self.peak_x_m,
             self.events,
             self.peak,
             self.last_peak,
@@ -110,6 +113,7 @@ class ToySignals:
         dx = (base[:, 0].clamp(0, 3.12) - self.previous_x).clamp(-0.05, 0.05)
         self.route += dx * mask * cfg.get("progress_per_m", 1.0)
         self.previous_x = base[:, 0].clamp(0, 3.12)
+        torch.maximum(self.peak_x_m, base[:, 0], out=self.peak_x_m)
         self.guard = guard
         self.reached |= mask & reached & ~failed
         strict = cfg.get("strict_zero_collision", False)

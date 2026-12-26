@@ -48,7 +48,8 @@ def test_legacy_configs_weighted_rates_and_missing_kl(tmp_path):
     write_row(
         path, 2, episodes=9, success_rate=0, zero_collision=0, toy_peak_n=20, **common
     )
-    report = board.Log(path).report(100, {"effective_epochs", "stop_kl"})
+    report = board.Log(path).report(100, {"effective_epochs", "stop_kl"}, scope="all")
+    assert report["summary"]["mixed"]
     s = report["summary"]
     assert s["episodes"] == 10 and s["success_rate"] == s["zero_collision"] == 0.1
     assert s["kl_stop"] == 1 and "stop_kl" not in s and s["stop_kl_n"] == 0
@@ -123,3 +124,79 @@ def test_index_gpu_binding_and_unknown_paths(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         app.data({"id": ["../secret"]})
     assert app.data({"id": ["0"]})["summary"]["episodes"] == 2
+
+
+@pytest.mark.parametrize(
+    "first,last,old,stops,samples",
+    [(4330, 4429, 71, 29, 1531904), (4436, 4535, 75, 19, 1433600)],
+)
+def test_512_resume_does_not_mix_old_rollouts(
+    tmp_path, first, last, old, stops, samples
+):
+    path = tmp_path / "metrics.jsonl"
+    config(tmp_path, 0, 4)
+    for it in range(first, first + old):
+        write_row(
+            path,
+            it,
+            samples=8192,
+            optimizer_steps=1,
+            kl_stop=True,
+            collect_s=1.3,
+            update_s=0.2,
+            episodes=12,
+            zero_collision=1.0,
+        )
+    log = board.Log(path)
+    assert log.report(100, set())["summary"]["rows"] == old
+    config(tmp_path, first + old - 1, 4)
+    for it in range(first + old, last + 1):
+        i = it - first - old
+        stop = i < stops
+        extra = {"profile_env_ms": 1800} if i < 2 else {}
+        write_row(
+            path,
+            it,
+            samples=32768,
+            num_envs=512,
+            steps=64,
+            epochs=3,
+            minibatches=4,
+            lr=2e-5,
+            optimizer_steps=1 if stop else 12,
+            kl_stop=stop,
+            episodes=1,
+            zero_collision=0.0,
+            stop_kl=(4 if i == 0 else 0.04) if stop else None,
+            collect_s=2 if i < 2 else 1.5,
+            update_s=1,
+            **extra,
+        )
+    s = log.report(100, {"iteration", "stop_kl"})["summary"]
+    assert s["excluded_rows"] == old and s["rows"] == 100 - old
+    assert s["begin"] == first + old and s["stop_kl_n"] == stops
+    assert s["kl_stop"] == pytest.approx(stops / (100 - old))
+    assert s["single_step_rate"] == s["kl_stop"]
+    assert s["stop_kl_median"] == 0.04 and s["stop_kl_max"] == 4
+    assert s["profile_collect_ms"] == 2000 and s["profile_env_ms_n"] == 2
+    assert s["samples"] == (100 - old) * 32768 and s["zero_collision"] == 0
+    all_s = log.report(100, set(), scope="all")["summary"]
+    assert all_s["samples"] == samples and all_s["mixed"]
+    assert all_s["current_begin"] == first + old and all_s["rows"] == 100
+
+
+def test_split_on_settings_or_inline_changes_and_undo_rewind(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    config(tmp_path, 0, 4)
+    config(tmp_path, 2, 4)
+    for it in range(1, 5):
+        write_row(path, it, samples=8192, lr=1e-4, level=it)
+    log = board.Log(path)
+    assert log.report(0, set())["summary"]["begin"] == 3
+    write_row(path, 5, samples=8192, lr=2e-5)
+    assert log.report(0, set())["summary"]["begin"] == 5
+    write_row(path, 4, samples=8192, lr=1e-4)
+    s = log.report(0, set())["summary"]
+    assert s["begin"] == 3 and s["rows"] == 2
+    with pytest.raises(ValueError):
+        log.report(100, set(), scope="bogus")
