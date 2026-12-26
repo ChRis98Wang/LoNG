@@ -24,8 +24,9 @@ from .terrain import SCENES
 
 
 @torch.no_grad()
-def collect(env, model, state, obs, steps, device):
-    """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
+def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
+    """Collect one T×B rollout, optionally snapshotting the behavior policy for logging."""
+    means = []
     state0 = state
     autoreset = getattr(env, "autoreset", False)
     batch = {key: v.new_empty((steps,*v.shape)) for key,v in obs.items()}
@@ -36,6 +37,8 @@ def collect(env, model, state, obs, steps, device):
             batch[key][tick].copy_(v)
         with section("policy"):
             out = model(obs, state)
+            if policy_snapshot is not None:
+                means.append(out.mean)
             sample = out.dist.sample()
             actions.append(sample)
             logps.append(out.dist.log_prob(sample))
@@ -60,6 +63,9 @@ def collect(env, model, state, obs, steps, device):
             if not autoreset:
                 next_obs = env.reset(done)
         obs = on_device(next_obs, device)
+    if policy_snapshot is not None:
+        # LoNG uses one state-independent 12-vector of standard deviations per rollout.
+        policy_snapshot.update(old_mean=torch.stack(means), old_std=out.dist.stddev[0].clone())
     value = torch.stack(values)
     future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
     for tick, ids, v in finals:
@@ -196,12 +202,15 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
+        policy_snapshot = {}
         with profile_rollout(it, device) as timings:
-            batch, state, obs, records = collect(env, model, state, obs, steps, device)
+            batch, state, obs, records = collect(
+                env, model, state, obs, steps, device, policy_snapshot=policy_snapshot
+            )
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t1 = time.perf_counter()
-        metrics = update(model, optimizer, *batch, cfg=ppo)
+        metrics = update(model, optimizer, *batch, cfg=ppo, **policy_snapshot)
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t2 = time.perf_counter()
@@ -210,7 +219,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         metrics.update(collect_samples_per_s=round(n*steps/(t1-t0),1),
                        update_samples_per_s=round(n*steps/(t2-t1),1))
         # update() returns numeric stats only. Keep the JSON schema stable across early stops.
-        metrics.setdefault("stop_kl", None)
+        for key in ("stop_kl", "stop_exact_kl", "stop_kl_top_share"):
+            metrics.setdefault(key, None)
         metrics.update(iteration=it, samples=n*steps, episodes=len(records),
                        num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
@@ -228,7 +238,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)
             for key in ("slip_m_s", "phase_mae", "distance_m", "peak_sampled_n"):
                 metrics[key] = sum(r[key] for r in records)/len(records)
-            for key in ("toy_events","reached","settled","light_touch_ok","zero_collision","odom_error_m"):
+            for key in ("toy_events", "reached", "settled", "light_touch_ok", "zero_collision",
+                        "odom_error_m", "peak_x_m", "final_x_m", "passed_1m"):
                 values = [r[key] for r in records if key in r]
                 if values:
                     metrics[key]=sum(values)/len(values)
@@ -241,7 +252,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             if "toy" in cfg:
                 cfg["camera_ticks"] = env.env.command_manager.get_term("goal").state.camera.total_steps
             save(latest, cfg, it, model, optimizer, env.curriculum)
-        del batch
+        del batch, policy_snapshot
 
 
 if __name__ == "__main__":

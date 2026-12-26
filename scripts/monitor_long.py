@@ -12,6 +12,7 @@ from bisect import bisect_left
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from statistics import median
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
@@ -29,6 +30,9 @@ EPISODE = {
     "slip_m_s",
     "phase_mae",
     "distance_m",
+    "peak_x_m",
+    "final_x_m",
+    "passed_1m",
     "odom_error_m",
     "peak_sampled_n",
 }
@@ -51,6 +55,14 @@ MEAN = {
     "effective_epochs",
     "kl_stop",
     "first_kl",
+    "first_exact_kl",
+    "stop_exact_kl",
+    "stop_kl_top_share",
+    "raw_action_saturation",
+    "policy_std_min",
+    "hazard_positive_fraction",
+    "single_step_rate",
+    "profile_collect_ms",
     "approx_kl",
     "stop_kl",
     "last_accepted_kl",
@@ -78,6 +90,16 @@ MEAN = {
 COLUMNS = EPISODE | PEAK | LAST | SUM | MEAN | {"iteration", "accepted_samples"}
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
+# A level change is a training outcome, not a restart. Do not split on it.
+CONFIG_KEYS = (
+    "samples",
+    "num_envs",
+    "steps",
+    "minibatches",
+    "lr",
+    "epochs",
+    "target_kl",
+)
 
 
 def settings(directory):
@@ -107,6 +129,10 @@ def enrich(row, params):
     n, parts, count = (
         row.get(k, 0) for k in ("num_envs", "minibatches", "optimizer_steps")
     )
+    if "optimizer_steps" in row:
+        row["single_step_rate"] = float(count == 1)
+    if "profile_env_ms" in row and "collect_s" in row:
+        row["profile_collect_ms"] = 1000 * row["collect_s"]
     samples = row.get("samples", 0)
     if n > 0 and parts > 0:
         parts = row["minibatches"] = min(n, parts)
@@ -128,6 +154,7 @@ class Log:
         self.columns = {key: array("d") for key in COLUMNS}
         self.iters = self.columns["iteration"]
         self.target = None
+        self.segments = []
 
     def read(self):
         st = self.path.stat()
@@ -171,6 +198,12 @@ class Log:
                     pos = bisect_left(self.iters, it)
                     for column in self.columns.values():
                         del column[pos:]
+                    while self.segments and self.segments[-1][0] >= pos:
+                        self.segments.pop()
+                run_start = starts[j - 1] if j else None
+                signature = (run_start, *(row.get(k) for k in CONFIG_KEYS))
+                if not self.segments or self.segments[-1][1] != signature:
+                    self.segments.append((len(self.iters), signature))
                 for k, column in self.columns.items():
                     column.append(row.get(k, MISSING))
 
@@ -232,19 +265,39 @@ class Log:
                 result["coverage"] = covered / available
         return result
 
-    def report(self, window, metrics):
+    def report(self, window, metrics, scope="current"):
+        if scope not in ("current", "all"):
+            raise ValueError("不支持的统计范围")
         self.read()
         end = len(self.iters)
         if not end:
             return {"summary": {}, "points": [], "bad": self.bad}
-        start = max(0, end - window) if window else 0
+        requested = max(0, end - window) if window else 0
+        current = self.segments[-1][0]
+        start = max(requested, current) if scope == "current" else requested
         width = math.ceil((end - start) / 360)
         summary = self.aggregate(start, end, COLUMNS | DERIVED)
         summary.update(
-            begin=int(self.iters[start]), rows=end - start, target=self.target
+            begin=int(self.iters[start]),
+            rows=end - start,
+            target=self.target,
+            scope=scope,
+            excluded_rows=start - requested,
+            mixed=start < current,
+            current_begin=int(self.iters[current]),
         )
         for k in ("stop_kl", "first_kl", "kl_stop", "profile_env_ms"):
             summary[k + "_n"] = sum(map(math.isfinite, self.columns[k][start:end]))
+        # A few extreme likelihood ratios can dominate a mean KL.
+        rejected = sorted(
+            v for v in self.columns["stop_kl"][start:end] if math.isfinite(v)
+        )
+        if rejected:
+            summary.update(
+                stop_kl_median=median(rejected),
+                stop_kl_max=rejected[-1],
+                stop_kl_p95=rejected[math.ceil(0.95 * len(rejected)) - 1],
+            )
         points = []
         for i in range(start, end, width):
             values = self.aggregate(i, min(i + width, end), metrics)
@@ -335,7 +388,9 @@ class Dashboard:
         metrics = set(query.get("metrics", ["samples_per_s"])[0].split(","))
         if window not in (0, 100, 500, 1000, 5000) or not metrics <= COLUMNS | DERIVED:
             raise ValueError("不支持的窗口或指标")
-        return self.log(path).report(window, metrics)
+        return self.log(path).report(
+            window, metrics, query.get("scope", ["current"])[0]
+        )
 
 
 class Handler(BaseHTTPRequestHandler):
