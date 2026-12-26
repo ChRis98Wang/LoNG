@@ -22,7 +22,8 @@ class PPOAdapter:
     def __init__(self, env):
         self.env = env
         self.placement_trace = None
-        if "placement" in getattr(getattr(env, "cfg", None), "settings", {}):
+        settings = getattr(getattr(env, "cfg", None), "settings", {})
+        if "placement" in settings or "pff" in settings:
             self.placement_trace = env.command_manager.get_term("goal").state.placement_trace
         self.final_obs = None
 

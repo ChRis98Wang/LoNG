@@ -44,7 +44,7 @@ def observations(n):
     return obs
 
 
-def shifted_update(method, shift, *, snapshot=True, std_scale=1.0):
+def shifted_update(method, shift, *, snapshot=True, std_scale=1.0, geometry_weight=1.0):
     n = 5
     model = LoNG(hidden=32, initial_std=1.0, placement_method=method)
     obs = {k: torch.stack([v, v]) for k, v in observations(n).items()}
@@ -78,6 +78,7 @@ def shifted_update(method, shift, *, snapshot=True, std_scale=1.0):
         done,
         done,
         cfg,
+        geometry_weight=geometry_weight,
         **extra,
     )
     json.dumps(stats, allow_nan=False)
@@ -144,3 +145,11 @@ def test_rollout_snapshot_reaches_metrics_jsonl(tmp_path):
     assert stats["effective_epochs"] == 2 and stats["optimizer_steps"] == 4
     assert stats["lr"] == 2e-5 and stats["num_envs"] == 4 and stats["steps"] == 3
     assert stats["raw_action_saturation"] == (torch.stack(actions).abs() >= 1).float().mean().item()
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_empty_stage_suppresses_constant_label_gradient(method):
+    model, stats = shifted_update(method, 0.0, geometry_weight=0.0)
+    assert stats["placement_head_grad"] == 0
+    assert model.placement.predict.weight.grad.abs().sum() == 0
+    assert stats["optimizer_steps"] == 4

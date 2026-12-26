@@ -66,6 +66,14 @@ def setup(device, threads, seed):
 
 def make_model(cfg, device):
     train = cfg["train"]
+    if "pff" in cfg:
+        from .pff import PFF
+
+        if ("toy" not in cfg or "placement" in cfg or cfg["ppo"].get("risk_field") != 0
+                or cfg["pff"] != {"schema": "t1-pff-v1", "recent": 64, "long": 136}
+                or train["hidden"] != 448):
+            raise ValueError("Incompatible PFF architecture or competing placement/risk head")
+        return PFF(initial_std=train["initial_std"]).to(device)
     placement = cfg.get("placement")
     if placement is not None:
         if "toy" not in cfg or placement.get("schema") != SCHEMA or cfg["ppo"].get("risk_field") != 0:

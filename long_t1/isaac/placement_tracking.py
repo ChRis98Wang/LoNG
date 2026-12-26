@@ -38,6 +38,10 @@ class PlacementTracker:
         self._impact_error = torch.zeros(n, 4, device=device)
         self._totals = torch.zeros(n, len(TRACK_KEYS), device=device)
         self.reward = torch.zeros(n, device=device)
+        self._choice = torch.zeros_like(self._target)
+        self._accepted = torch.zeros_like(self._valid)
+        self._choice_error = torch.zeros_like(self._impact_error)
+        self.selected = torch.zeros(n, 3, device=device)
 
     def reset(self, ids):
         """Clear only the specified environments, including unfinished impacts."""
@@ -54,6 +58,10 @@ class PlacementTracker:
             self._impact_error,
             self._totals,
             self.reward,
+            self._choice,
+            self._accepted,
+            self._choice_error,
+            self.selected,
         ):
             value[ids] = 0
 
@@ -62,7 +70,7 @@ class PlacementTracker:
         return self._totals
 
     @torch.no_grad()
-    def update(self, feet, force, targets, valid, load, moving, *, trace=None, ticks=None) -> torch.Tensor:
+    def update(self, feet, force, targets, valid, load, moving, *, trace=None, ticks=None, choice=None) -> torch.Tensor:
         """Return per-environment impulses, once per confirmed touchdown.
 
         Feet [N,4,3] and target xy [N,4,2] share the absolute lane frame.
@@ -127,4 +135,21 @@ class PlacementTracker:
         # 10 cm, far below the separate toy collision cost. Units are impulses.
         miss = ((error - 0.02) / 0.08).clamp(0.0, 1.0).masked_fill(hit, 0.0)
         self.reward = -0.01 * miss.sum(dim=1)
+        if choice is not None:
+            # Freeze the actual pre-action proposal at first unloading. Preserve
+            # the existing oracle counters for comparison. No changing target in flight.
+            point, accepted = choice
+            self._choice = torch.where(first[..., None], point, self._choice)
+            self._accepted = torch.where(first, accepted, self._accepted)
+            actual = (feet[..., :2] - self._choice).norm(dim=-1)
+            self._choice_error = torch.where(impact, actual, self._choice_error)
+            selected = commanded & self._accepted
+            miss_m = torch.where(selected, self._choice_error, 0.0)
+            reached = selected & (miss_m <= 0.020001)
+            self.selected += torch.stack((selected, miss_m, reached), dim=-1).sum(1)
+            # Abstention falls back to the reference cost. Smooth tail beyond
+            # 10 cm to distinguish poor execution from a slightly late touchdown.
+            measured = torch.where(selected, miss_m, error)
+            excess = (measured - 0.02).clamp_min(0)
+            self.reward = -0.05 * (excess / (excess + 0.08)).sum(1)
         return self.reward

@@ -1,0 +1,77 @@
+"""One append-only experiment record per toy training launch or resume."""
+import hashlib
+import json
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+EXPERIMENT_ID = "T1-20261226-02"
+
+
+def _revision(root):
+    """Report only the source checkout, never a repo surrounding the output dir."""
+    def git(*args):
+        if not (root / ".git").exists():
+            return None
+        try:
+            result = subprocess.run(
+                ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+                cwd=root, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, errors="replace", timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout.strip()
+
+    status = git("status", "--porcelain", "--untracked-files=normal")
+    return {"commit": git("rev-parse", "--verify", "HEAD"),
+            "branch": git("symbolic-ref", "--quiet", "--short", "HEAD"),
+            "dirty": None if status is None else bool(status)}
+
+
+def _select(source, keys):
+    return {key: source[key] for key in keys.split() if key in source}
+
+
+def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None, resume=None):
+    """Log a planned segment (inclusive bounds), never claim it has completed."""
+    if "toy" not in cfg:
+        return None
+    toy, train = cfg["toy"], cfg["train"]
+    schedule = toy.get("curriculum", {})
+    staged = bool(schedule.get("staged", False))
+    stage = schedule.get("start_stage", "walk") if staged else "toys"
+    method = "pff15" if "pff" in cfg else cfg.get("placement", {}).get("method", baseline)
+    canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    row = {
+        "experiment_id": EXPERIMENT_ID if staged else "legacy",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "git": _revision(Path(__file__).resolve().parents[1]),
+        "method": method,
+        "config_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "settings_file": f"settings_{start:07d}.json",
+        "resume": start > 0 if resume is None else bool(resume),
+        "start_iteration": start + 1,
+        "end_iteration": start + iterations,
+        "iterations": iterations,
+        "seed": train["seed"],
+        "effective_seed": train["seed"] + start,
+        "scene": toy.get("scene", {}).get("name", "curriculum"),
+        "staged": staged,
+        "stage": getattr(curriculum, "stage_name", stage),
+        "level": getattr(curriculum, "level", schedule.get("start_level", 0) if stage == "toys" else None),
+        "toy_count": getattr(curriculum, "toy_count", None),
+        "train": _select(train, "device num_envs steps hidden lr epochs minibatches adaptive_kl initial_std"),
+        "ppo": _select(cfg.get("ppo", {}), "gamma lam clip value_clip entropy reconstruction symmetry "
+                       "max_grad_norm target_kl risk_field placement_weight"),
+        "isaac": _select(cfg.get("isaac", {}), "physics physics_hz layout_seed camera_name depth_mode"),
+        "camera": _select(cfg.get("camera", {}), "width height xyz pitch_deg fov_x fov_y min_depth max_depth"),
+        "phase": _select(cfg.get("phase", {}), "frequency_hz duty offsets hind_shift right_shift trim"),
+        "task": _select(cfg.get("task", {}), "pos_tol_m yaw_tol_rad hold_s"),
+    }
+    directory = Path(out)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "experiment.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+    return row

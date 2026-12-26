@@ -17,7 +17,9 @@ from ..run import (
 from ..terrain import SCENES
 from .launcher import launch
 from .toy_register import launch_toy
-from .toy_world import TOY_SCENES
+from .toy_world import BOOTSTRAP_SCENES, TOY_SCENES
+
+EVAL_SCENES = TOY_SCENES + BOOTSTRAP_SCENES
 
 
 def evaluation_ticks(cfg, iteration, mode):
@@ -44,7 +46,7 @@ def evaluate(
     dr_mode="full",
     **overrides,
 ):
-    if episodes < 1 or scene not in SCENES + TOY_SCENES:
+    if episodes < 1 or scene not in SCENES + EVAL_SCENES:
         raise ValueError("select a fixed scene and positive episode count")
     if output and Path(output).suffix.lower() != ".json":
         raise ValueError("expected a .json result file")
@@ -58,7 +60,7 @@ def evaluate(
         if dr_mode not in ("full", "checkpoint", "clean"):
             raise ValueError("Choose full, checkpoint or clean DR")
         cfg["isaac"]["evaluation_dr"] = dr_mode
-        if scene not in TOY_SCENES:
+        if scene not in EVAL_SCENES:
             raise ValueError("Use a toy scene such as toy_l0_4 or toy_l11_96")
         cfg["toy"]["scene"].update(name=scene, layout_seed=seed if layout_seed is None else layout_seed)
     else:
@@ -81,7 +83,9 @@ def evaluate(
             camera.total_steps = evaluation_ticks(cfg, iteration, dr_mode)
             cfg["isaac"]["evaluation_camera_ticks"] = camera.total_steps
         obs, _ = env.reset()
-        state = model.initial_state(episodes)[:2]
+        state = model.initial_state(episodes)
+        if "pff" not in cfg:
+            state = state[:2]
         initial = env.command_manager.get_command("goal").tolist()
         trace = getattr(env.command_manager.get_term("goal").state, "placement_trace", None)
         while len(rows) < episodes:
@@ -120,7 +124,7 @@ def evaluate(
     ):
         if key in results[0]:
             summary[key] = sum(r[key] for r in results) / episodes
-    if "placement" in cfg:
+    if "placement" in cfg or "pff" in cfg:
         from .placement_summary import aggregate
 
         summary.update(aggregate(results))
@@ -132,6 +136,7 @@ def evaluate(
             {
                 "iteration": iteration,
                 "placement": cfg.get("placement"),
+                "pff": cfg.get("pff"),
                 "seed": seed,
                 "scene": scene,
                 "isaac": cfg["isaac"],
@@ -158,7 +163,7 @@ def main(argv=None):
         help="Toy evaluation only. Full uses the final visual ramp and level-specific DR mix.",
     )
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--scene", choices=SCENES + TOY_SCENES, default="flat")
+    p.add_argument("--scene", choices=SCENES + EVAL_SCENES, default="flat")
     p.add_argument("--output", type=Path)
     add_phase_args(p)
     print(json.dumps(evaluate(**vars(p.parse_args(argv))), allow_nan=False, indent=2))

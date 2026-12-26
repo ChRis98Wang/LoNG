@@ -1,4 +1,4 @@
-"""Sampled placement telemetry, separated from the actor, labels and reward."""
+"""Latch pre-action proposals for reward on all lanes, trace a configurable subset."""
 
 import math
 
@@ -35,7 +35,9 @@ _CAP = 300
 
 
 class PlacementTrace:
-    def __init__(self, n, device):
+    def __init__(self, n, device, *, score_policy=False):
+        self.score_policy = score_policy
+        self.choice = None
         self.n = n
         self.proposal = None
         self.commanded = None
@@ -56,35 +58,45 @@ class PlacementTrace:
 
     @torch.no_grad()
     def propose(self, head, obs, raw):
-        n = self.n
+        n = len(raw) if self.score_policy else self.n
         offset, gate, index = head.select(raw[:n])
         if index is None:  # continuous direct output
             index = torch.full_like(gate, -1)
         nominal = head.grid(obs["proprio"][:n], obs["goal"][:n])[:, :, 12]
-        weight = swing_gate(obs["phase"][:n])
+        weight = (torch.ones_like(gate) if hasattr(head, "_pff_routes")
+                  else swing_gate(obs["phase"][:n]))
         self.proposal = (index, gate, weight, nominal, nominal + offset)
 
     @torch.no_grad()
     def command(self, root, origin, target):
         """Capture post-clamp, post-delay, post-bias PD targets before physics."""
-        self.commanded = None
+        self.commanded = self.choice = None
         if self.proposal is None:
             return
         index, gate, weight, nominal, candidate = self.proposal
         self.proposal = None
         q = target[: self.n]
-        quat = root[: self.n, 3:]
-        xy = (root[: self.n, :2] - origin[: self.n, :2])[:, None]
+        n = len(candidate)
+        quat = root[:n, 3:]
+        xy = (root[:n, :2] - origin[:n, :2])[:, None]
         x, y, z, w = quat.unbind(-1)
         yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
         c, s = yaw.cos(), yaw.sin()
         rotation = torch.stack((c, s, -s, c), dim=-1).reshape(-1, 2, 2)
+        proposed = xy + candidate @ rotation
+        if self.score_policy:
+            # Use simulated pose only to score the outcome, never to change an action.
+            self.choice = (proposed, gate > 0)
+        if not self.n:
+            return
+        batch = slice(0, self.n)
+        xy, quat, rotation = xy[batch], quat[batch], rotation[batch]
         fk = xy + rotate(quat[:, None, :].expand(-1, 4, -1), foot_centres(q))[..., :2]
         self.commanded = torch.cat(
             (
-                torch.stack((index, gate, weight), dim=-1),
-                xy + nominal @ rotation,
-                xy + candidate @ rotation,
+                torch.stack((index[batch], gate[batch], weight[batch]), dim=-1),
+                xy + nominal[batch] @ rotation,
+                proposed[batch],
                 q.reshape(-1, 4, 3),
                 fk,
             ),

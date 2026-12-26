@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 METHODS = ("probability", "clearance", "swing", "direct")
+AVAILABLE = METHODS + ("pff15",)
 
 
 def _devices(requested: str) -> list[str]:
@@ -48,7 +49,7 @@ def _command(args: argparse.Namespace, method: str) -> list[str]:
         "--num-envs",
         str(args.envs),
         "--steps",
-        str(args.steps),
+        str(args.steps if args.steps is not None else (32 if method == "pff15" else 64)),
         "--minibatches",
         str(args.minibatches),
         "--iterations",
@@ -143,9 +144,9 @@ def _run(args: argparse.Namespace, devices: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", default="0", help="Logical indices within CUDA_VISIBLE_DEVICES, e.g. 0,1")
-    parser.add_argument("--methods", nargs="+", default=METHODS, help="Subset of " + ",".join(METHODS))
+    parser.add_argument("--methods", nargs="+", default=METHODS, help="Subset of " + ",".join(AVAILABLE))
     parser.add_argument("--envs", type=int, default=128)
-    parser.add_argument("--steps", type=int, default=64)
+    parser.add_argument("--steps", type=int, help="Override every rollout length (PFF15 32, others 64)")
     parser.add_argument("--minibatches", type=int, default=4)
     parser.add_argument("--iterations", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=2026)
@@ -155,9 +156,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     args.out = args.out.resolve()
     args.methods = [name.strip() for group in args.methods for name in group.split(",")]
-    if len(set(args.methods)) != len(args.methods) or any(name not in METHODS for name in args.methods):
-        parser.error("--methods must be a unique subset of " + ",".join(METHODS))
-    if min(args.envs, args.steps, args.minibatches, args.iterations) < 1:
+    if len(set(args.methods)) != len(args.methods) or any(name not in AVAILABLE for name in args.methods):
+        parser.error("--methods must be a unique subset of " + ",".join(AVAILABLE))
+    if min(args.envs, 64 if args.steps is None else args.steps, args.minibatches, args.iterations) < 1:
         parser.error("Environment, step, minibatch and iteration counts must be positive")
     try:
         devices = _devices(args.gpus)

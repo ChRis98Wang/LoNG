@@ -12,6 +12,7 @@ from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
 from ..camera import validate_mount
 from ..env import rotate
+from ..staged import distance_gate, nonfoot_failure, staged
 from ..foothold import HeightIndex, ToySignals
 from ..frames import HeadToF
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
@@ -64,13 +65,15 @@ class T1State:
         settings = cfg.settings
         self.scene = env.scene
         validate_mount(self.scene.env_prim_paths[0], settings["camera"])
+        self.staged = staged(settings)
         self.experimental = "toy_special" in settings or "toy" in settings
         self.risk = "toy" in settings
+        self.pff = "pff" in settings
         self.placement = None
         self.placement_trace = None
         self.hazard_target = self.risk and settings["ppo"].get("risk_field", 0.25) > 0
         offsets, boxes = self.courses(settings)
-        if "placement" in settings:
+        if "placement" in settings or self.pff:
             import os
 
             from ...placement import Lattice
@@ -79,11 +82,17 @@ class T1State:
             from ..placement_tracking import PlacementTracker
 
             self.lattice = Lattice().to(self.device)
-            self.labeler = PlacementLabels(boxes, self.device, settings["placement"]["method"])
+            if self.pff:
+                from ..pff_labels import PFFLabels
+
+                self.labeler = PFFLabels(boxes, self.device, PhaseConfig(**settings["phase"]))
+                self.has_toys = (boxes[..., 4] > 0).any(1).to(self.device)
+            else:
+                self.labeler = PlacementLabels(boxes, self.device, settings["placement"]["method"])
             self.placement = PlacementTracker(self.num_envs, self.device)
             trace_n = min(self.num_envs, int(os.getenv("LONG_TRACE_ENVS", "2")))
-            if trace_n > 0:
-                self.placement_trace = PlacementTrace(trace_n, self.device)
+            if trace_n > 0 or self.staged:
+                self.placement_trace = PlacementTrace(max(0, trace_n), self.device, score_policy=self.staged)
         self.offsets = offsets.to(self.device)
         self._courses = boxes.to(self.device)
         self._robot = self.scene["robot"]
@@ -101,6 +110,7 @@ class T1State:
         sensors = self._contact_sensor.sensor_names
         if "BASELINK" not in sensors or len(self._robot.joint_names) != 14:
             raise RuntimeError(f"Unexpected T1 articulation or contact sensor names {sensors}")
+        self.base_link = sensors.index("BASELINK")
         others = [i for i, name in enumerate(sensors) if name not in FEET]
         self.legs, self.wheels, self.feet, self.soles, self.others = (
             torch.tensor(ids, device=device, dtype=torch.long) for ids in (legs, wheels, feet, soles, others)
@@ -206,7 +216,8 @@ class T1State:
         self.tilt = 1.0 + gravity[:, 2]
         self.outside = (pos[:, 0].abs() > 6.0) | (pos[:, 1].abs() > 4.0)
         vel = data.root_link_vel_w.torch
-        self.speed = vel[:, :2].norm(dim=-1)
+        self.planar_velocity = vel[:, :2]
+        self.speed = self.planar_velocity.norm(dim=-1)
         self.angular = rotate(quat, vel[:, 3:], inverse=True)
         linear = rotate(quat, vel[:, :3], inverse=True)
 
@@ -252,7 +263,11 @@ class T1State:
             if self.dr is not None and (advance or reset_ids is not None):
                 sensors = self.dr.read(sensors, ids)
                 command = command + self.dr.goal_bias
+            if self.pff:
+                before = self.odom.snapshot()
             noisy, actor_goal, body, camera = self.odom.measure(sensors, clock.stance, command, ids)
+            if self.pff:
+                extra["estimated_step"] = self.odom.increment(before)
         elif self.corrupt:
             noisy = clean.clone()
             noisy[:, :35] += (
@@ -289,8 +304,25 @@ class T1State:
         )
         if self.placement is not None:
             candidates = self.lattice(noisy, actor_goal)
-            labels = self.labeler(self.levels, pos, yaw, feet, candidates)
-            extra["placement_labels"] = labels
+            if self.staged and self.curriculum.stage_name != "toys":
+                # Analytic empty-plane labels skip the landing, swing and
+                # support-path gathers. No sync/readback on the control path.
+                channels = 2 if self.labeler.ceilings is None else 3
+                labels = candidates.new_zeros((*candidates.shape[:-1], channels))
+                labels[..., 1] = 0.08
+                if self.pff:
+                    extra["pff_labels"] = candidates.new_zeros((self.num_envs, 250))
+                    extra["pff_valid"] = candidates.new_zeros((self.num_envs, 1))
+                else:
+                    extra["placement_labels"] = labels
+            elif self.pff:
+                labels, extra["pff_labels"] = self.labeler.both(
+                    self.levels, pos, yaw, feet, candidates, noisy[:, :2]
+                )
+                extra["pff_valid"] = self.has_toys[self.levels, None].float()
+            else:
+                labels = self.labeler(self.levels, pos, yaw, feet, candidates)
+                extra["placement_labels"] = labels
             index, self.placement_valid = self.lattice.reference_index(labels)
             # Store lane XY before the body moves. No label enters the actor.
             ref = candidates.gather(2, index[..., None, None].expand(-1, -1, 1, 2)).squeeze(2)
@@ -326,20 +358,30 @@ class T1State:
         if self.toy_audit is not None:
             actor_goal = self._obs["goal"]
             previous_hold = self.hold
+        if self.staged:
+            self.previous_distance, self.prior_hold = self.distance, self.hold
         self._obs = self._observe()
         self.phase = self.clock.step(self.moving, None if self.experimental else self.force > 5)
         self._obs["phase"] = self.phase.features
         self.near = self.distance <= self.task["pos_tol_m"]
-        self.failed = self.bad | (self.tilt > 0.5) | (self.height < 0.21) | self.outside
+        self.failed = (self.tilt > 0.5) | (self.height < 0.21) | self.outside
+        if not self.staged:
+            self.failed |= self.bad
         if self.experimental:
             mask = torch.ones_like(self.near) if self.risk else self.levels == self.scenes.index("toy")
-            self.near &= ~mask | (self.pos[:, 0] >= 3.12)
+            self.near &= ~mask | distance_gate(self.pos[:, 0], self.goals[:, 0], toy=self.toy_audit is not None)
             self.failed |= mask & (self.pos[:, 1].abs() > 0.55)
             contact = self._contact_sensor.data
             # The only external shapes in a toy lane are the floor and the toys.
             net = contact.net_normal_forces_w_history.torch
             floor = contact.normal_force_matrix_w_history.torch.sum(3)
             residual = net - floor
+            if self.staged:
+                self.bad = nonfoot_failure(
+                    floor, residual, self.others, self.base_link,
+                    self.signals.cfg.get("light_touch_max_peak_n", 60.0),
+                )
+                self.failed |= self.bad
             impact = residual.norm(dim=-1)
             load = impact.amax((1, 2))
             if self.placement is not None:
@@ -347,6 +389,7 @@ class T1State:
                     self.foot_pos, self.force, self.placement_target, self.placement_valid,
                     impact[:, :, self.soles].amax(1), self.moving,
                     trace=self.placement_trace, ticks=self.episode_length_buf,
+                    choice=self.placement_trace.choice if self.placement_trace is not None else None,
                 )
             if self.signals.cfg.get("terminate_on_toy_contact", False):
                 self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])

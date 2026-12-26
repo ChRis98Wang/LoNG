@@ -1,5 +1,8 @@
 # LoNG · QYRO T1 四足自主导航
 
+> **T1-20261226-02 · 分阶段训练**  
+> 四种落足头与 PFF15 共用训练入口，PFF15 需显式指定 `--foothold-method pff15`。新训练从空场开始，旧检查点按原课程续训。请优先使用 [七路启动与验证](docs/StagedTraining.md) 和 [实验记录](docs/ExperimentLog.md)。下文历史参数仅用于复现旧版。
+
 ## 玩具间精准落足 · 四种方案
 
 [训练命令、技术方案、2 cm 落足指标和留出地图评估](docs/TOY_PLACEMENT.md)

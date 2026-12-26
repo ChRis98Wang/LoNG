@@ -82,7 +82,7 @@ def check_goal(r):
         d = math.dist(goal, (v["base_x_m"], v["base_y_m"]))
         if abs(d - v["distance_m"]) > 1e-5:
             return False
-        if key != "closest" and (v["base_x_m"] < 3.12 - 1e-6 or d > r["position_tolerance_m"] + 1e-6):
+        if key != "closest" and (v["base_x_m"] < goal[0] - 0.15 - 1e-6 or d > r["position_tolerance_m"] + 1e-6):
             return False
         if key == "first_capture" and abs(v["heading_rad"]) > r["yaw_tolerance_rad"] + 1e-6:
             return False

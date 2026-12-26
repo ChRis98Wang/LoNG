@@ -96,7 +96,7 @@ def _exact_kl(old_mean, old_std, out):
 
 
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
-           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None):
+           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None, geometry_weight=1.0):
     """Use whole environments as minibatch units, never shuffled time steps."""
     if cfg.epochs < 1 or cfg.minibatches < 1:
         raise ValueError("epochs and minibatches must be positive")
@@ -105,13 +105,16 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
     risk = getattr(m, "risk_field", None)
     if risk is not None and risk.enabled != (cfg.risk_field > 0):
         raise ValueError("Set the same risk weight in make_model and PPO before collecting rollout actions")
+    pff = hasattr(m, "_seq_pff_logits")
+    if pff and (cfg.risk_field or not {"pff_labels", "pff_valid", "pff_routes"} <= obs.keys()):
+        raise ValueError("PFF requires recorded memory routes, masked labels and no legacy risk field")
     placement = getattr(m, "placement", None)
     if placement is not None and (cfg.risk_field != 0 or "placement_labels" not in obs):
         raise ValueError("Placement requires its training labels and the old risk field disabled")
     adv, returns = gae(rewards, values, next_values, terminated, truncated, cfg)
     done = terminated | truncated
     n = actions.size(1)
-    groups = {key: [] for key in ("actor", "decoder", "risk_field", "placement", "stability", "navigation")}
+    groups = {key: [] for key in ("actor", "decoder", "risk_field", "field", "placement", "stability", "navigation")}
     for name, p in m.named_parameters():
         prefix = name.split(".", 1)[0]
         groups[prefix if prefix in groups else "actor"].append(p)
@@ -159,6 +162,8 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 # No backward pass will release the saved activations of rejected batches.
                 if placement is not None:
                     m._seq_placement = None
+                if pff:
+                    m._seq_pff_logits = None
                 if risk is not None:
                     m._seq_risk_logits = None
                 break
@@ -181,12 +186,19 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 rf_brier = rec.new_zeros(())
             loss = (policy.sum() + value.sum() - cfg.entropy * entropy
                     + cfg.reconstruction * rec + cfg.symmetry * sym
-                    + cfg.risk_field * rf_loss)
+                    + geometry_weight * cfg.risk_field * rf_loss)
 
             if placement is not None:
                 aux, diagnostics = placement.auxiliary_loss(m._seq_placement, batch["placement_labels"])
-                loss = loss + cfg.placement_weight * aux
+                loss = loss + geometry_weight * cfg.placement_weight * aux
                 diagnostics["placement_loss"] = aux.detach()
+            if pff:
+                from .isaac.pff_labels import field_loss
+
+                aux, diagnostics = field_loss(m._seq_pff_logits, batch["pff_labels"],
+                                              batch["pff_valid"][..., 0])
+                loss = loss + geometry_weight * cfg.placement_weight * aux
+                diagnostics["pff_loss"] = aux.detach()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             risk_grads = [p.grad.detach() for p in groups["risk_field"] if p.grad is not None]
@@ -199,6 +211,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             if placement is not None:
                 diagnostics["placement_head_grad"] = placement.predict.weight.grad.detach().norm()
                 diagnostics["placement_action_grad"] = placement.adjust.grad.detach().norm()
+            if pff:
+                diagnostics["pff_grad"] = m.field.weight.grad.detach().norm()
+                m._seq_pff_logits = None
             for params in groups.values():
                 if params:
                     torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
@@ -242,4 +257,15 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 metrics[key] /= metrics[coverage]
             else:
                 metrics.pop(key, None)
+    if pff:
+        # Report geometry quality on valid toy samples, never on empty-lane placeholders.
+        weights = pooled.new_tensor(counts)
+        valid = pooled[:, len(keys) + list(diagnostics).index("pff_valid_fraction")] * weights
+        metrics["pff_valid_fraction"] = (valid.sum() / weights.sum()).item()
+        for i, key in enumerate(diagnostics):
+            if key.endswith(("_brier", "_target_mean", "_pred_mean")):
+                if metrics["pff_valid_fraction"]:
+                    metrics[key] = ((pooled[:, len(keys) + i] * valid).sum() / valid.sum()).item()
+                else:
+                    metrics.pop(key)
     return metrics
