@@ -63,7 +63,10 @@ def setup(device, threads, seed):
 
 def make_model(cfg, device):
     train = cfg["train"]
-    return LoNG(hidden=train["hidden"], initial_std=train["initial_std"]).to(device)
+    model = LoNG(hidden=train["hidden"], initial_std=train["initial_std"],use_risk_field="toy" in cfg)
+    if model.risk_field is not None:
+        model.risk_field.frequency_hz = cfg["phase"]["frequency_hz"]
+    return model.to(device)
 
 
 def on_device(obs, device):

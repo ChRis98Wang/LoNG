@@ -29,11 +29,16 @@ def load_settings(path: Path) -> dict[str, Any]:
     return yaml.safe_load(text) or {}
 
 
-def build_long_cfg_from_toy_yaml(toy_cfg: dict[str, Any], base_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_long_cfg_from_toy_yaml(
+    toy_cfg: dict[str, Any], base_cfg: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Merge toy_isaac.yaml onto LoNG's native configs/t1.toml and enforce Newton MJWarp."""
     cfg = load_config(None) if base_cfg is None else base_cfg
     cfg["backend"] = "isaaclab"
     cfg["toy"] = toy_cfg
+    if toy_cfg["task"]["mode"] != "fan_oneway":
+        raise ValueError("This branch supports one-way traversal")
+    cfg["task"]["pos_tol_m"] = 0.14
 
     train_src = toy_cfg.get("train", {})
     train_dst = cfg.setdefault("train", {})
@@ -103,10 +108,13 @@ def build_ppo_config(cfg: dict[str, Any]) -> PPOConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Train LoNG-Toy-T1-v0 on Newton MJWarp with wired 2D Risk Field")
+    parser = argparse.ArgumentParser(
+        description="Train LoNG-Toy-T1-v0 on Newton MJWarp with wired 2D Risk Field"
+    )
     parser.add_argument("--config", type=Path, default=Path("configs/toy_isaac.yaml"))
     parser.add_argument("--out", type=Path, default=Path("runs/long_risk_gpu2"))
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--scene", type=str)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--steps", type=int, default=None)
@@ -116,18 +124,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--minibatches", type=int, default=None)
     parser.add_argument("--risk-weight", type=float, default=None)
+    parser.add_argument("--layout-seed", type=int)
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
 
+    latest = args.out / "latest.pt"
+    if latest.exists() and (args.resume is None or latest.resolve() != args.resume.resolve()):
+        raise FileExistsError(f"Refusing to overwrite {latest}. Choose --resume or a new --out.")
     ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
     if ckpt is not None:
         cfg = ckpt["config"]
+        if cfg.get("actor_schema") != "t1-odo-z-v1":
+            raise ValueError("Legacy ground-truth inputs are incompatible. Train this task from scratch.")
     else:
         raw_settings = load_settings(args.config)
         cfg = build_long_cfg_from_toy_yaml(raw_settings)
     cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"
 
+    cfg["actor_schema"] = "t1-odo-z-v1"
+    cfg["camera"]["max_depth"] = 6.0
+    cfg["task"]["pos_tol_m"] = min(0.14, cfg["task"]["pos_tol_m"])
     train = cfg["train"]
+    if args.scene:
+        cfg["toy"]["scene"]["name"] = args.scene
     if args.seed is not None:
         train["seed"] = args.seed
     if args.num_envs is not None:
@@ -146,6 +165,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         train["minibatches"] = args.minibatches
     if args.risk_weight is not None:
         cfg["ppo"]["risk_field"] = float(args.risk_weight)
+    if args.layout_seed is not None:
+        cfg["isaac"]["layout_seed"] = args.layout_seed
+        if "toy" in cfg:
+            cfg["toy"]["scene"]["layout_seed"] = args.layout_seed
     if args.smoke:
         train["num_envs"] = min(int(train.get("num_envs", 16)), 16)
         train["steps"] = min(int(train.get("steps", 16)), 16)
@@ -160,7 +183,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     model = make_model(cfg, device)
     optimizer = torch.optim.Adam(model.parameters(), lr=float(train["lr"]))
     if ckpt is not None:
-        model.load_state_dict(ckpt["model"], strict=False)
+        model.load_state_dict(ckpt["model"], strict=True)
         optimizer.load_state_dict(ckpt["optimizer"])
         for group in optimizer.param_groups:
             group["lr"] = float(train["lr"])

@@ -185,7 +185,7 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
         render_interval=decimation,
         physics=newton_physics(True),
     )
-    scene: T1SceneCfg = T1SceneCfg(num_envs=128, env_spacing=104.0, replicate_physics=True)
+    scene: T1SceneCfg = T1SceneCfg(num_envs=128, env_spacing=104.0)
     settings: dict = field(default_factory=load_config)
 
     def __post_init__(self):
@@ -212,7 +212,14 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
         self.scene.lazy_sensor_update = True
         self.scene.tof_main = attach(self.settings["camera"], depth_mode=lab["depth_mode"])
         self.scene.robot = t1_robot_cfg(r["kp"], r["kd"])
-        self.scene.configure_course(task["scene"], lab["layout_seed"])
+        if "toy" not in self.settings:
+            self.scene.configure_course(task["scene"], lab["layout_seed"])
+        if "toy" in self.settings or "toy_special" in self.settings:
+            self.scene.contact_sensor.history_length = self.decimation
+            self.scene.contact_sensor.filter_shape_prim_expr = ["{ENV_REGEX_NS}/Floor.*"]
+            self.observations.critic.clean_grid = ObsTerm(func=mdp.snapshot, params={"key": "clean_grid"})
+            if "toy" in self.settings:
+                self.observations.critic.hazard = ObsTerm(func=mdp.snapshot, params={"key": "hazard"})
 
 
 def make_env_cfg(settings: dict, seed: int) -> T1EnvCfg:
@@ -221,5 +228,5 @@ def make_env_cfg(settings: dict, seed: int) -> T1EnvCfg:
         settings=settings,
         seed=seed,
         sim=sim_utils.SimulationCfg(device=train["device"]),
-        scene=T1SceneCfg(num_envs=train["num_envs"], env_spacing=24.0, replicate_physics=True),
+        scene=T1SceneCfg(num_envs=train["num_envs"], env_spacing=24.0),
     )

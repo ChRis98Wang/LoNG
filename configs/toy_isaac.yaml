@@ -1,5 +1,5 @@
 # LoNG-Toy-T1-v0 configuration
-# Aligns ChRis98Wang/LoNG (Isaac Lab 3.0 ManagerBasedRLEnv + Horizon-Split PPO)
+# Aligns ChRis98Wang/LoNG (Isaac Lab 3.1 ManagerBasedRLEnv + Horizon-Split PPO)
 # with ChRis98Wang/forget-me-not (deploy physical DR, V25 visual DR, progressive DR & 12-level toy course).
 
 task:
@@ -42,7 +42,7 @@ curriculum:
 
 domain_randomization:
   progressive_dr: true
-  vision_seed_mode: "layout"     # (layout_seed << 32) + env_id
+  vision_seed_mode: "episode"
   physical:
     profile: "deploy"
     weak_scale: 0.20
@@ -101,6 +101,7 @@ domain_randomization:
       delay_ms: [40, 60, 80, 100, 120]
 
 reward:
+  progress_per_m: 1.0
   collision_force_threshold_n: 0.5
   collision_debounce_s: 0.020
   light_touch_max_events: 2
@@ -126,7 +127,7 @@ ppo:
   gamma_nav: 0.997
   lam_nav: 0.97
   epochs: 5
-  minibatches: 4
+  minibatches: 16
   clip: 0.2
   value_clip: 0.5
   entropy: 0.015
@@ -138,5 +139,6 @@ ppo:
 train:
   device: "cuda:0"
   num_envs: 1024
+  iterations: 2000
   rollout_steps: 64
   seed: 2026

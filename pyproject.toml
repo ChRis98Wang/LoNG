@@ -7,12 +7,12 @@ name = "long-t1"
 version = "0.1.0"
 description = "Quadruped T1 fixed-ToF navigation using recurrent horizon-split PPO"
 requires-python = ">=3.11"
-dependencies = ["torch>=2.4", "numpy>=1.26,<3", "mujoco>=3.12,<5"]
+dependencies = ["torch>=2.4", "numpy>=1.26,<3", "mujoco-core>=4.1,<5"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
 plot = ["matplotlib>=3.7"]
-lab = ["isaaclab==3.0.0", "trimesh>=4", "mujoco~=3.12.0", "mujoco-warp~=3.12.0"]
+lab = ["isaaclab==3.1.0", "trimesh>=4", "newton==1.9.0", "mujoco-core~=4.1.0", "mujoco-warp~=4.1.0", "pyyaml>=6"]
 
 [tool.setuptools]
 packages = ["long_t1", "long_t1.assets", "long_t1.isaac", "long_t1.isaac.mdp", "long_t1.configs"]
@@ -21,7 +21,7 @@ packages = ["long_t1", "long_t1.assets", "long_t1.isaac", "long_t1.isaac.mdp", "
 "long_t1.configs" = "configs"
 
 [tool.setuptools.package-data]
-"long_t1.configs" = ["t1.toml"]
+"long_t1.configs" = ["*.toml", "*.yaml"]
 long_t1 = ["assets/*.xml", "assets/*.usda", "assets/*.md"]
 
 [tool.pytest.ini_options]

@@ -122,7 +122,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             risk_logits = getattr(m, "_seq_risk_logits", None)
             if cfg.risk_field > 0.0 and risk_logits is not None:
                 rf_loss, rf_brier = risk_field_loss(
-                    risk_logits, batch["terrain"], edge_threshold_m=cfg.risk_edge_threshold_m
+                    risk_logits, batch["hazard"], edge_threshold_m=cfg.risk_edge_threshold_m
                 )
             else:
                 rf_loss = rec.new_zeros(())

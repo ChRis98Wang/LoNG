@@ -148,32 +148,38 @@ class RiskFieldHead(nn.Module):
 
     def __init__(self, hidden: int, channels: int, residual_scale: float = 0.15):
         super().__init__()
+        self.frequency_hz = 1.65
         self.residual_scale = float(residual_scale)
         self.memory = nn.Linear(hidden, 27 * 20)
         self.shallow = nn.Conv2d(channels, 1, 1)
         self.residual = nn.Linear(12, 12)
         nn.init.zeros_(self.residual.weight)
         nn.init.zeros_(self.residual.bias)
-        self.register_buffer(
-            "nominal_grid_uv",
-            torch.tensor(
-                [
-                    [0.533, 0.481],
-                    [-0.533, 0.481],
-                    [0.533, -0.704],
-                    [-0.533, -0.704],
-                ],
-                dtype=torch.float32,
-            ),
-            persistent=False,
-        )
+        from .isaac.world import specification
+        self.register_buffer("home",torch.tensor(specification()[1]),persistent=False)
+
+    def foot_grid(self,proprio,phase):
+        """Estimate near-term foot locations, with no simulator contact or future pose."""
+        from .odometry import foot_centres, rotation
+        up = -F.normalize(proprio[:,6:9],dim=-1)
+        tilt = torch.stack((torch.atan2(up[:,1],up[:,2]),-up[:,0].clamp(-1,1).asin(),up[:,0]*0),1)
+        rot = rotation(tilt)
+        feet = foot_centres(proprio[:,9:21]+self.home) @ rot.transpose(1,2)
+        sine,cosine = phase.reshape(-1,4,2).unbind(-1)
+        cycle = (torch.atan2(sine,cosine)/(2*torch.pi)).remainder(1.)
+        # Only extrapolate the last fraction of swing, for at most 120 ms.
+        lead = ((1-cycle)/self.frequency_hz).clamp_max(.12)*(cycle>.60)
+        velocity = (proprio[:,:3].unsqueeze(1) @ rot.transpose(1,2))
+        x,y = (feet[:,:,:2]+velocity[:,:,:2]*lead[:,:,None]).unbind(-1)
+        # 27x20 crop of the 5 cm grid. grid_sample takes column before row.
+        return torch.stack(((y*20+9.5)/9.5-1,(x*20+7.5)/13-1),-1).unsqueeze(2)
 
     def predict_logits(self, y: Tensor, mid: Tensor) -> Tensor:
         skip = F.interpolate(self.shallow(mid), (40, 30), mode="bilinear", align_corners=False)
         skip = skip[:, 0, :27, 5:25].unflatten(0, y.shape[:2])
         return self.memory(y).unflatten(-1, (27, 20)) + skip
 
-    def forward(self, y: Tensor, mid: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, y: Tensor, mid: Tensor, proprio: Tensor, phase: Tensor) -> tuple[Tensor, Tensor]:
         logits = self.predict_logits(y, mid)
         t_dim, b_dim = logits.shape[:2]
         n_flat = t_dim * b_dim
@@ -181,7 +187,7 @@ class RiskFieldHead(nn.Module):
         p_front = F.max_pool2d(prob, kernel_size=(3, 3), stride=1, padding=(1, 1))
         p_rear = F.max_pool2d(prob, kernel_size=(5, 3), stride=1, padding=(2, 1))
 
-        inv_2res = 1.0 / (2.0 * 0.03)
+        inv_2res = 1.0 / (2.0 * 0.05)
         gx_f = (F.pad(p_front, (0, 0, 0, 1), mode="replicate")[..., 1:, :]
                 - F.pad(p_front, (0, 0, 1, 0), mode="replicate")[..., :-1, :]) * inv_2res
         gy_f = (F.pad(p_front, (0, 1, 0, 0), mode="replicate")[..., :, 1:]
@@ -191,8 +197,7 @@ class RiskFieldHead(nn.Module):
         gy_r = (F.pad(p_rear, (0, 1, 0, 0), mode="replicate")[..., :, 1:]
                 - F.pad(p_rear, (1, 0, 0, 0), mode="replicate")[..., :, :-1]) * inv_2res
 
-        grid = self.nominal_grid_uv.to(device=prob.device, dtype=prob.dtype)
-        grid = grid.unsqueeze(0).expand(n_flat, 4, 2).unsqueeze(2)
+        grid = self.foot_grid(proprio,phase)
         stack_f = torch.cat((p_front, gx_f, gy_f), dim=1)
         stack_r = torch.cat((p_rear, gx_r, gy_r), dim=1)
         samp_f = F.grid_sample(
@@ -202,7 +207,7 @@ class RiskFieldHead(nn.Module):
             stack_r, grid[:, 2:], mode="bilinear", padding_mode="border", align_corners=True
         ).squeeze(-1).transpose(1, 2)
         feat12 = torch.cat((samp_f, samp_r), dim=1).reshape(t_dim, b_dim, 12)
-        delta_action = self.residual_scale * self.residual(feat12)
+        delta_action = self.residual_scale * self.residual(feat12.clamp(-2,2)).tanh()
         return logits, delta_action
 
 
@@ -217,7 +222,7 @@ class LoNG(nn.Module):
     """State layout: actor, mirrored actor, stability and navigation (h,c pairs)."""
 
     def __init__(self, hidden: int = 512, initial_std: float = 1.0,
-                 use_risk_field: bool = True, risk_residual_scale: float = 0.15):
+                 use_risk_field: bool = False, risk_residual_scale: float = 0.15):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
@@ -240,14 +245,16 @@ class LoNG(nn.Module):
     def initial_state(self, num_envs: int):
         return self.log_std.new_zeros((8, num_envs, self.hidden))
 
-    def _actor(self, obs, state, done):
+    def _actor(self, obs, state, done, *, memory_only=False):
         emb, mid = self.encoder(obs["grid"])
         seq = torch.cat((obs["proprio"], obs["goal"], obs["phase"], obs["timing"], emb), -1)
         y, state = unroll(self.cell, seq.unflatten(0, done.shape), state, done)
+        if memory_only:
+            return state
         mean = self.policy_head(y)
         risk_logits = None
         if self.risk_field is not None:
-            risk_logits, delta_action = self.risk_field(y, mid)
+            risk_logits, delta_action = self.risk_field(y, mid, obs["proprio"], obs["phase"])
             mean = mean + delta_action
         return mean, state, y, mid, risk_logits
 
@@ -274,7 +281,7 @@ class LoNG(nn.Module):
         """Collect one transition. Caller masks state on reset after bootstrapping."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
         mean, policy_state, _, _, _ = self._actor(obs, state[:2], done)
-        _, mirror_state, _, _, _ = self._actor(mirror_obs(obs), state[2:4], done)
+        mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
         values, critic_state = self._critics(obs, state, done)
         return self._output(mean[0], values[0], torch.cat((policy_state, mirror_state, critic_state)))
 

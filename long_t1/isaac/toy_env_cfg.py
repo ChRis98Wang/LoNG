@@ -9,7 +9,6 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.utils import configclass
 
 from . import mdp
-from .mdp import toy_curriculums, toy_rewards
 from .mdp.toy_state import T1ToyState
 from .t1_env_cfg import T1EnvCfg, T1SceneCfg, newton_physics, static_box
 from .toy_camera import toy_ray_mesh_cfg
@@ -49,8 +48,8 @@ class ToyEventsCfg:
 
 @configclass
 class ToyRewardsCfg:
-    stability = RewTerm(func=toy_rewards.toy_stability, weight=1.0)
-    navigation = RewTerm(func=toy_rewards.toy_navigation, weight=1.0)
+    stability = RewTerm(func=mdp.stability, weight=1.0)
+    navigation = RewTerm(func=mdp.navigation, weight=1.0)
 
 
 @configclass
@@ -62,12 +61,12 @@ class ToyTerminationsCfg:
 
 @configclass
 class ToyCurriculumCfg:
-    terrain_level = CurrTerm(func=toy_curriculums.toy_terrain_level)
+    terrain_level = CurrTerm(func=mdp.terrain_level)
 
 
 @configclass
 class T1ToyEnvCfg(T1EnvCfg):
-    scene: T1ToySceneCfg = T1ToySceneCfg(num_envs=128, env_spacing=200.0, replicate_physics=True)
+    scene: T1ToySceneCfg = T1ToySceneCfg(num_envs=128, env_spacing=200.0)
     events: ToyEventsCfg = ToyEventsCfg()
     rewards: ToyRewardsCfg = ToyRewardsCfg()
     terminations: ToyTerminationsCfg = ToyTerminationsCfg()
@@ -80,14 +79,20 @@ class T1ToyEnvCfg(T1EnvCfg):
     progressive_dr: bool = True
     terminate_on_toy_contact: bool = False
     route_guard_enabled: bool = True
-    grid_resolution_m: float = 0.03
-    grid_x_bounds_m: tuple[float, float] = (-0.36, 0.84)
-    grid_y_bounds_m: tuple[float, float] = (-0.45, 0.45)
+    grid_resolution_m: float = 0.05
+    grid_x_bounds_m: tuple[float, float] = (-0.40, 1.60)
+    grid_y_bounds_m: tuple[float, float] = (-0.75, 0.75)
     decoder_edge_threshold_m: float = 0.015
     decoder_hazard_threshold_m: float = 0.030
     state_cls: type = T1ToyState
 
     def __post_init__(self) -> None:
+        if (self.grid_resolution_m, self.grid_x_bounds_m, self.grid_y_bounds_m) != (
+            0.05,
+            (-0.4, 1.6),
+            (-0.75, 0.75),
+        ):
+            raise ValueError("ToF, critic and foot coordinates require the same 5 cm grid")
         super().__post_init__()
         lab = self.settings.get("isaac", {})
         physics = str(lab.get("physics", "newton_mjwarp"))
@@ -96,7 +101,9 @@ class T1ToyEnvCfg(T1EnvCfg):
             njmax = int(self.settings.get("toy", {}).get("scene", {}).get("njmax", 400))
             newton.solver_cfg.njmax = max(njmax, 400)
             self.sim.physics = newton
-        toy_scene = self.scene_name or str(self.settings.get("toy", {}).get("scene", {}).get("name", "curriculum"))
+        toy_scene = self.scene_name or str(
+            self.settings.get("toy", {}).get("scene", {}).get("name", "curriculum")
+        )
         toy_seed = int(self.layout_seed)
         self.episode_length_s = (
             max(TOY_BUDGET_S.values()) if toy_scene == "curriculum" else TOY_BUDGET_S[toy_scene]

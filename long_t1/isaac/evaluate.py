@@ -16,6 +16,8 @@ from ..run import (
 )
 from ..terrain import SCENES
 from .launcher import launch
+from .toy_world import TOY_SCENES
+from .toy_register import launch_toy
 
 
 @torch.no_grad()
@@ -30,7 +32,7 @@ def evaluate(
     layout_seed=None,
     **overrides,
 ):
-    if episodes < 1 or scene not in SCENES:
+    if episodes < 1 or scene not in SCENES + TOY_SCENES:
         raise ValueError("select a fixed scene and positive episode count")
     if output and Path(output).suffix.lower() != ".json":
         raise ValueError("expected a .json result file")
@@ -40,14 +42,20 @@ def evaluate(
     if cfg.get("backend") != "isaaclab":
         raise ValueError("expected an Isaac Lab checkpoint")
     cfg["train"].update(device=device, num_envs=episodes)
-    cfg["task"]["scene"] = scene
+    if "toy" in cfg:
+        if scene not in TOY_SCENES:
+            raise ValueError("Use a toy scene such as toy_l0_4 or toy_l11_96")
+        cfg["toy"]["scene"].update(name=scene, layout_seed=seed if layout_seed is None else layout_seed)
+    else:
+        cfg["task"]["scene"] = scene
     cfg["isaac"].update(layout_seed=seed if layout_seed is None else layout_seed, warmup=False)
     phase_overrides(cfg, overrides)
     setup(device, 1, seed)
     model = make_model(cfg, device).eval()
     model.load_state_dict(data["model"])
     rows = {}
-    with launch(cfg, seed) as env:
+    launcher = launch_toy if "toy" in cfg else launch
+    with launcher(cfg, seed) as env:
         obs, _ = env.reset()
         state = model.initial_state(episodes)[:2]
         initial = env.command_manager.get_command("goal").tolist()
@@ -76,6 +84,9 @@ def evaluate(
         ("mean_peak_sampled_n", "peak_sampled_n"),
     ]:
         summary[metric] = sum(r[field] for r in results) / episodes
+    for key in ("toy_events", "toy_peak_n", "reached", "light_touch_ok", "zero_collision", "odom_error_m"):
+        if key in results[0]:
+            summary[key] = sum(r[key] for r in results) / episodes
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -103,7 +114,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--scene", choices=SCENES, default="flat")
+    p.add_argument("--scene", choices=SCENES + TOY_SCENES, default="flat")
     p.add_argument("--output", type=Path)
     add_phase_args(p)
     print(json.dumps(evaluate(**vars(p.parse_args(argv))), allow_nan=False, indent=2))

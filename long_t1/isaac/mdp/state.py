@@ -9,6 +9,10 @@ from isaaclab.utils.math import matrix_from_quat
 from ...phase import PhaseClock, PhaseConfig
 from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
+from ...odometry import LegOdometry, rotation
+from ..foothold import HeightIndex, ToySignals
+from ..frames import HeadToF
+from ..task import sample_goals
 from ..camera import validate_mount
 from ..env import rotate
 from ..task import DT, goal_features, ground_clearance, terrain_targets
@@ -30,6 +34,30 @@ def indices(env, env_ids) -> torch.Tensor:
 class T1State:
     """Cache a single physical transition for all observation, reward and termination queries."""
 
+    scenes = SCENES
+
+    def courses(self, settings):
+        self.scene_name = settings["task"]["scene"]
+        t = settings["task"]
+        self.curriculum = Curriculum(t["window"], t["promote"], t["demote"])
+        self.budgets = torch.tensor([round(BUDGET_S[k] / DT) for k in self.scenes], device=self.device)
+        return courses(self.scene_name, settings["isaac"]["layout_seed"])[:2]
+
+    def sample(self, ids):
+        levels = self.levels[ids]
+        goals = sample_goals(levels, generator=self.rng, warmup=self.warmup)
+        if "toy" in self.scenes:
+            toy = levels == self.scenes.index("toy")
+            goals[:, 0] = torch.where(toy, 3.35, goals[:, 0])
+            goals[:, 2] = torch.where(toy, torch.atan2(goals[:, 1], goals[:, 0]), goals[:, 2])
+        return goals
+
+    def dr_probabilities(self):
+        return 1.0, 0.0
+
+    def record(self, name, ok, reached, clean):
+        self.curriculum.record(name, ok and (name != "toy" or clean))
+
     def __init__(self, env: ManagerBasedRLEnv):
         self.env = env
         self.device, self.num_envs = env.device, env.num_envs
@@ -37,7 +65,9 @@ class T1State:
         settings = cfg.settings
         self.scene = env.scene
         validate_mount(self.scene.env_prim_paths[0], settings["camera"])
-        offsets, boxes, _ = courses(settings["task"]["scene"], settings["isaac"]["layout_seed"])
+        self.experimental = "toy_special" in settings or "toy" in settings
+        self.risk = "toy" in settings
+        offsets, boxes = self.courses(settings)
         self.offsets = offsets.to(self.device)
         self._courses = boxes.to(self.device)
         self._robot = self.scene["robot"]
@@ -67,21 +97,35 @@ class T1State:
         self.auto_reset = False
         self.episode_length_buf = env.episode_length_buf
         self.robot_cfg, self.task = settings["robot"], settings["task"]
-        self.scene_name = self.task["scene"]
         self.warmup = settings["isaac"]["warmup"]
         self.h0 = settings["camera"]["nominal_height"]
-        self.curriculum = Curriculum(self.task["window"], self.task["promote"], self.task["demote"])
         self.clock = PhaseClock(n, PhaseConfig(**settings["phase"]), dt=DT, device=device)
-        self.camera = TensorToF(settings, n, device)
         self.corrupt = cfg.observations.policy.enable_corruption
+        self.rng = torch.Generator(device=device).manual_seed(cfg.seed)
+        self.dr = None
+        if self.experimental:
+            if settings["phase"]["sync_gain"] or settings["isaac"]["depth_mode"] != "axial":
+                raise ValueError("Sensor-only T1 requires open-loop phase and optical-Z ToF")
+            self.index = HeightIndex(boxes, device)
+            self.odom = LegOdometry(n, self.home, settings["camera"])
+            self.camera = HeadToF(settings, n, device, self.corrupt)
+            reward = settings.get("toy_special", {})
+            if self.risk:
+                toy = settings["toy"]
+                reward = dict(toy["reward"], strict_zero_collision=toy["curriculum"]["strict_zero_collision"])
+            self.signals = ToySignals(n, device, reward)
+            if self.corrupt:
+                from .perturb import Randomizer
+
+                self.dr = Randomizer(self, settings)
+        else:
+            self.camera = TensorToF(settings, n, device)
         if not self.corrupt:
             self.camera.drop = self.camera.noise = 0.0
         self.camera.rng.manual_seed(cfg.seed + 1)
-        self.rng = torch.Generator(device=device).manual_seed(cfg.seed)
         self.hold_ticks = round(self.task["hold_s"] / DT)
         if self.hold_ticks < 1:
             raise ValueError("hold_s must be at least one policy step")
-        self.budgets = torch.tensor([round(BUDGET_S[k] / DT) for k in SCENES], device=device)
         self.levels, self.hold, self.limit = torch.zeros(3, n, dtype=torch.long, device=device)
         self.arrived, self.captured = torch.zeros(2, n, dtype=torch.bool, device=device)
         self._actions = torch.zeros(n, 12, device=device)
@@ -178,8 +222,17 @@ class T1State:
             ),
             -1,
         )
-        noisy, xy_n = clean, xy
-        if self.corrupt:
+        self.pos, self.foot_pos = pos, feet
+        extra = {}
+        clock = self.clock.observe()
+        if self.experimental:
+            ids = reset_ids if advance or reset_ids is not None else self.levels[:0]
+            sensors, command = clean[:, 3:], self.goals
+            if self.dr is not None and (advance or reset_ids is not None):
+                sensors = self.dr.read(sensors, ids)
+                command = command + self.dr.goal_bias
+            noisy, actor_goal, body, camera = self.odom.measure(sensors, clock.stance, command, ids)
+        elif self.corrupt:
             noisy = clean.clone()
             noisy[:, :35] += (
                 torch.randn((self.num_envs, 35), generator=self.rng, device=self.device)
@@ -190,7 +243,14 @@ class T1State:
                 + torch.randn(xy.shape, device=self.device, generator=self.rng)
                 * self.robot_cfg["goal_noise_m"]
             )
-        if advance:
+        else:
+            noisy, xy_n = clean, xy
+        if advance and self.experimental:
+            truth = body.clone()
+            truth[:, :3, 3] = pos
+            truth[:, :3, :3] = rotation(torch.stack((yaw * 0, yaw * 0, yaw), -1))
+            grid, timing, extra["clean_grid"] = self.camera.sample(self._read_tof, body, camera, truth)
+        elif advance:
             # Convert Isaac Lab XYZW to WXYZ only at the ToF projection boundary.
             grid, timing = self.camera.update(pos, quat.roll(1, dims=-1), self.boxes, source=self._read_tof)
         else:
@@ -199,18 +259,31 @@ class T1State:
             grid = pos.new_zeros(self.num_envs, 2, 40, 30)
             timing = pos.new_zeros(self.num_envs, 2)
             timing[:, 0] = self.camera.sensor.max_age
+        if not self.experimental:
+            actor_goal = goal_features(xy_n, self.heading)
+        elif not advance:
+            extra["clean_grid"] = grid
+        targets = terrain_targets(
+            self.boxes, pos, yaw, feet, self.h0, lookup=self.lookup if self.experimental else None
+        )
+        if self.risk:
+            extra["hazard"] = targets["terrain"] + (pos[:, 2] - self.h0)[:, None, None, None]
         return dict(
             proprio=noisy,
             clean_proprio=clean,
-            goal=goal_features(xy_n, self.heading),
+            goal=actor_goal,
             clean_goal=goal_features(xy, self.heading),
-            phase=self.clock.observe().features,
+            phase=clock.features,
             grid=grid,
             timing=timing,
             contact=self.force / 100,
             remaining=(1.0 - self.episode_length_buf / self.limit).clamp_min(0)[:, None],
-            **terrain_targets(self.boxes, pos, yaw, feet, self.h0),
+            **targets,
+            **extra,
         )
+
+    def lookup(self, xy):
+        return self.index.height(self.levels, xy)
 
     def transition(self):
         """Advance contact phase, camera and goal dwell once per policy tick."""
@@ -219,10 +292,25 @@ class T1State:
         self.last_tick = self.env.common_step_counter
         self.pending_transition = True
         self._obs = self._observe()
-        self.phase = self.clock.step(self.moving, self.force > 5)
+        self.phase = self.clock.step(self.moving, None if self.experimental else self.force > 5)
         self._obs["phase"] = self.phase.features
         self.near = self.distance <= self.task["pos_tol_m"]
         self.failed = self.bad | (self.tilt > 0.5) | (self.height < 0.21) | self.outside
+        if self.experimental:
+            mask = torch.ones_like(self.near) if self.risk else self.levels == self.scenes.index("toy")
+            self.near &= ~mask | (self.pos[:, 0] >= 3.12)
+            self.failed |= mask & (self.pos[:, 1].abs() > 0.55)
+            contact = self._contact_sensor.data
+            # The only external shapes in a toy lane are the floor and the toys.
+            residual = (
+                contact.net_normal_forces_w_history.torch - contact.normal_force_matrix_w_history.torch.sum(3)
+            )
+            load = residual.norm(dim=-1).amax((1, 2))
+            if self.signals.cfg.get("terminate_on_toy_contact", False):
+                self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])
+            self.signals.update(
+                mask, load, self.foot_pos, self.boxes, self.pos, self.goals, self.near, self.failed
+            )
         pose = self.near & (self.heading.abs() <= self.task["yaw_tol_rad"]) & ~self.failed
         self.arrived |= self.near
         self.captured |= pose
