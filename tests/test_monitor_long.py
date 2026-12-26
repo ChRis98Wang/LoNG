@@ -200,3 +200,14 @@ def test_split_on_settings_or_inline_changes_and_undo_rewind(tmp_path):
     assert s["begin"] == 3 and s["rows"] == 2
     with pytest.raises(ValueError):
         log.report(100, set(), scope="bogus")
+
+
+def test_monitor_offers_clipboard_and_manual_copy_only():
+    html = board.PAGE.read_text(encoding="utf-8")
+    assert 'id="copySummary"' in html and 'id="copyTable"' in html
+    assert "navigator.clipboard.writeText" in html
+    assert 'id="copyContent"' in html and "box.select()" in html
+    assert not any(
+        token in html
+        for token in ("download", "exportFile(", "createObjectURL", "new Blob(")
+    )

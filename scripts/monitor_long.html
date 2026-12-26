@@ -340,6 +340,37 @@
     footer {
       padding: 18px 0 34px;
     }
+    #copyStatus {
+      font-size: 13px;
+      color: var(--green);
+      margin-top: 10px;
+    }
+    #copyStatus:empty {
+      display: none;
+    }
+    #copyPanel {
+      margin-top: 10px;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: white;
+    }
+    #copyContent {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 10px;
+      padding: 12px;
+      font:
+        14px/1.6 ui-monospace,
+        monospace;
+      color: var(--fg);
+      border: 1px solid #b9cad7;
+      border-radius: 6px;
+      background: #f8fbff;
+      resize: vertical;
+      white-space: pre;
+    }
     #error:empty {
       display: none;
     }
@@ -435,12 +466,24 @@
       </select>
       <div class="spacer"></div>
       <div class="actions">
-        <button id="all">全选</button><button id="none">清空</button><button id="csv">导出 CSV</button
-        ><button id="txt" class="primary">导出选中摘要</button>
+        <button id="all">全选</button><button id="none">清空</button
+        ><button id="copyTable" disabled>复制表格</button>
+        <button id="copySummary" class="primary" disabled>复制摘要</button>
       </div>
     </nav>
     <div class="tags" id="choices"></div>
     <div id="error" role="alert"></div>
+    <div id="copyStatus" role="status" aria-live="polite"></div>
+    <div id="copyPanel" hidden>
+      <div class="row between">
+        <strong id="copyTitle">待复制内容</strong>
+        <div class="actions">
+          <button id="selectContent">全选文本</button>
+          <button id="closeCopy">关闭</button>
+        </div>
+      </div>
+      <textarea id="copyContent" aria-labelledby="copyTitle" readonly rows="9" spellcheck="false"></textarea>
+    </div>
     <section id="cards" class="grid"></section>
     <section>
       <div class="row between">
@@ -935,7 +978,7 @@
         "每 5 秒刷新 · " +
         index.active_seconds +
         " 秒内写入视为活跃 · 训练段随续训或采样、优化参数变化而切分。缺失值用 — 表示。回合指标按结算数加权，等级和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。";
-      $("txt").disabled = $("csv").disabled = !runs.some((r) => r.summary.rows);
+      setCopyEnabled(runs.some((r) => r.summary.rows));
     }
     const get = async (url) => {
       const response = await fetch(url, { cache: "no-store" });
@@ -944,6 +987,10 @@
     };
     async function refresh(manual = true) {
       if (!manual && (paused || loading || document.hidden)) return;
+      if (manual) {
+        setCopyEnabled(false);
+        closeCopy();
+      }
       const my = ++version;
       loading = true;
       try {
@@ -981,67 +1028,100 @@
         if (my === version) loading = false;
       }
     }
-    function exportFile(csv) {
-      const data = runs.filter((r) => r.summary.rows);
+    function setCopyEnabled(enabled) {
+      $("copySummary").disabled = $("copyTable").disabled = !enabled;
+    }
+    function tableText(data) {
+      // One task per column. Keep numeric cells numeric when pasted into a spreadsheet.
+      const clean = (value) => {
+        if (typeof value !== "string") return value ?? "";
+        const text = value.replace(/[\r\n\t]/g, " ");
+        return /^[\s=+@-]/.test(text) ? "'" + text : text;
+      };
+      const fields = [
+        ["任务", (r) => r.name],
+        ["GPU", (r) => r.gpu],
+        ["整卡占用 · MiB", (r) => r.board?.used],
+        ["GPU 利用率", (r) => (r.board?.util == null ? null : r.board.util / 100)],
+        ["起始轮", (r) => r.summary.begin],
+        ["统计轮数", (r) => r.summary.rows],
+        ["跨段汇总", (r) => (r.summary.mixed ? "是" : "否")],
+        ["排除前段轮数", (r) => r.summary.excluded_rows],
+        ["触发 KL 有记录轮数", (r) => r.summary.stop_kl_n],
+        ["分段计时轮数", (r) => r.summary.profile_env_ms_n],
+        ...Object.entries(allLabels).map(([key, label]) => [label, (r) => r.summary[key]]),
+      ];
+      return fields
+        .map(([label, getValue]) => [label, ...data.map((r) => clean(getValue(r)))].join("\t"))
+        .join("\n");
+    }
+    function summaryText(data) {
       const keys = Object.keys(allLabels);
-      const cell = (x) => '"' + String(x ?? "").replace(/"/g, '""') + '"';
-      const clean = (x) => (/^[\s=+@-]/.test(x) ? "'" + x : x);
-      const lines = csv
-        ? [
-            "任务,GPU,起始轮,统计轮数,触发KL记录数,统计范围,跨段,排除轮数,当前段起始轮,计时轮数," +
-              keys.join(","),
-          ]
-        : ["LoNG · T1 训练进度与效果　" + date(), "回合比例按结算数加权，KL 触发值只统计有记录的拒绝批次。"];
+      const lines = [
+        "LoNG · T1 训练进度与效果　" + date(),
+        "回合比例按结算数加权，KL 触发值只统计有记录的拒绝批次。",
+      ];
       for (const r of data) {
         const s = r.summary;
-        if (csv)
-          lines.push(
-            [
-              clean(r.name),
-              clean(r.gpu ?? ""),
-              s.begin,
-              s.rows,
-              s.stop_kl_n,
-              s.scope,
-              s.mixed,
-              s.excluded_rows,
-              s.current_begin,
-              s.profile_env_ms_n,
-              ...keys.map((k) => s[k]),
-            ]
-              .map(cell)
-              .join(","),
-          );
-        else
-          lines.push(
-            "",
-            "【" +
-              r.name +
-              " · GPU " +
-              (r.gpu ?? "—") +
-              "】 " +
-              s.begin +
-              "–" +
-              s.iteration +
-              " 轮，" +
-              s.rows +
-              " 条记录",
-            r.board
-              ? "整卡占用 " + num(r.board.used / 1024, 2) + " GiB，GPU 利用率 " + num(r.board.util, 0) + "%"
-              : "整卡快照不可用",
-            s.mixed ? segment(s) : "同一训练段，排除前段 " + s.excluded_rows + " 轮",
-            "触发 KL 有记录 " + s.stop_kl_n + " 轮，分段计时 " + s.profile_env_ms_n + " 轮",
-            ...keys.map((k) => allLabels[k] + "　" + fmt(k, s[k])),
-            alerts(s, r),
-          );
+        lines.push(
+          "",
+          "【" +
+            r.name +
+            " · GPU " +
+            (r.gpu ?? "—") +
+            "】 " +
+            s.begin +
+            "–" +
+            s.iteration +
+            " 轮，" +
+            s.rows +
+            " 条记录",
+          r.board
+            ? "整卡占用 " + num(r.board.used / 1024, 2) + " GiB，GPU 利用率 " + num(r.board.util, 0) + "%"
+            : "整卡快照不可用",
+          s.mixed ? segment(s) : "同一训练段，排除前段 " + s.excluded_rows + " 轮",
+          "触发 KL 有记录 " + s.stop_kl_n + " 轮，分段计时 " + s.profile_env_ms_n + " 轮",
+          ...keys.map((k) => allLabels[k] + "　" + fmt(k, s[k])),
+          alerts(s, r),
+        );
       }
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(
-        new Blob(["\uFEFF" + lines.join("\r\n")], { type: csv ? "text/csv" : "text/plain" }),
-      );
-      a.download = "LoNG-" + Date.now() + (csv ? ".csv" : ".txt");
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      return lines.join("\n").trimEnd();
+    }
+    let copySequence = 0;
+    function closeCopy() {
+      ++copySequence;
+      $("copyPanel").hidden = true;
+      $("copyContent").value = "";
+      $("copyStatus").textContent = "";
+    }
+    function selectContent() {
+      const box = $("copyContent");
+      box.focus();
+      box.select();
+      box.setSelectionRange(0, box.value.length);
+    }
+    async function copySelected(table) {
+      const data = runs.filter((r) => r.summary.rows);
+      if (!data.length) return;
+      closeCopy();
+      const token = copySequence;
+      const name = table ? "表格" : "摘要";
+      const text = table ? tableText(data) : summaryText(data);
+      const description = data.length + " 个任务的" + name;
+      try {
+        await navigator.clipboard.writeText(text);
+        if (token !== copySequence) return;
+        $("copyStatus").textContent =
+          "已复制 " + description + (table ? "，可直接粘贴到电子表格。" : "，可直接粘贴到对话中。");
+      } catch {
+        // Remote HTTP and restricted browsers may not expose the clipboard API.
+        if (token !== copySequence) return;
+        $("copyStatus").textContent = "浏览器未自动复制。请按 Ctrl+C、⌘C 或长按选中文本复制。";
+        $("copyTitle").textContent = description;
+        $("copyContent").value = text;
+        $("copyPanel").hidden = false;
+        selectContent();
+      }
     }
     $("pause").onclick = () => {
       paused = !paused;
@@ -1077,8 +1157,10 @@
     };
     $("axis").onchange = charts;
     $("scope").onchange = $("window").onchange = () => refresh();
-    $("txt").onclick = () => exportFile(false);
-    $("csv").onclick = () => exportFile(true);
+    $("copySummary").onclick = () => copySelected(false);
+    $("copyTable").onclick = () => copySelected(true);
+    $("selectContent").onclick = selectContent;
+    $("closeCopy").onclick = closeCopy;
     let resize;
     window.onresize = () => {
       clearTimeout(resize);
