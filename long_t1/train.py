@@ -6,11 +6,13 @@ from pathlib import Path
 
 import torch
 
-from .ppo import PPOConfig, update
 from .experiment import record_run
 from .isaac.staged import tune_lr
+from .ppo import PPOConfig, update
+from .rollout_timing import profile_rollout, section
 from .run import (
     add_phase_args,
+    append_episodes,
     load_config,
     make_model,
     on_device,
@@ -27,7 +29,7 @@ from .terrain import SCENES
 @torch.no_grad()
 def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
     """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
-    means, routes = [], []
+    means, routes, locks = [], [], []
     state0 = state
     autoreset = getattr(env, "autoreset", False)
     batch = {key: v.new_empty((steps,*v.shape)) for key,v in obs.items()}
@@ -37,43 +39,66 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
     for tick in range(steps):
         for key,v in obs.items():
             batch[key][tick].copy_(v)
-        out = model(obs, state) if trace is None else model(obs, state, placement_trace=trace)
-        if policy_snapshot is not None:
-            means.append(out.mean)
-        if getattr(model, "_pff_routes", None) is not None:
-            routes.append(model._pff_routes)
-        sample = out.dist.sample()
-        actions.append(sample)
-        logps.append(out.dist.log_prob(sample))
-        values.append(out.value)
-        next_obs, reward, term, trunc, info = env.step(sample)
+        with section("policy"):
+            out = model(obs, state) if trace is None else model(obs, state, placement_trace=trace)
+            if policy_snapshot is not None:
+                means.append(out.mean)
+            if getattr(model, "_pff_routes", None) is not None:
+                routes.append(model._pff_routes)
+            if getattr(model, "_lock_route", None) is not None:
+                locks.append(model._lock_route)
+            sample = out.dist.sample()
+            actions.append(sample)
+            logps.append(out.dist.log_prob(sample))
+            values.append(out.value)
+        with section("env"):
+            next_obs, reward, term, trunc, info = env.step(sample)
         records.extend(info)
         rewards.append(reward)
         terminal.append(term)
         timeout.append(trunc)
         state = out.state
-        done = term | trunc
-        if info and any(row["reason"] != "failure" for row in info):
-            # Snapshot *before* resetting both the environment and recurrent state.
-            idx = trunc.nonzero().flatten()
-            terminal_obs = env.final_obs if autoreset else next_obs
-            final = on_device({k: v[idx] for k, v in terminal_obs.items()}, device)
-            ids = idx.to(device)
-            finals.append((tick, ids, model.values(final, state[:, ids])))
         if info:
-            state = state.masked_fill(done.to(device)[None, :, None], 0)
-            if not autoreset:
-                next_obs = env.reset(done)
+            with section("reset"):
+                # Manager episode IDs are already on the host. Avoid nonzero()
+                # synchronizations and one tiny critic forward per truncation tick.
+                # Both success and timeout use time_out=True in T1ToyEnvCfg.
+                ended = [r for r in info if r["reason"] != "failure"]
+                if ended:
+                    if autoreset and all("env" in row for row in ended):
+                        idx = torch.tensor([row["env"] for row in ended], dtype=torch.long).to(
+                            trunc.device, non_blocking=True
+                        )
+                    else:
+                        idx = trunc.nonzero().flatten()
+                    terminal_obs = env.final_obs if autoreset else next_obs
+                    ids = idx.to(device)
+                    # Only the two critics are bootstrapped. Neither the PFF banks
+                    # nor the lock state are consumed by model.values().
+                    snapshot = {k: v.index_select(0, idx).to(device) for k, v in terminal_obs.items()
+                                if k not in ("pff_labels", "pff_valid", "placement_labels",
+                                             "hazard", "foothold_map", "odom_pose", "estimated_step")}
+                    finals.append((tick, ids, snapshot, state[:8].index_select(1, ids)))
+                done = term | trunc
+                state = state.masked_fill(done.to(device)[None, :, None], 0)
+                if not autoreset:
+                    next_obs = env.reset(done)
         obs = on_device(next_obs, device)
     if policy_snapshot is not None:
         # LoNG uses one state-independent 12-vector of standard deviations per rollout.
         policy_snapshot.update(old_mean=torch.stack(means), old_std=out.dist.stddev[0].clone())
     if routes:
         batch["pff_routes"] = torch.stack(routes)
+    if locks:
+        batch["lock_route"] = torch.stack(locks)
     value = torch.stack(values)
-    future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
-    for tick, ids, v in finals:
-        future[tick, ids] = v
+    with section("bootstrap"):
+        future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
+        if finals:
+            terminal_batch = {k: torch.cat([f[2][k] for f in finals]) for k in finals[0][2]}
+            final_values = model.values(terminal_batch, torch.cat([f[3] for f in finals], dim=1))
+            for (tick, ids, _, _), v in zip(finals, final_values.split([f[1].numel() for f in finals]), strict=True):
+                future[tick, ids] = v
     args = (batch, state0, torch.stack(actions), torch.stack(logps), value,
             torch.stack(rewards).to(device), future, torch.stack(terminal).to(device),
             torch.stack(timeout).to(device))
@@ -208,15 +233,17 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
     obs = on_device(env.reset(), device)
     state = model.initial_state(n)
     end = start + train["iterations"]
+    previous_start = None
     for it in range(start + 1, end + 1):
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
         policy_snapshot = {}
-        batch, state, obs, records = collect(
-            env, model, state, obs, steps, device, policy_snapshot=policy_snapshot
-        )
+        with profile_rollout(it, device) as timings:
+            batch, state, obs, records = collect(
+                env, model, state, obs, steps, device, policy_snapshot=policy_snapshot
+            )
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t1 = time.perf_counter()
@@ -231,6 +258,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t2 = time.perf_counter()
+        if timings is not None:
+            metrics.update(timings.metrics())
         metrics.update(collect_samples_per_s=round(n*steps/(t1-t0),1),
                        update_samples_per_s=round(n*steps/(t2-t1),1))
         # Null means no rejected minibatch. Older logs may omit the fields entirely.
@@ -240,14 +269,23 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                        num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
                        update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
-                       reward_stab=batch[5][..., 0].mean().item(),
-                       reward_nav=batch[5][..., 1].mean().item(),
-                       visible_fraction=batch[0]["grid"][:, :, 1].mean().item(),
-                       new_frame_fraction=batch[0]["timing"][..., 1].mean().item(),
-                       positive_nav_fraction=(batch[5][..., 1] > 0).float().mean().item())
+                       foothold_control=cfg.get("foothold_control", "free"))
+        summary = torch.stack((batch[5][..., 0].mean(), batch[5][..., 1].mean(),
+                               batch[0]["grid"][:, :, 1].mean(), batch[0]["timing"][..., 1].mean(),
+                               (batch[5][..., 1] > 0).float().mean()))
+        keys = ("reward_stab", "reward_nav", "visible_fraction", "new_frame_fraction", "positive_nav_fraction")
+        metrics.update(zip(keys, summary.tolist(), strict=True))
+        if cfg.get("foothold_control") == "spatial":
+            # The second channel includes remembered evidence in this mode.
+            metrics["grid_mean_support"] = metrics.pop("visible_fraction")
         if torch.device(device).type == "cuda":
             metrics["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)
             metrics["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved(device)/2**20)
+        metrics["accepted_update_samples_per_s"] = round(metrics["accepted_samples"] / (t2 - t1), 1)
+        # The previous full interval includes logging, saving and synchronization.
+        if previous_start is not None:
+            metrics["previous_iter_wall_s"] = round(t0 - previous_start, 4)
+        previous_start = t0
         tune_lr(train, optimizer, metrics)
         if experiment:
             metrics["experiment_id"] = experiment["experiment_id"]
@@ -270,8 +308,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 from .isaac.placement_summary import aggregate
 
                 metrics.update(aggregate(records))
-            for record in records:
-                write_json(out / "episodes.jsonl", dict(iteration=it, **record), append=True)
+            append_episodes(out / "episodes.jsonl", it, records)
         print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
         if it % train["save_every"] == 0 or it == end:
             if "toy" in cfg:

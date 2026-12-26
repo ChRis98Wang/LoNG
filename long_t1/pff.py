@@ -206,6 +206,11 @@ class PFF(LoNG):
         self.memory = PoseBank()
         self.fuse = nn.Linear(READ, HIDDEN // 2, bias=False)
         self.field = nn.Linear(HIDDEN, 250)
+        # Empty curricula have no valid geometry labels. Keep all candidates
+        # at p=0.5 (zero command confidence) until supervised learning begins.
+        # A loaded checkpoint restores its original weights without any gate.
+        nn.init.zeros_(self.field.weight)
+        nn.init.zeros_(self.field.bias)
         self.grid = Lattice()
         self.policy_head = head([HIDDEN + 12, HIDDEN, HIDDEN // 2, HIDDEN // 4, 12])
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.02)

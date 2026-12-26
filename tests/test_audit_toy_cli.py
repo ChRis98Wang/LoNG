@@ -1,6 +1,7 @@
 import json
 
 import pytest
+
 from scripts.audit_toy import newest, report, window
 
 
@@ -47,3 +48,22 @@ def test_equal_budget_reverse_scan_and_partial_line(tmp_path, capsys):
     e.write_text("")
     with pytest.raises(ValueError, match="counts"):
         window(tmp_path, 16)
+
+
+def test_stage_filter_ignores_surviving_old_lanes_and_uncommitted_rows(tmp_path, capsys):
+    from scripts.audit_toy import stage_report, stage_rows
+
+    (tmp_path / "metrics.jsonl").write_text('{"iteration":2}\n{"iteration":3}\n')
+    all_rows = [
+        {"iteration": i, "scene": "toy_empty_" + stage, "reached": True,
+         "captured": True, "settled": False, "reason": "timeout", "distance_m": .1, "toy_events": 0}
+        for i, stage in [(1, "walk"), (2, "brake"), (3, "brake"), (3, "walk"), (4, "brake")]
+    ]
+    (tmp_path / "episodes.jsonl").write_text("".join(json.dumps(r) + "\n" for r in all_rows))
+    assert stage_rows(tmp_path, "brake", 1) == all_rows[2:3]
+    assert stage_rows(tmp_path, "brake", 5, end=2) == all_rows[1:2]
+    selected = stage_rows(tmp_path, "brake")
+    assert selected == all_rows[1:3]
+    stage_report(selected, "brake", 1024)
+    output = capsys.readouterr().out
+    assert "已取 2/1024" in output and "站稳 0.00%" in output

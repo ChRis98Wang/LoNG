@@ -223,6 +223,13 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
                 self.observations.critic.pff_labels = ObsTerm(func=mdp.snapshot, params={"key": "pff_labels"})
                 self.observations.critic.pff_valid = ObsTerm(func=mdp.snapshot, params={"key": "pff_valid"})
             elif "placement" in self.settings:
+                control = self.settings.get("foothold_control", "free")
+                if control in ("locked", "spatial"):
+                    self.observations.policy.odom_pose = ObsTerm(func=mdp.snapshot, params={"key": "odom_pose"})
+                if control == "spatial":
+                    self.observations.policy.foothold_map = ObsTerm(
+                        func=mdp.snapshot, params={"key": "foothold_map"}
+                    )
                 self.observations.critic.placement_labels = ObsTerm(
                     func=mdp.snapshot, params={"key": "placement_labels"}
                 )

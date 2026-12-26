@@ -10,6 +10,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .angles import safe_atan2
 from .isaac.world import specification
 from .odometry import foot_centres
 
@@ -61,7 +62,7 @@ def swing_gate(phase):
     """Smoothly apply corrections in swing and taper through early support."""
     sine, cosine = phase.unflatten(-1, (4, 2)).unbind(-1)
     activity = torch.sqrt(sine.square() + cosine.square()).clamp_max(1)
-    p = (torch.atan2(sine, cosine) / math.tau).remainder(1)
+    p = (safe_atan2(sine, cosine) / math.tau).remainder(1)
     ramp = torch.where(p < 0.15, 1 - p / 0.15, (p - 0.60) / 0.25).clamp(0, 1)
     return activity * ramp.square() * (3 - 2 * ramp)
 

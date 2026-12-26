@@ -8,6 +8,8 @@ from torch import Tensor, nn
 from torch.distributions import Independent, Normal
 from torch.nn import functional as F
 
+from .angles import safe_atan2
+from .lock import LockedPlacementHead, mirror_route
 from .placement import PlacementHead
 
 
@@ -25,7 +27,7 @@ def mirror_obs(obs: dict[str, Tensor]) -> dict[str, Tensor]:
         return torch.cat((x[..., :1], -x[..., 1:2], x[..., 2:]), -1)
 
     goal = obs["goal"]
-    return {
+    result = {
         "proprio": torch.cat((polar(v), -polar(w), polar(g), mirror_action(q),
                               mirror_action(dq), wheel.flip(-1), mirror_action(last)), -1),
         "goal": torch.cat((polar(goal[..., :3]), goal[..., 3:4], -goal[..., 4:]), -1),
@@ -33,6 +35,13 @@ def mirror_obs(obs: dict[str, Tensor]) -> dict[str, Tensor]:
         "timing": obs["timing"],
         "grid": obs["grid"].flip(-1),
     }
+    if "odom_pose" in obs:
+        pose = obs["odom_pose"]
+        result["odom_pose"] = torch.cat((pose[..., :1], -pose[..., 1:]), -1)
+    if "foothold_map" in obs:
+        local = obs["foothold_map"]
+        result["foothold_map"] = local.reshape(-1, 2, 2, 5, 5, 2).flip((2, 4)).reshape_as(local)
+    return result
 
 
 class SRUCell(nn.Module):
@@ -45,14 +54,34 @@ class SRUCell(nn.Module):
         self.residual = nn.Linear(inputs, hidden, bias=False)
         self.norm = nn.LayerNorm(hidden)
 
-    def forward(self, x, state):
+    def _step(self, x, state, transformed=None):
         h, c = state
         i, f, o, g = self.gates(torch.cat((x, h), -1)).chunk(4, -1)
         i, f = i.sigmoid(), f.sigmoid()
         keep = i * (1 - (1 - f).square()) + (1 - i) * f.square()
-        c = keep * c + (1 - keep) * torch.tanh(self.transform(x) * g)
+        retained, write = keep * c, 1 - keep
+        if transformed is None:
+            transformed = self.transform(x)
+        c = retained + write * torch.tanh(transformed * g)
         h = o.sigmoid() * c.tanh()
+        return h, c
+
+    def forward(self, x, state):
+        h, c = self._step(x, state)
         return self.norm(h) + self.residual(x), (h, c)
+
+    def sequence(self, seq, state, done):
+        """Only the gate and state update depend on the preceding control tick."""
+        h, c = state.unbind(0)
+        hidden = []
+        for x, transformed, ended in zip(seq, self.transform(seq), done[..., None], strict=True):
+            h, c = self._step(x, (h, c), transformed)
+            # Retain this transition's output. Reset before consuming the next.
+            hidden.append(h)
+            h = h.masked_fill(ended, 0)
+            c = c.masked_fill(ended, 0)
+        features = self.norm(torch.stack(hidden)) + self.residual(seq)
+        return features, torch.stack((h, c))
 
 
 class GridEncoder(nn.Module):
@@ -130,7 +159,10 @@ class Critic(nn.Module):
             inputs.append(obs["contact"])
         inputs.append(self.encoder(local)[0])
         seq = torch.cat(inputs, -1).unflatten(0, done.shape)
-        y, state = unroll(self.cell, seq, state, done)
+        if self.navigation and len(seq) > 1:
+            y, state = self.cell.sequence(seq, state, done)
+        else:
+            y, state = unroll(self.cell, seq, state, done)
         return self.value_head(y), state
 
 
@@ -167,11 +199,11 @@ class RiskFieldHead(nn.Module):
         """Estimate near-term foot locations, with no simulator contact or future pose."""
         from .odometry import foot_centres, rotation
         up = -F.normalize(proprio[:,6:9],dim=-1)
-        tilt = torch.stack((torch.atan2(up[:,1],up[:,2]),-up[:,0].clamp(-1,1).asin(),up[:,0]*0),1)
+        tilt = torch.stack((safe_atan2(up[:,1],up[:,2]),-up[:,0].clamp(-1,1).asin(),up[:,0]*0),1)
         rot = rotation(tilt)
         feet = foot_centres(proprio[:,9:21]+self.home) @ rot.transpose(1,2)
         sine,cosine = phase.reshape(-1,4,2).unbind(-1)
-        cycle = (torch.atan2(sine,cosine)/(2*torch.pi)).remainder(1.)
+        cycle = (safe_atan2(sine,cosine)/(2*torch.pi)).remainder(1.)
         # Only extrapolate the last fraction of swing, for at most 120 ms.
         lead = ((1-cycle)/self.frequency_hz).clamp_max(.12)*(cycle>.60)
         velocity = (proprio[:,:3].unsqueeze(1) @ rot.transpose(1,2))
@@ -237,7 +269,7 @@ class LoNG(nn.Module):
 
     def __init__(self, hidden: int = 512, initial_std: float = 1.0,
                  use_risk_field: bool = False, risk_residual_scale: float = 0.15,
-                 placement_method=None, action_scale=(0.20, 0.28, 0.32)):
+                 placement_method=None, action_scale=(0.20, 0.28, 0.32), foothold_control="free"):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
@@ -258,37 +290,81 @@ class LoNG(nn.Module):
         self.navigation = Critic(hidden, navigation=True)
         if use_risk_field and placement_method is not None:
             raise ValueError("Select one action correction path")
-        self.placement = (
-            PlacementHead(hidden, placement_method, action_scale) if placement_method is not None else None
-        )
+        self.locked = foothold_control != "free"
+        self._lock_route = None
+        self.placement = None
+        if self.locked:
+            self.placement = LockedPlacementHead(hidden, placement_method, action_scale,
+                                                 spatial=foothold_control == "spatial")
+        elif placement_method is not None:
+            self.placement = PlacementHead(hidden, placement_method, action_scale)
         self._seq_placement = None
 
     def initial_state(self, num_envs: int):
-        return self.log_std.new_zeros((8, num_envs, self.hidden))
+        return self.log_std.new_zeros((8 + int(self.locked), num_envs, self.hidden))
 
-    def _actor(self, obs, state, done, *, memory_only=False):
+    def initial_actor_state(self, num_envs):
+        return self.log_std.new_zeros((2 + int(self.locked), num_envs, self.hidden))
+
+    def _actor(self, obs, state, done, *, memory_only=False, replay=None, trace=None):
         emb, mid = self.encoder(obs["grid"])
         seq = torch.cat((obs["proprio"], obs["goal"], obs["phase"], obs["timing"], emb), -1)
-        y, state = unroll(self.cell, seq.unflatten(0, done.shape), state, done)
+        if memory_only and done.size(0) == 1:
+            # During collection only h,c are consumed on the mirror path.
+            h, c = self.cell._step(seq, state[:2].unbind(0))
+            return torch.stack((h, c)).masked_fill(done[..., None], 0)
+        y, recurrent = unroll(self.cell, seq.unflatten(0, done.shape), state[:2], done)
         if memory_only:
-            return state
+            return recurrent
+        return self._heads(y, mid, recurrent, obs, state, done, replay=replay, trace=trace)
+
+    def _paired_features(self, obs, state, done):
+        """Share kernel launches, never memory, between both actor histories."""
+        # Mirrored lock replay needs the reflected odometry but never re-scores
+        # the 4x25 map. No critic truth enters either history.
+        fields = ("proprio", "goal", "phase", "timing")
+        sensors = {k: obs[k] for k in (*fields, "grid")}
+        if self.locked:
+            sensors["odom_pose"] = obs["odom_pose"]
+        mirror = mirror_obs(sensors)
+        emb, mid = self.encoder(torch.cat((obs["grid"], mirror["grid"])))
+        # Encoder order [side,T,B]; unroll order [T,side*B]. Keep the main
+        # shallow map contiguous for the auxiliary reconstruction decoder.
+        small = torch.cat([torch.cat([o[k] for k in fields], -1) for o in (obs, mirror)])
+        seq = torch.cat((small, emb), -1).unflatten(0, (2, *done.shape)).transpose(0, 1).flatten(1, 2)
+        initial = torch.cat((state[:2], state[2:4]), 1)
+        y, recurrent = self.cell.sequence(seq, initial, done.repeat(1, 2))
+        return y.chunk(2, 1), mid.chunk(2), recurrent.chunk(2, 1), mirror
+
+    def _heads(self, y, mid, recurrent, obs, state, done, *, replay=None, trace=None):
         mean = self.policy_head(y)
         risk_logits = None
         if self.risk_field is not None and self.risk_field.enabled:
             risk_logits, delta_action = self.risk_field(y, mid, obs["proprio"], obs["phase"])
             mean = mean + delta_action
         placement = None
-        if self.placement is not None:
-            placement, delta = self.placement(y, obs["phase"].unflatten(0, done.shape))
+        route = None
+        if self.locked:
+            placement, delta, lock, route, decision, nominal = self.placement.execute(
+                y, obs, state, done, mean, replay=replay
+            )
+            recurrent = torch.cat((recurrent, lock))
+            if trace is not None:
+                trace.propose_lock(obs, decision, nominal)
             mean = mean + delta
-        return mean, state, y, mid, risk_logits, placement
+        elif self.placement is not None:
+            placement, delta = self.placement(y, obs["phase"].unflatten(0, done.shape))
+            if trace is not None:
+                trace.propose(self.placement, obs, placement[0])
+            mean = mean + delta
+        return mean, recurrent, y, mid, risk_logits, placement, route
 
     def act(self, obs, state, *, placement_trace=None):
-        """Deterministic deployment. Only the first two state rows are needed and returned."""
+        """Deterministic deployment. Carry h, c and the optional per-foot lock row."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, new, _, _, _, raw = self._actor(obs, state[:2], done)
-        if placement_trace is not None and raw is not None:
-            placement_trace.propose(self.placement, obs, raw[0])
+        if self.locked and not torch.jit.is_tracing() and state.size(0) not in (3, 9):
+            raise ValueError("Locked control requires a lock row. Use initial_actor_state().")
+        mean, new, *_ = self._actor(obs, state, done, trace=placement_trace)
         return mean[0], new
 
     def _critics(self, obs, state, done):
@@ -307,20 +383,38 @@ class LoNG(nn.Module):
     def forward(self, obs, state, *, placement_trace=None):
         """Collect one transition. Caller masks state on reset after bootstrapping."""
         done = state.new_zeros((1, state.size(1)), dtype=torch.bool)
-        mean, policy_state, _, _, _, raw = self._actor(obs, state[:2], done)
-        if placement_trace is not None and raw is not None:
-            placement_trace.propose(self.placement, obs, raw[0])
-        mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
+        if state.is_cuda:
+            # Amortize kernel launches over both histories on the GPU.
+            (y, _), (mid, _), (actor, mirror_state), _ = self._paired_features(obs, state, done)
+            mean, policy_state, _, _, _, _, self._lock_route = self._heads(
+                y, mid, actor, obs, state, done, trace=placement_trace
+            )
+        else:
+            # Small CPU batches use the same summation order as act().
+            mean, policy_state, _, _, _, _, self._lock_route = self._actor(obs, state, done, trace=placement_trace)
+            mirror_state = self._actor(mirror_obs(obs), state[2:4], done, memory_only=True)
         values, critic_state = self._critics(obs, state, done)
-        return self._output(mean[0], values[0], torch.cat((policy_state, mirror_state, critic_state)))
+        next_state = torch.cat((policy_state[:2], mirror_state[:2], critic_state, policy_state[2:]))
+        return self._output(mean[0], values[0], next_state)
 
     def sequence(self, obs, state, done):
         """Batch spatial encoders over time and environments, unroll only the cells."""
         flat = {k: v.flatten(0, 1) for k, v in obs.items()}
-        mean, policy_state, y, mid, risk_logits, placement = self._actor(flat, state[:2], done)
+        (y, other), (mid, other_mid), (actor, mirror_state), mirror = self._paired_features(flat, state, done)
+        mean, policy_state, y, mid, risk_logits, placement, route = self._heads(
+            y, mid, actor, flat, state, done, replay=flat.get("lock_route")
+        )
         self._seq_placement = placement
         self._seq_risk_logits = risk_logits
-        reflected, mirror_state, _, _, _, _ = self._actor(mirror_obs(flat), state[2:4], done)
+        if self.locked:
+            # The reflected branch optimizes symmetry only. Its route is
+            # fixed, so the predictive MLP and local convolutions are unused.
+            base = self.policy_head(other)
+            delta, _ = self.placement.feedback(mirror_route(route), mirror, base)
+            reflected = base + delta.reshape_as(base)
+        else:
+            reflected = self._heads(other, other_mid, mirror_state, mirror, state[2:4], done)[0]
         values, critic_state = self._critics(flat, state, done)
-        out = self._output(mean, values, torch.cat((policy_state, mirror_state, critic_state)))
+        next_state = torch.cat((policy_state[:2], mirror_state[:2], critic_state, policy_state[2:]))
+        out = self._output(mean, values, next_state)
         return out, self.decoder(y, mid), reflected

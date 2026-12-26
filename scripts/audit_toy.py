@@ -59,6 +59,43 @@ def window(folder, samples, end=None):
     return metrics, episodes
 
 
+def stage_rows(folder, stage, count=1024, end=None):
+    """Read the latest complete episode rows for this stage only, oldest first."""
+    if count < 1:
+        raise ValueError("count must be positive")
+    last = next((r["iteration"] for r in newest(folder / "metrics.jsonl")
+                 if end is None or r["iteration"] <= end), None)
+    if last is None or not (folder / "episodes.jsonl").exists():
+        return []
+    rows = []
+    for row in newest(folder / "episodes.jsonl"):
+        if row["iteration"] > last:
+            continue
+        scene = row.get("scene", "")
+        label = row.get("stage") or (scene.removeprefix("toy_empty_")
+                                     if scene.startswith("toy_empty_") else "toys")
+        if label == stage:
+            rows.append(row)
+            if len(rows) == count:
+                break
+    return rows[::-1]
+
+
+def stage_report(rows, stage, count):
+    """Rolling windows for diagnosis, independent of the curriculum counter."""
+    print(f"阶段 {stage}  已取 {len(rows)}/{count} 局，按回合所属阶段分组。滚动窗口仅用于诊断。")
+    for start in range(0, len(rows), 512):
+        part = rows[start:start + 512]
+        entered = sum(r["reached"] for r in part)
+        failed = sum(r["reason"] == "failure" for r in part)
+        settled = sum(r["settled"] for r in part)
+        survived = sum(r["reached"] and r["reason"] != "failure" for r in part)
+        print(f"轮次 {part[0]['iteration']}–{part[-1]['iteration']}  n={len(part)}  "
+              f"到达 {entered/len(part):.2%}  到达且未失败 {survived/len(part):.2%}  "
+              f"站稳 {settled/len(part):.2%}  失败 {failed/len(part):.2%}")
+    report(rows)
+
+
 def avg(values):
     a = [x for x in values if x is not None]
     return f"{fmean(a):.5g}" if a else "—"
@@ -135,6 +172,15 @@ def report(rows, metrics=()):
             f"几何参考点 {int(t)} 次  误差 {100 * sum(r['placement_error_sum_m'] for r in rows) / t:.2f} cm"
             f"  2cm 命中 {sum(r['placement_hits_2cm'] for r in rows) / t:.2%}"
         )
+    if any("lock_at_release" in r for r in rows):
+        print("离地已选 / 延迟选点 / 拒选 / 未匹配",
+              *(sum(r.get(k, 0) for r in rows)
+                for k in ("lock_at_release", "lock_deferred", "lock_refused", "lock_missed")))
+    if any("rear_moving_touchdowns" in r for r in rows):
+        print("后轮移动落地 / 已选 / 命中 / 无碰命中",
+              *(int(sum(r.get(k, 0) for r in rows)) for k in
+                ("rear_moving_touchdowns", "rear_selected_tracked", "rear_selected_hits_2cm",
+                 "rear_selected_clean_hits_2cm")))
     details = [r for r in rows if "first_entry" in r]
     print(f"逐回合诊断覆盖 {len(details)}/{len(rows)}。以下仅统计有记录的回合，原因可重叠。")
     if not details:
@@ -168,6 +214,8 @@ def report(rows, metrics=()):
             avg(r[key]["odom_error_m"] for r in group),
         )
     if entered:
+        print("到达后连续停稳至少 0.5 / 1 / 1.5 / 2 秒的回合数",
+              *(sum(r["longest_hold_s"] >= t for r in entered) for t in (0.5, 1, 1.5, 2)))
         print(
             "到达后最长连续停稳 s 均值",
             avg(r["longest_hold_s"] for r in entered),
@@ -209,10 +257,10 @@ def report(rows, metrics=()):
         for leg in ("FL", "FR", "RL", "RR"):
             swings = [p for r in sampled for p in r["placement_trace"] if p["foot"] == leg and p["moving"]]
             picks = [p for p in swings if "candidate_error_m" in p]
-            active = sum(p["at_release"]["phase_weight"] > 0 for p in picks)
+            active = sum(p.get("at_lock", p["at_release"])["phase_weight"] > 0 for p in picks)
             print(
                 leg,
-                f"移动摆动 {len(swings)}  有选点 {len(picks)}  离地时相位门开启且有选点 {active}",
+                f"移动摆动 {len(swings)}  有选点 {len(picks)}  计分点对应相位门开启且有选点 {active}",
                 "选点误差 m",
                 avg(p["candidate_error_m"] for p in picks),
                 "选点变化 m",
@@ -225,13 +273,23 @@ def report(rows, metrics=()):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("runs", nargs="+", type=Path, help="toy run directories or evaluation JSON files")
-    p.add_argument("--samples", type=int, default=8192000)
+    window_args = p.add_mutually_exclusive_group()
+    window_args.add_argument("--samples", type=int)
+    window_args.add_argument("--stage", choices=("walk", "brake", "full", "toys"))
+    p.add_argument("--recent-episodes", type=int, help="Last N episodes of --stage (default 1024)")
     p.add_argument("--end", type=int, help="last training iteration, inclusive")
     args = p.parse_args()
+    if args.recent_episodes is not None and (not args.stage or args.recent_episodes < 1):
+        p.error("--recent-episodes requires --stage and a positive count")
     for path in args.runs:
         print(f"\n【{path}】")
-        if path.is_dir():
-            metrics, rows = window(path, args.samples, args.end)
+        if args.stage:
+            if not path.is_dir():
+                p.error("--stage expects training directories")
+            n = args.recent_episodes or 1024
+            stage_report(stage_rows(path, args.stage, n, args.end), args.stage, n)
+        elif path.is_dir():
+            metrics, rows = window(path, 8192000 if args.samples is None else args.samples, args.end)
             report(rows, metrics)
         else:
             report(json.loads(path.read_text(encoding="utf8"))["episodes"])

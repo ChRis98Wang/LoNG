@@ -7,6 +7,7 @@ import torch
 from ..odometry import foot_centres
 from ..placement import swing_gate
 from .env import rotate
+from .placement_tracking import LockedChoice
 from .task import DT
 from .world import LEGS
 
@@ -43,10 +44,14 @@ class PlacementTrace:
         self.commanded = None
         self.release = torch.zeros(n, 4, len(_RELEASE) + len(_DECISION), device=device)
         self.impact = torch.zeros(n, 4, len(_IMPACT) + len(_DECISION), device=device)
+        # Match and controller-onset timestamps preceding the scored decision.
+        # Match == 0 denotes legacy scoring, -1 a swing without an attempt.
+        self.lock = torch.zeros(n, 4, 2 + len(_DECISION), device=device)
+        self.onset = torch.zeros(n, 4, device=device)
         self.count = torch.zeros(n, 4, device=device, dtype=torch.long)
         self.envs = torch.arange(n, device=device)[:, None]
         self.feet = torch.arange(4, device=device)
-        width = self.release.shape[-1] + self.impact.shape[-1] + 2
+        width = self.release.shape[-1] + self.impact.shape[-1] + self.lock.shape[-1] + 2
         self.data = torch.zeros(n, 4, _CAP + 1, width, device=device)
 
     def reset(self, ids):
@@ -55,6 +60,8 @@ class PlacementTrace:
         self.count.masked_fill_(reset, 0)
         self.release.masked_fill_(reset[..., None], 0)
         self.impact.masked_fill_(reset[..., None], 0)
+        self.lock.masked_fill_(reset[..., None], 0)
+        self.onset.masked_fill_(reset, 0)
 
     @torch.no_grad()
     def propose(self, head, obs, raw):
@@ -68,12 +75,31 @@ class PlacementTrace:
         self.proposal = (index, gate, weight, nominal, nominal + offset)
 
     @torch.no_grad()
+    def propose_lock(self, obs, decision, nominal):
+        """Record the actual controller lock, without re-running the selector.
+
+        The controller already transported the XY target to the current yaw
+        frame. No privileged observation is needed at this boundary.
+        """
+        n = len(decision) if self.score_policy else self.n
+        active, index, confidence, weight, x, y = decision[:n].unbind(-1)
+        attempt = active > 0
+        self.proposal = (
+            index.clamp_min(0),
+            confidence.masked_fill(~attempt, 0),
+            weight,
+            nominal[:n],
+            torch.stack((x, y), -1),
+            attempt,
+        )
+
+    @torch.no_grad()
     def command(self, root, origin, target):
         """Capture post-clamp, post-delay, post-bias PD targets before physics."""
         self.commanded = self.choice = None
         if self.proposal is None:
             return
-        index, gate, weight, nominal, candidate = self.proposal
+        index, gate, weight, nominal, candidate, *attempt = self.proposal
         self.proposal = None
         q = target[: self.n]
         n = len(candidate)
@@ -86,7 +112,7 @@ class PlacementTrace:
         proposed = xy + candidate @ rotation
         if self.score_policy:
             # Use simulated pose only to score the outcome, never to change an action.
-            self.choice = (proposed, gate > 0)
+            self.choice = LockedChoice(proposed, gate > 0, attempt[0]) if attempt else (proposed, gate > 0)
         if not self.n:
             return
         batch = slice(0, self.n)
@@ -104,11 +130,19 @@ class PlacementTrace:
         )
 
     @torch.no_grad()
-    def observe(self, ticks, first, impact, landed, moving, valid, reference, feet, swing_hit, touch_hit):
+    def observe(self, ticks, first, impact, landed, moving, valid, reference, feet, swing_hit, touch_hit,
+                *, match=None):
         if self.commanded is None:
             return
         n = self.n
         tick = ticks[:n, None].expand(-1, 4)
+        if match is not None:
+            active = self.choice.active[:n]
+            self.onset = torch.where(active & (self.onset == 0), tick, self.onset).masked_fill(~active, 0)
+            # A fresh physical release invalidates even a one-tick false release.
+            self.lock[..., 0].masked_fill_(first[:n], -1)
+            snapshot = torch.cat((tick[..., None], self.onset[..., None], self.commanded), -1)
+            torch.where(match[:n, :, None], snapshot, self.lock, out=self.lock)
         release = torch.cat(
             (
                 torch.stack((tick, moving[:n, None].expand(-1, 4), valid[:n]), -1),
@@ -125,6 +159,7 @@ class PlacementTrace:
             (
                 self.release,
                 self.impact,
+                self.lock,
                 torch.stack((swing_hit[:n], touch_hit[:n]), -1),
             ),
             -1,
@@ -136,6 +171,7 @@ class PlacementTrace:
         self.count += accepted
         self.release.masked_fill_(landed[:n, :, None], 0)
         self.impact.masked_fill_(landed[:n, :, None], 0)
+        self.lock.masked_fill_(landed[:n, :, None], 0)
 
     def attach(self, rows):
         for row in rows:
@@ -178,6 +214,8 @@ def _decode(leg, sequence, values):
     pre = decision()
     impact, actual = int(next(data)), point()
     last = decision()
+    match, onset = int(next(data)), int(next(data))
+    locked = decision()
     result = {
         "foot": leg,
         "swing": sequence,
@@ -195,8 +233,29 @@ def _decode(leg, sequence, values):
         "impact_collision": bool(next(data)),
         "impact_fk_error_m": math.dist(last["commanded_fk_xy_m"], actual),
     }
-    if pre["confidence"] > 0:
-        result["candidate_error_m"] = math.dist(pre["candidate_xy_m"], actual)
+    if match:
+        # Trace ticks label post-physics samples. Decisions consumed on that
+        # transition are recorded at tick-1, just like the legacy proposal.
+        when = match - 1 if match > 0 else None
+        prediction = onset - 1 if match > 0 else None
+        deferred = match > release
+        status = "deferred" if deferred else "at_release"
+        if match < 0:
+            status = "missed"
+        elif locked["confidence"] <= 0:
+            status = "refused"
+        result.update(
+            lock_status=status,
+            deferred=deferred,
+            lock_tick=when,
+            lock_s=when * DT if when is not None else None,
+            prediction_tick=prediction,
+            prediction_s=prediction * DT if prediction is not None else None,
+            at_lock=locked if match > 0 else None,
+        )
+    scored = result.get("at_lock", pre)
+    if scored is not None and scored["confidence"] > 0:
+        result["candidate_error_m"] = math.dist(scored["candidate_xy_m"], actual)
         if last["confidence"] > 0:
-            result["candidate_shift_m"] = math.dist(pre["candidate_xy_m"], last["candidate_xy_m"])
+            result["candidate_shift_m"] = math.dist(scored["candidate_xy_m"], last["candidate_xy_m"])
     return result

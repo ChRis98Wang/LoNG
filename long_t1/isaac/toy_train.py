@@ -126,6 +126,20 @@ def configure_placement(cfg, method, resuming=False):
         cfg["ppo"].update(risk_field=0.0, placement_weight=0.5)
 
 
+def configure_control(cfg, mode, resuming=False):
+    """The controller and the actor's explicit state are part of the checkpoint."""
+    saved = cfg.get("foothold_control", "free")
+    if resuming and mode is not None and mode != saved:
+        raise ValueError("Cannot change foothold control on resume")
+    control = mode or saved
+    if control == "free":
+        return
+    if (control not in ("locked", "spatial") or not staged(cfg)
+            or cfg.get("placement", {}).get("method") not in ("probability", "clearance")):
+        raise ValueError("Use staged probability or clearance with locked/spatial control")
+    cfg["foothold_control"] = control
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Train LoNG-Toy-T1-v0 with a placement head or the original Risk Field"
@@ -134,6 +148,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--foothold-method", choices=(*METHODS, "pff15"),
                         help="Choose one toy placement head. Omit to keep the original Risk baseline.")
+    parser.add_argument("--foothold-control", choices=("free", "locked", "spatial"),
+                        help="E/F: per-tick baseline, swing lock, or odometric map plus swing lock.")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--scene", type=str)
     parser.add_argument("--seed", type=int, default=None)
@@ -157,6 +173,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.out = args.resume.parent
         elif args.foothold_method:
             args.out = Path("runs/placements") / args.foothold_method
+            if args.foothold_control in ("locked", "spatial"):
+                args.out = args.out.with_name(args.out.name + "-" + args.foothold_control)
         else:
             args.out = Path("runs/long_risk_gpu2")
     latest = args.out / "latest.pt"
@@ -174,6 +192,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raw_settings = load_settings(args.config)
         cfg = build_long_cfg_from_toy_yaml(raw_settings)
     configure_placement(cfg, args.foothold_method, ckpt is not None)
+    configure_control(cfg, args.foothold_control, ckpt is not None)
     if ("placement" in cfg or "pff" in cfg) and args.risk_weight is not None:
         parser.error("--risk-weight is for the original Risk baseline only")
     cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"

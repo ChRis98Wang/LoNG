@@ -1,6 +1,6 @@
 """Step-weighted metrics, with missing denominators left unreported."""
 
-from .placement_tracking import TRACK_KEYS
+from .placement_tracking import LOCK_KEYS, REAR_KEYS, TRACK_KEYS
 
 
 def aggregate(records):
@@ -25,4 +25,18 @@ def aggregate(records):
             totals["selected_hit_rate_2cm"] = sum(r["selected_hits_2cm"] for r in records) / n
         if moving:
             totals["selected_coverage"] = n / moving
+    if any("lock_at_release" in r for r in records):
+        totals.update({k: sum(row[k] for row in records) for k in LOCK_KEYS})
+        if moving:
+            totals["lock_missed_rate"] = totals["lock_missed"] / moving
+            totals["lock_deferred_rate"] = totals["lock_deferred"] / moving
+    if any("rear_moving_touchdowns" in r for r in records):
+        totals.update({k: sum(row[k] for row in records) for k in REAR_KEYS})
+        rear, picked = totals["rear_moving_touchdowns"], totals["rear_selected_tracked"]
+        if rear:
+            totals["rear_selected_coverage"] = picked / rear
+            totals["rear_clean_per_moving"] = totals["rear_selected_clean_hits_2cm"] / rear
+        if picked:
+            totals["rear_selected_hit_rate_2cm"] = totals["rear_selected_hits_2cm"] / picked
+            totals["rear_selected_error_mm"] = 1000 * totals["rear_selected_error_sum_m"] / picked
     return totals

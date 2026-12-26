@@ -1,7 +1,8 @@
 """Sensor-only policy replay. This module has no motor or simulator interface."""
 
-from collections import deque
 import math
+from collections import deque
+
 import torch
 
 from .isaac.frames import HeadToF
@@ -65,7 +66,7 @@ class Shadow:
         self.last = self.home.new_zeros(1, 12)
         self.state = self.model.initial_state(1)
         if "pff" not in self.cfg:
-            self.state = self.state[:2]
+            self.state = self.model.initial_actor_state(1)
         self.clock.reset(self.ids, phase=self.cfg["robot"]["initial_phase"])
         self.camera.restart()
         self.camera.reset(self.ids)
@@ -134,13 +135,19 @@ class Shadow:
         grid, timing = self.camera.actor.observe(body, now)
         if grid[:, 1].count_nonzero() < self.min_visible_cells:
             raise ValueError("Insufficient head ToF coverage in the policy grid")
+        grid = self.camera.recall(body, now, grid, timing)
         phase = old if self.moving is None else self.clock.step(self.moving)
-        self.obs = dict(proprio=proprio, goal=goal, phase=phase.features, grid=grid, timing=timing)
+        self.obs = {"proprio": proprio, "goal": goal, "phase": phase.features, "grid": grid, "timing": timing}
         self.moving = (goal[:, 2].expm1() > self.cfg["task"]["pos_tol_m"]) | (
             torch.atan2(goal[:, 4], goal[:, 3]).abs() > self.cfg["task"]["yaw_tol_rad"]
         )
         if "pff" in self.cfg:
             self.obs["estimated_step"] = self.odom.increment(before)
+        if self.cfg.get("foothold_control") in ("locked", "spatial"):
+            self.obs["odom_pose"] = self.odom.snapshot()
+            if self.camera.memory is not None:
+                candidates = self.model.placement.grid(proprio, goal)
+                self.obs["foothold_map"] = torch.stack(self.camera.memory.query(body, now, candidates), -1)
         action, self.state = self.model.act(self.obs, self.state)
         self.last = action.clamp(-1, 1)
         target = self.home + self.scale * self.last

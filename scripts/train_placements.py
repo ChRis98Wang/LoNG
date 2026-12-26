@@ -37,6 +37,10 @@ def _devices(requested: str) -> list[str]:
 
 
 def _command(args: argparse.Namespace, method: str) -> list[str]:
+    # Matrix jobs have unique directories and independent checkpoints.
+    name = method
+    method, _, control = name.partition("-")
+    options = ["--foothold-control", control, "--epochs", "3", "--lr", "2e-5"] if control else []
     return [
         sys.executable,
         "-u",
@@ -59,9 +63,10 @@ def _command(args: argparse.Namespace, method: str) -> list[str]:
         "--layout-seed",
         str(args.layout_seed),
         "--out",
-        str(args.out / method),
+        str(args.out / name),
         "--device",
         "cuda:0",
+        *options,
     ]
 
 
@@ -144,7 +149,9 @@ def _run(args: argparse.Namespace, devices: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", default="0", help="Logical indices within CUDA_VISIBLE_DEVICES, e.g. 0,1")
-    parser.add_argument("--methods", nargs="+", default=METHODS, help="Subset of " + ",".join(AVAILABLE))
+    parser.add_argument("--methods", nargs="+", help="Subset of " + ",".join(AVAILABLE))
+    parser.add_argument("--lock-matrix", action="store_true",
+                        help="Cross E/F with free, locked and spatial (3 epochs at 2e-5)")
     parser.add_argument("--envs", type=int, default=128)
     parser.add_argument("--steps", type=int, help="Override every rollout length (PFF15 32, others 64)")
     parser.add_argument("--minibatches", type=int, default=4)
@@ -155,9 +162,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Preview commands without writing files")
     args = parser.parse_args(argv)
     args.out = args.out.resolve()
+    if args.lock_matrix and args.methods:
+        parser.error("--lock-matrix defines its own methods")
+    args.methods = args.methods or METHODS
     args.methods = [name.strip() for group in args.methods for name in group.split(",")]
     if len(set(args.methods)) != len(args.methods) or any(name not in AVAILABLE for name in args.methods):
         parser.error("--methods must be a unique subset of " + ",".join(AVAILABLE))
+    if args.lock_matrix:
+        args.methods = [f"{method}-{control}" for control in ("free", "locked", "spatial")
+                        for method in ("probability", "clearance")]
     if min(args.envs, 64 if args.steps is None else args.steps, args.minibatches, args.iterations) < 1:
         parser.error("Environment, step, minibatch and iteration counts must be positive")
     try:

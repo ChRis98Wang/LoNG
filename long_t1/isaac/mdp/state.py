@@ -8,13 +8,14 @@ from isaaclab.utils.math import matrix_from_quat
 
 from ...odometry import LegOdometry, rotation
 from ...phase import PhaseClock, PhaseConfig
+from ...rollout_timing import section
 from ...task import BUDGET_S, Curriculum
 from ...terrain import SCENES
 from ..camera import validate_mount
 from ..env import rotate
-from ..staged import distance_gate, nonfoot_failure, staged
 from ..foothold import HeightIndex, ToySignals
 from ..frames import HeadToF
+from ..staged import distance_gate, nonfoot_failure, staged
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
 from ..world import FEET, WHEELS, courses, specification
@@ -69,6 +70,7 @@ class T1State:
         self.experimental = "toy_special" in settings or "toy" in settings
         self.risk = "toy" in settings
         self.pff = "pff" in settings
+        self.locked = settings.get("foothold_control") in ("locked", "spatial")
         self.placement = None
         self.placement_trace = None
         self.hazard_target = self.risk and settings["ppo"].get("risk_field", 0.25) > 0
@@ -77,8 +79,8 @@ class T1State:
             import os
 
             from ...placement import Lattice
-            from ..placement_trace import PlacementTrace
             from ..placement_labels import PlacementLabels
+            from ..placement_trace import PlacementTrace
             from ..placement_tracking import PlacementTracker
 
             self.lattice = Lattice().to(self.device)
@@ -238,7 +240,11 @@ class T1State:
         vc = foot_vel[..., :3] + torch.linalg.cross(foot_vel[..., 3:], offset - unit * self.radius)
         tangential = vc - (vc * unit).sum(-1, keepdim=True) * unit
         self.slip = tangential.norm(dim=-1) * (self.force > 5)
-        self.height, self.gap = ground_clearance(self.boxes, pos, feet)
+        # Empty stages only promote towards toys. Once toys enter the batch,
+        # use the full mixed-lane path even for surviving empty episodes.
+        empty_stage = self.staged and self.curriculum.stage_name in ("walk", "brake", "full")
+        self.active_boxes = self.boxes[:, :0] if empty_stage else self.boxes
+        self.height, self.gap = ground_clearance(self.active_boxes, pos, feet)
 
         q = data.joint_pos.torch[:, self.legs]
         v = data.joint_vel.torch
@@ -266,6 +272,8 @@ class T1State:
             if self.pff:
                 before = self.odom.snapshot()
             noisy, actor_goal, body, camera = self.odom.measure(sensors, clock.stance, command, ids)
+            if self.locked:
+                extra["odom_pose"] = self.odom.snapshot()
             if self.pff:
                 extra["estimated_step"] = self.odom.increment(before)
         elif self.corrupt:
@@ -285,7 +293,8 @@ class T1State:
             truth = body.clone()
             truth[:, :3, 3] = pos
             truth[:, :3, :3] = rotation(torch.stack((yaw * 0, yaw * 0, yaw), -1))
-            grid, timing, extra["clean_grid"] = self.camera.sample(self._read_tof, body, camera, truth)
+            with section("tof"):
+                grid, timing, extra["clean_grid"] = self.camera.sample(self._read_tof, body, camera, truth)
         elif advance:
             # Convert Isaac Lab XYZW to WXYZ only at the ToF projection boundary.
             grid, timing = self.camera.update(pos, quat.roll(1, dims=-1), self.boxes, source=self._read_tof)
@@ -299,12 +308,21 @@ class T1State:
             actor_goal = goal_features(xy_n, self.heading)
         elif not advance:
             extra["clean_grid"] = grid
-        targets = terrain_targets(
-            self.boxes, pos, yaw, feet, self.h0, lookup=self.lookup if self.experimental else None
-        )
+        with section("terrain"):
+            targets = terrain_targets(
+                self.active_boxes, pos, yaw, feet, self.h0,
+                lookup=self.lookup if self.experimental and not empty_stage else None,
+            )
         if self.placement is not None:
             candidates = self.lattice(noisy, actor_goal)
-            if self.staged and self.curriculum.stage_name != "toys":
+            if self.camera.memory is not None:
+                # The candidate positions depend on proprioception and goal only.
+                # Never reuse the simulator's lane geometry for this observation.
+                extra["foothold_map"] = (
+                    torch.stack(self.camera.memory.query(body, self.camera._now, candidates), -1)
+                    if advance else torch.zeros_like(candidates)
+                )
+            if empty_stage:
                 # Analytic empty-plane labels skip the landing, swing and
                 # support-path gathers. No sync/readback on the control path.
                 channels = 2 if self.labeler.ceilings is None else 3
@@ -323,9 +341,14 @@ class T1State:
             else:
                 labels = self.labeler(self.levels, pos, yaw, feet, candidates)
                 extra["placement_labels"] = labels
-            index, self.placement_valid = self.lattice.reference_index(labels)
-            # Store lane XY before the body moves. No label enters the actor.
-            ref = candidates.gather(2, index[..., None, None].expand(-1, -1, 1, 2)).squeeze(2)
+            # On an empty plane every offset is safe. The unique minimum
+            # displacement is the centre. Retain the same reward and traces.
+            if empty_stage:
+                self.placement_valid = torch.ones_like(candidates[..., 12, 0], dtype=torch.bool)
+                ref = candidates[..., 12, :]
+            else:
+                index, self.placement_valid = self.lattice.reference_index(labels)
+                ref = candidates.gather(2, index[..., None, None].expand(-1, -1, 1, 2)).squeeze(2)
             dx, dy = ref.unbind(-1)
             self.placement_target = pos[:, None, :2] + torch.stack(
                 (c[:, None] * dx - s[:, None] * dy, s[:, None] * dx + c[:, None] * dy), -1
@@ -394,7 +417,7 @@ class T1State:
             if self.signals.cfg.get("terminate_on_toy_contact", False):
                 self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])
             self.signals.update(
-                mask, load, self.foot_pos, self.boxes, self.pos, self.goals, self.near, self.failed
+                mask, load, self.foot_pos, self.active_boxes, self.pos, self.goals, self.near, self.failed
             )
         pose = self.near & (self.heading.abs() <= self.task["yaw_tol_rad"]) & ~self.failed
         self.arrived |= self.near

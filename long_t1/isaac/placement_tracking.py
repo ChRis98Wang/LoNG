@@ -1,5 +1,7 @@
 """Training-only T1 foot placement measurements at the 50 Hz policy rate."""
 
+from typing import NamedTuple
+
 import torch
 
 # All columns are additive across episodes. Divide tracked by moving touchdowns
@@ -14,6 +16,24 @@ TRACK_KEYS: tuple[str, ...] = (
     "placement_swing_collisions",
     "placement_touchdown_collisions",
 )
+
+# A partition of moving touchdowns, independent of the sampled trace budget.
+# An explicitly refused attempt takes precedence over its timing category.
+LOCK_KEYS = ("lock_at_release", "lock_deferred", "lock_refused", "lock_missed")
+
+
+REAR_KEYS = (
+    "rear_moving_touchdowns", "rear_selected_tracked", "rear_selected_error_sum_m",
+    "rear_selected_hits_2cm", "rear_selected_clean_hits_2cm",
+)
+
+
+class LockedChoice(NamedTuple):
+    """A snapshot of what the controller already decided, in lane coordinates."""
+
+    point: torch.Tensor
+    accepted: torch.Tensor
+    active: torch.Tensor
 
 
 class PlacementTracker:
@@ -42,6 +62,11 @@ class PlacementTracker:
         self._accepted = torch.zeros_like(self._valid)
         self._choice_error = torch.zeros_like(self._impact_error)
         self.selected = torch.zeros(n, 3, device=device)
+        self.rear = torch.zeros(n, len(REAR_KEYS), device=device)
+        self._waiting, self._attempted, self._deferred = torch.zeros(
+            3, n, 4, device=device, dtype=torch.bool
+        )
+        self.lock_counts = torch.zeros(n, len(LOCK_KEYS), device=device)
 
     def reset(self, ids):
         """Clear only the specified environments, including unfinished impacts."""
@@ -62,6 +87,11 @@ class PlacementTracker:
             self._accepted,
             self._choice_error,
             self.selected,
+            self.rear,
+            self._waiting,
+            self._attempted,
+            self._deferred,
+            self.lock_counts,
         ):
             value[ids] = 0
 
@@ -93,7 +123,8 @@ class PlacementTracker:
         # A one-tick impact followed by flight was part of the swing. Attribute
         # any toy hit on that tick to the swing instead of losing it to debounce.
         bounced = self._airborne & self._pending & low
-        in_flight = self._releasing | (self._airborne & ~self._pending & ~high)
+        in_flight_now = self._airborne & ~self._pending & ~high
+        in_flight = self._releasing | in_flight_now
         swing_hit = (in_flight & toy) | (bounced & (self._impact_toy | toy))
         self._swing_toy = torch.where(first, toy, self._swing_toy | swing_hit)
         self._impact_toy = torch.where(impact, toy, self._impact_toy)
@@ -109,9 +140,29 @@ class PlacementTracker:
         swing_collision = landed & self._swing_toy
         impact_collision = landed & (self._impact_toy | toy)
         clean = hit & ~swing_collision & ~impact_collision
+        # A phase-based attempt can start after physical unloading. Match its
+        # first active sample, including refusals. Close the window before the
+        # first impact, even if the contact later bounces. This is post-action
+        # accounting only: force and true pose never reach the controller.
+        match = None
+        if isinstance(choice, LockedChoice):
+            eligible = first | (self._waiting & ((self._releasing & low) | in_flight_now))
+            match = eligible & choice.active
+            self._waiting = eligible & ~choice.active
+            self._attempted = (self._attempted & ~first) | match
+            self._deferred = (self._deferred & ~first) | (match & ~first)
+            self._choice = torch.where(match[..., None], choice.point, self._choice)
+            self._accepted = (self._accepted & ~first) | (match & choice.accepted)
+            outcomes = (
+                self._accepted & ~self._deferred,
+                self._accepted & self._deferred,
+                self._attempted & ~self._accepted,
+                ~self._attempted,
+            )
+            self.lock_counts.add_((torch.stack(outcomes, -1) & commanded[..., None]).sum(1))
         if trace is not None:
             trace.observe(ticks, first, impact, landed, moving, valid, targets, feet,
-                          swing_collision, impact_collision)
+                          swing_collision, impact_collision, **({} if match is None else {"match": match}))
         columns = (
             tracked,
             error,
@@ -136,17 +187,21 @@ class PlacementTracker:
         miss = ((error - 0.02) / 0.08).clamp(0.0, 1.0).masked_fill(hit, 0.0)
         self.reward = -0.01 * miss.sum(dim=1)
         if choice is not None:
-            # Freeze the actual pre-action proposal at first unloading. Preserve
-            # the existing oracle counters for comparison. No changing target in flight.
-            point, accepted = choice
-            self._choice = torch.where(first[..., None], point, self._choice)
-            self._accepted = torch.where(first, accepted, self._accepted)
+            # Legacy, per-tick selectors are scored at the first unloading.
+            # Locked choices were already paired above. Keep oracle counts separate.
+            if not isinstance(choice, LockedChoice):
+                point, accepted = choice
+                self._choice = torch.where(first[..., None], point, self._choice)
+                self._accepted = torch.where(first, accepted, self._accepted)
             actual = (feet[..., :2] - self._choice).norm(dim=-1)
             self._choice_error = torch.where(impact, actual, self._choice_error)
             selected = commanded & self._accepted
             miss_m = torch.where(selected, self._choice_error, 0.0)
             reached = selected & (miss_m <= 0.020001)
             self.selected += torch.stack((selected, miss_m, reached), dim=-1).sum(1)
+            clean_selected = reached & ~swing_collision & ~impact_collision
+            metrics = torch.stack((commanded, selected, miss_m, reached, clean_selected), dim=-1)
+            self.rear += metrics[:, 2:].sum(1)
             # Abstention falls back to the reference cost. Smooth tail beyond
             # 10 cm to distinguish poor execution from a slightly late touchdown.
             measured = torch.where(selected, miss_m, error)

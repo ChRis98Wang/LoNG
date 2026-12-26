@@ -66,6 +66,12 @@ def setup(device, threads, seed):
 
 def make_model(cfg, device):
     train = cfg["train"]
+    control = cfg.get("foothold_control", "free")
+    if control != "free" and (
+        control not in ("locked", "spatial") or cfg.get("placement", {}).get("method") not in
+        ("probability", "clearance") or cfg["phase"]["sync_gain"] or "pff" in cfg
+    ):
+        raise ValueError("Locked footholds require E/F and a sensor-only phase clock")
     if "pff" in cfg:
         from .pff import PFF
 
@@ -81,7 +87,7 @@ def make_model(cfg, device):
         if not cfg["phase"]["encode_duty"] and cfg["phase"]["duty"] != 0.6:
             raise ValueError("Non-default duty requires encoded gait phase")
     model = LoNG(
-        hidden=train["hidden"], initial_std=train["initial_std"],
+        hidden=train["hidden"], initial_std=train["initial_std"], foothold_control=control,
         use_risk_field="toy" in cfg and placement is None,
         placement_method=placement["method"] if placement is not None else None,
         action_scale=cfg.get("robot", {}).get("action_scale", (0.20, 0.28, 0.32)),
@@ -111,6 +117,13 @@ def save(path, cfg, iteration, model, optimizer, curriculum):
     torch.save({"config": cfg, "iteration": iteration, "model": model.state_dict(),
                     "optimizer": optimizer.state_dict(), "curriculum": asdict(curriculum)}, temp)
     os.replace(temp, path)
+
+
+def append_episodes(path, iteration, records):
+    """One append per rollout. Keep each episode on its own complete JSONL line."""
+    with Path(path).open("a", encoding="utf-8") as stream:
+        stream.writelines(json.dumps(dict(iteration=iteration, **row), ensure_ascii=False,
+                                     allow_nan=False) + "\n" for row in records)
 
 
 def write_json(path, item, append=False):

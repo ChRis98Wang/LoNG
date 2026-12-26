@@ -2,7 +2,7 @@
 
 import torch
 
-from ..placement_tracking import TRACK_KEYS
+from ..placement_tracking import LOCK_KEYS, REAR_KEYS, TRACK_KEYS
 from ..task import DT
 from ..toy_world import TOY_COUNTS, TOY_SCENES, scene_stage
 from .state import indices, task_state
@@ -98,7 +98,14 @@ def episode_records(state, ids):
             row.update(detail)
     if getattr(state, "placement_trace", None) is not None:
         if state.placement_trace.score_policy:
-            for row, (n, err, hits) in zip(rows, state.placement.selected[ids].tolist(), strict=True):
+            samples = [state.placement.selected, state.placement.rear]
+            if state.locked:
+                samples.append(state.placement.lock_counts)
+            packed = torch.cat([x[ids] for x in samples], -1)
+            for row, (n, err, hits, *rest) in zip(rows, packed.tolist(), strict=True):
                 row.update(selected_tracked=int(n), selected_error_sum_m=err, selected_hits_2cm=int(hits))
+                row.update(zip(REAR_KEYS, rest[:len(REAR_KEYS)], strict=True))
+                if state.locked:
+                    row.update(zip(LOCK_KEYS, map(int, rest[len(REAR_KEYS):]), strict=True))
         state.placement_trace.attach(rows)
     return rows

@@ -2,7 +2,9 @@
 
 import torch
 from torch.nn import functional as F
+
 from ..odometry import rotation
+from ..spatial import SpatialMemory
 from .tof import TensorToF
 
 
@@ -12,6 +14,7 @@ class FrameBuffer:
     def __init__(self, n, device, max_age):
         x, y = torch.meshgrid(torch.arange(40, device=device), torch.arange(30, device=device), indexing="ij")
         self.xy = torch.stack((x.flatten() - 7.5, y.flatten() - 14.5), -1) * 0.05
+        self._identity = torch.arange(1200, device=device)
         self.grid = torch.zeros(n, 2, 40, 30, device=device)
         self.pose = torch.eye(4, device=device).repeat(n, 1, 1)
         self.stamp = torch.full((n,), -torch.inf, device=device, dtype=torch.float64)
@@ -43,7 +46,9 @@ class FrameBuffer:
         h, valid = self.grid.flatten(2).unbind(1)
         h = h + (self.pose[:, 2, 3] - body[:, 2, 3])[:, None]
         chosen = (valid > 0) & ok[:, None] & (ix >= 0) & (ix < 40) & (iy >= 0) & (iy < 30)
-        idx = (ix * 30 + iy).masked_fill(~chosen, 0)
+        # A miss contributes -inf anywhere. Spread neutral writes across bins
+        # instead of sending all unknown pixels to one contended atomic.
+        idx = torch.where(chosen, ix * 30 + iy, self._identity)
         out = torch.full_like(h, -torch.inf)
         out.scatter_reduce_(1, idx, h.masked_fill(~chosen, -torch.inf), reduce="amax")
         known = torch.isfinite(out)
@@ -60,13 +65,23 @@ class HeadToF(TensorToF):
             "visual_dr_t1v2", cfg.get("toy", {}).get("domain_randomization", {}).get("visual", {})
         )
         self.corrupt = corrupt
-        self.max_lag = 0
+        # Possible delivery ticks come from static configuration, never a GPU
+        # readback. The actual choice stays per robot and per reset as before.
+        self._delays = {0}
         if corrupt:
             if "heavy" in self.visual:
-                self.max_lag = round(max(max(self.visual[t]["delay_ms"]) for t in ("heavy", "light")) / 20)
+                self._delays = {
+                    round(ms / 20) for level in ("light", "heavy") for ms in self.visual[level]["delay_ms"]
+                }
             else:
-                self.max_lag = round(self.visual["delay_range_s"][1] / 0.02)
+                lo, hi = self.visual["delay_range_s"]
+                self._delays = set(range(round(lo / 0.02), round(hi / 0.02) + 1))
+        self.max_lag = max(self._delays)
+        self._has_unreset = True  # A row not yet randomized starts with zero delay.
         self.actor = FrameBuffer(n, device, self.sensor.max_age)
+        self.memory = None
+        if cfg.get("foothold_control") == "spatial":
+            self.memory = SpatialMemory(n, device, max_age=self.sensor.max_age)
         self.critic = FrameBuffer(n, device, self.sensor.max_age)
         self.lag = torch.zeros(n, dtype=torch.long, device=device)
         self.params = torch.zeros(n, 11, device=device)
@@ -82,7 +97,11 @@ class HeadToF(TensorToF):
 
     def reset(self, ids, heavy=0.3):
         super().reset(ids)
+        if len(ids) == self.n:
+            self._has_unreset = False
         self.actor.reset(ids)
+        if self.memory is not None:
+            self.memory.reset(ids, now=self._now)
         self.critic.reset(ids)
         for *_, valid in self.pending:
             valid[ids] = False
@@ -165,6 +184,14 @@ class HeadToF(TensorToF):
             z = z + p[:, 6, None, None] + noise * z * p[:, 7, None, None]
         return z.masked_fill(~valid, 0), cam
 
+    def recall(self, body, now, grid, timing, **schedule):
+        """Share precisely the same odometric preprocessor in sim and replay."""
+        if self.memory is None:
+            return grid
+        return self.memory.fuse(
+            self.actor.grid, self.actor.pose, self.actor.stamp, body, now, grid, timing, **schedule
+        )
+
     def raster(self, depth, camera, body, stamp):
         self.sensor.reset()
         self.sensor.push(depth, camera, stamp)
@@ -175,17 +202,39 @@ class HeadToF(TensorToF):
         self._tick += 1
         self.total_steps += 1
         self._now.fill_(self._tick * 0.02)
+        view = None
         if self._tick % 5 == 0:
             depth, extrinsic = source()
             valid = torch.ones_like(self.lag, dtype=torch.bool)
             clean = self.raster(depth, extrinsic, truth, self._now)
             self.critic.push(clean, truth, self._now, valid)
+            # Already in the current yaw frame. The critic does not use timing.
+            self.critic.fresh.zero_()
             if self.corrupt:
                 depth, camera = self.corrupt_frame(depth, camera)
             grid = self.raster(depth, camera, body, self._now)
-            self.pending.append((self._tick, grid, body, valid))
-        for tick, grid, pose, valid in self.pending:
-            self.actor.push(grid, pose, tick * 0.02, valid & (self.lag == self._tick - tick))
-        self.pending = [packet for packet in self.pending if self._tick - packet[0] < max(self.max_lag, 6)]
+            if self.memory is not None:
+                # The current view and a future delayed write use identical
+                # odometric cell indices. Cache only the pending packet's pair.
+                view = self.memory.crop_address(body)
+            self.pending.append((self._tick, grid, body, view, valid))
+        else:
+            clean = self.critic.observe(truth, self._now)[0]
+
+        deliveries = 0
+        address = None
+        for tick, grid, pose, indices, valid in self.pending:
+            delay = self._tick - tick
+            if delay in self._delays or (delay == 0 and self._has_unreset):
+                self.actor.push(grid, pose, tick * 0.02, valid & (self.lag == delay))
+                address = indices
+                deliveries += 1
+        self.pending = [packet for packet in self.pending if self._tick - packet[0] < self.max_lag]
         grid, timing = self.actor.observe(body, self._now)
-        return grid, timing, self.critic.observe(truth, self._now)[0]
+        # Multiple exposures can mature together for delay sets like {0, 5}.
+        # Fall back to the per-row actor pose in that case, never the latest pose.
+        fused = self.recall(
+            body, self._now, grid, timing, delivery=deliveries > 0,
+            exposure_address=address if deliveries == 1 else None, view_address=view,
+        )
+        return fused, timing, clean

@@ -141,3 +141,20 @@ def test_pff_is_opt_in_with_shorter_sequence(tmp_path, capsys, monkeypatch):
     assert f.startswith("CUDA_VISIBLE_DEVICES=6 ")
     assert launcher.main([*args, "--steps", "48"]) == 0
     assert capsys.readouterr().out.count("--steps 48") == 2
+
+
+def test_six_lock_jobs_are_independent(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,1,7,5,6,0")
+    out = tmp_path / "lock"
+    assert launcher.main(["--lock-matrix", "--gpus", "0,1,2,3,4,5", "--out", str(out), "--dry-run"]) == 0
+    _, *lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 6 and not out.exists()
+    for i, line in enumerate(lines):
+        method = ("probability", "clearance")[i % 2]
+        mode = ("free", "locked", "spatial")[i // 2]
+        assert line.startswith("CUDA_VISIBLE_DEVICES=" + "417560"[i])
+        assert f"--out {out / (method + '-' + mode)}" in line
+        assert f"--foothold-method {method}" in line
+        assert f"--foothold-control {mode} --epochs 3 --lr 2e-5" in line
+    with pytest.raises(SystemExit):
+        launcher.main(["--lock-matrix", "--methods", "direct", "--dry-run"])

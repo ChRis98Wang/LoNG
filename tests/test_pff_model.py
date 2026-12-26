@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+
 from long_t1.pff import BANK, PFF, RECENT, ROW, SLOTS, _bank, _mirror
 
 
@@ -37,8 +38,25 @@ def observations(t, n):
     return obs
 
 
+@torch.no_grad()
+def test_pff_cold_start_rejects_unsupervised_field_and_restores_checkpoint():
+    model = PFF()
+    y = torch.randn(32, model.field.in_features) * 7
+    mean, logits = model._actions(y)
+    assert not logits.any() and not model.select(logits)[1].any()
+    torch.testing.assert_close(mean, model.policy_head(torch.cat((y, y.new_zeros(32, 12)), -1)))
+    model.field.bias.fill_(-4.0)
+    restored = PFF()
+    restored.load_state_dict(model.state_dict(), strict=True)
+    assert (restored.select(restored.field(y))[1] == 1).all()
+    torch.testing.assert_close(restored._actions(y)[0], model._actions(y)[0])
+
+
 def test_replay_matches_rollout_across_resets_and_receives_gradients():
     m = PFF()
+    # Exercise nonconstant scores, as after geometry training.
+    with torch.no_grad():
+        m.field.weight.normal_(0, 0.03)
     obs = observations(17, 3)
     done = torch.zeros(17, 3, dtype=torch.bool)
     done[4, 0] = done[6, 1] = done[7, 1] = done[-1, 2] = True

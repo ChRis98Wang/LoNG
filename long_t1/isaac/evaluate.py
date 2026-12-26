@@ -85,7 +85,7 @@ def evaluate(
         obs, _ = env.reset()
         state = model.initial_state(episodes)
         if "pff" not in cfg:
-            state = state[:2]
+            state = model.initial_actor_state(episodes)
         initial = env.command_manager.get_command("goal").tolist()
         trace = getattr(env.command_manager.get_term("goal").state, "placement_trace", None)
         while len(rows) < episodes:
@@ -136,6 +136,7 @@ def evaluate(
             {
                 "iteration": iteration,
                 "placement": cfg.get("placement"),
+                "foothold_control": cfg.get("foothold_control", "free"),
                 "pff": cfg.get("pff"),
                 "seed": seed,
                 "scene": scene,
