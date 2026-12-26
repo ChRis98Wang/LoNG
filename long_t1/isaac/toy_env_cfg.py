@@ -12,7 +12,13 @@ from . import mdp
 from .mdp.toy_state import T1ToyState
 from .t1_env_cfg import T1EnvCfg, T1SceneCfg, newton_physics, static_box
 from .toy_camera import toy_ray_mesh_cfg
-from .toy_world import MAX_TOY_BOXES, TOY_BUDGET_S, ToyFieldSpec, toy_courses
+from .toy_world import (
+    MAX_TOY_BOXES,
+    TOY_BUDGET_S,
+    ToyFieldSpec,
+    course_key,
+    toy_courses,
+)
 
 
 @configclass
@@ -108,9 +114,11 @@ class T1ToyEnvCfg(T1EnvCfg):
         self.episode_length_s = (
             max(TOY_BUDGET_S.values()) if toy_scene == "curriculum" else TOY_BUDGET_S[toy_scene]
         )
+        staged = self.settings.get("toy", {}).get("curriculum", {}).get("staged", False)
+        key = course_key(toy_scene, staged)
         self.scene.ray_mesh = toy_ray_mesh_cfg(
-            scene_name=toy_scene,
+            scene_name=key,
             layout_seed=toy_seed,
             max_boxes=MAX_TOY_BOXES,
         )
-        self.scene.configure_course(toy_scene, toy_seed)
+        self.scene.configure_course(key, toy_seed)

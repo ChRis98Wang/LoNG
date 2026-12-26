@@ -4,6 +4,7 @@ import torch
 
 from ..placement_tracking import TRACK_KEYS
 from ..task import DT
+from ..toy_world import TOY_COUNTS, TOY_SCENES, scene_stage
 from .state import indices, task_state
 
 
@@ -80,6 +81,24 @@ def episode_records(state, ids):
                     light_touch_ok=bool(ok and clean),
                     zero_collision=bool(ok and not events),
                 )
+        if name.startswith("toy_"):
+            rows[-1].update(
+                stage=scene_stage(name),
+                toy_count=TOY_COUNTS[TOY_SCENES.index(name)] if name in TOY_SCENES else 0,
+            )
         if state.scene_name == "curriculum" and int(j) == state.curriculum.level:
-            state.record(name, bool(ok), bool(settled), bool(clean))
+            # Only count completed rows from the active stage. Surviving rows retain
+            # their previous lane, deadline, goal and scoring until their own reset.
+            if scene_stage(name) == "walk":
+                state.curriculum.record(bool(rows[-1]["reached"] and not bad), not bad)
+            else:
+                state.record(name, bool(ok), bool(settled), bool(clean))
+    if getattr(state, "toy_audit", None) is not None:
+        for row, detail in zip(rows, state.toy_audit.records(state, ids), strict=True):
+            row.update(detail)
+    if getattr(state, "placement_trace", None) is not None:
+        if state.placement_trace.score_policy:
+            for row, (n, err, hits) in zip(rows, state.placement.selected[ids].tolist(), strict=True):
+                row.update(selected_tracked=int(n), selected_error_sum_m=err, selected_hits_2cm=int(hits))
+        state.placement_trace.attach(rows)
     return rows

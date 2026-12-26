@@ -18,4 +18,11 @@ def aggregate(records):
     if steps:
         totals["placement_swing_contact_rate"] = totals["placement_swing_collisions"] / steps
         totals["placement_landing_contact_rate"] = totals["placement_touchdown_collisions"] / steps
+    if any("selected_tracked" in r for r in records):
+        n = totals["selected_tracked"] = sum(r["selected_tracked"] for r in records)
+        if n:
+            totals["selected_error_mm"] = 1000 * sum(r["selected_error_sum_m"] for r in records) / n
+            totals["selected_hit_rate_2cm"] = sum(r["selected_hits_2cm"] for r in records) / n
+        if moving:
+            totals["selected_coverage"] = n / moving
     return totals

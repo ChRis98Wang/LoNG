@@ -7,6 +7,8 @@ from pathlib import Path
 import torch
 
 from .ppo import PPOConfig, update
+from .experiment import record_run
+from .isaac.staged import tune_lr
 from .run import (
     add_phase_args,
     load_config,
@@ -23,17 +25,23 @@ from .terrain import SCENES
 
 
 @torch.no_grad()
-def collect(env, model, state, obs, steps, device):
+def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
     """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
+    means, routes = [], []
     state0 = state
     autoreset = getattr(env, "autoreset", False)
     batch = {key: v.new_empty((steps,*v.shape)) for key,v in obs.items()}
     actions, logps, values, rewards, terminal, timeout = [], [], [], [], [], []
     finals, records = [], []
+    trace = getattr(env, "placement_trace", None)
     for tick in range(steps):
         for key,v in obs.items():
             batch[key][tick].copy_(v)
-        out = model(obs, state)
+        out = model(obs, state) if trace is None else model(obs, state, placement_trace=trace)
+        if policy_snapshot is not None:
+            means.append(out.mean)
+        if getattr(model, "_pff_routes", None) is not None:
+            routes.append(model._pff_routes)
         sample = out.dist.sample()
         actions.append(sample)
         logps.append(out.dist.log_prob(sample))
@@ -57,6 +65,11 @@ def collect(env, model, state, obs, steps, device):
             if not autoreset:
                 next_obs = env.reset(done)
         obs = on_device(next_obs, device)
+    if policy_snapshot is not None:
+        # LoNG uses one state-independent 12-vector of standard deviations per rollout.
+        policy_snapshot.update(old_mean=torch.stack(means), old_std=out.dist.stddev[0].clone())
+    if routes:
+        batch["pff_routes"] = torch.stack(routes)
     value = torch.stack(values)
     future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
     for tick, ids, v in finals:
@@ -181,6 +194,13 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
     if "toy" in cfg:
         cfg["toy_outcome_schema"] = "settled-v1"
     out.mkdir(exist_ok=True, parents=True)
+    experiment = record_run(
+        out, cfg, start, train["iterations"], baseline="risk",
+        curriculum=env.curriculum, resume=ckpt is not None,
+    )
+    if experiment:
+        print(f"experiment={experiment['experiment_id']} method={experiment['method']} "
+              f"stage={experiment['stage']} revision={experiment['git']['commit']}", flush=True)
     write_json(out / f"settings_{start:07d}.json", cfg)
     print(f"device={device} physics={physics} camera=tof_main "
           f"resolution={camera['width']}x{camera['height']} n={n} H={steps} hidden={model.hidden} "
@@ -193,17 +213,31 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
-        batch, state, obs, records = collect(env, model, state, obs, steps, device)
+        policy_snapshot = {}
+        batch, state, obs, records = collect(
+            env, model, state, obs, steps, device, policy_snapshot=policy_snapshot
+        )
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t1 = time.perf_counter()
-        metrics = update(model, optimizer, *batch, cfg=ppo)
+        # Do not train the field to predict constant "safe" on empty courses.
+        # Empty stages only advance, so ending a rollout in one implies all
+        # its sampled lanes are empty. PFF also masks rows during transitions.
+        if getattr(env.curriculum, "stage_name", None) in ("walk", "brake", "full"):
+            policy_snapshot["geometry_weight"] = 0.0
+        metrics = update(model, optimizer, *batch, cfg=ppo, **policy_snapshot)
+        if "toy" in cfg:
+            metrics["geometry_weight"] = policy_snapshot.get("geometry_weight", 1.0)
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t2 = time.perf_counter()
         metrics.update(collect_samples_per_s=round(n*steps/(t1-t0),1),
                        update_samples_per_s=round(n*steps/(t2-t1),1))
+        # Null means no rejected minibatch. Older logs may omit the fields entirely.
+        for key in ("stop_kl", "stop_exact_kl", "stop_kl_top_share"):
+            metrics.setdefault(key, None)
         metrics.update(iteration=it, samples=n*steps, episodes=len(records),
+                       num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
                        update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
                        reward_stab=batch[5][..., 0].mean().item(),
@@ -213,6 +247,14 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                        positive_nav_fraction=(batch[5][..., 1] > 0).float().mean().item())
         if torch.device(device).type == "cuda":
             metrics["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)
+            metrics["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved(device)/2**20)
+        tune_lr(train, optimizer, metrics)
+        if experiment:
+            metrics["experiment_id"] = experiment["experiment_id"]
+            metrics["method"] = experiment["method"]
+        if hasattr(env.curriculum, "stage_name"):
+            metrics["stage"] = env.curriculum.stage_name
+            metrics["toy_count"] = env.curriculum.toy_count
         if records:
             for reason in ("success", "failure", "timeout"):
                 metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)
@@ -224,7 +266,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                     metrics[key]=sum(values)/len(values)
             if any("toy_peak_n" in r for r in records):
                 metrics["toy_peak_n"]=max(r.get("toy_peak_n",0) for r in records)
-            if "placement" in cfg:
+            if "placement" in cfg or "pff" in cfg:
                 from .isaac.placement_summary import aggregate
 
                 metrics.update(aggregate(records))
@@ -235,7 +277,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             if "toy" in cfg:
                 cfg["camera_ticks"] = env.env.command_manager.get_term("goal").state.camera.total_steps
             save(latest, cfg, it, model, optimizer, env.curriculum)
-        del batch
+        del batch, policy_snapshot
 
 
 if __name__ == "__main__":

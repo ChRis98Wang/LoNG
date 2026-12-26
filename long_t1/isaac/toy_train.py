@@ -21,6 +21,7 @@ from ..placement import METHODS, SCHEMA
 from ..ppo import PPOConfig
 from ..run import RISK_SCHEMA, load_config, make_model, setup
 from . import toy_register
+from .staged import configure, staged
 
 
 def load_settings(path: Path) -> dict[str, Any]:
@@ -94,7 +95,7 @@ def build_long_cfg_from_toy_yaml(
         isaac_dst["camera_name"] = str(scene_src["camera_name"])
     if "depth_mode" in scene_src:
         isaac_dst["depth_mode"] = str(scene_src["depth_mode"])
-    return cfg
+    return configure(cfg)
 
 
 def build_ppo_config(cfg: dict[str, Any]) -> PPOConfig:
@@ -113,10 +114,14 @@ def build_ppo_config(cfg: dict[str, Any]) -> PPOConfig:
 
 def configure_placement(cfg, method, resuming=False):
     """Lock method identity on resume, including equal-shaped probability/clearance heads."""
-    saved = cfg.get("placement", {}).get("method")
+    saved = "pff15" if "pff" in cfg else cfg.get("placement", {}).get("method")
     if resuming and method is not None and method != saved:
         raise ValueError("Cannot change foothold method on resume")
-    if not resuming and method is not None:
+    if not resuming and method == "pff15":
+        cfg["pff"] = {"schema": "t1-pff-v1", "recent": 64, "long": 136}
+        cfg["train"].update(hidden=448, num_envs=128, steps=32)
+        cfg["ppo"].update(risk_field=0.0, placement_weight=0.5)
+    elif not resuming and method is not None:
         cfg["placement"] = {"method": method, "schema": SCHEMA}
         cfg["ppo"].update(risk_field=0.0, placement_weight=0.5)
 
@@ -127,7 +132,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument("--config", type=Path, default=Path("configs/toy_isaac.yaml"))
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--foothold-method", choices=METHODS,
+    parser.add_argument("--foothold-method", choices=(*METHODS, "pff15"),
                         help="Choose one toy placement head. Omit to keep the original Risk baseline.")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--scene", type=str)
@@ -142,6 +147,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--risk-weight", type=float, default=None,
                         help="Risk loss coefficient. Zero disables both supervision and the action residual.")
     parser.add_argument("--layout-seed", type=int)
+    parser.add_argument("--start-stage", choices=("walk", "brake", "full", "toys"),
+                        help="Fresh curriculum start only, never rewrites a resumed curriculum.")
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
 
@@ -167,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raw_settings = load_settings(args.config)
         cfg = build_long_cfg_from_toy_yaml(raw_settings)
     configure_placement(cfg, args.foothold_method, ckpt is not None)
-    if "placement" in cfg and args.risk_weight is not None:
+    if ("placement" in cfg or "pff" in cfg) and args.risk_weight is not None:
         parser.error("--risk-weight is for the original Risk baseline only")
     cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"
 
@@ -177,6 +184,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     train = cfg["train"]
     if args.scene:
         cfg["toy"]["scene"]["name"] = args.scene
+    if args.start_stage is not None:
+        if ckpt or not staged(cfg) or cfg["toy"]["scene"]["name"] != "curriculum":
+            parser.error("--start-stage needs a fresh staged curriculum")
+        cfg["toy"]["curriculum"]["start_stage"] = args.start_stage
     if args.seed is not None:
         train["seed"] = args.seed
     if args.num_envs is not None:
@@ -189,6 +200,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         train["device"] = args.device
     if args.lr is not None:
         train["lr"] = args.lr
+        if train.get("adaptive_kl"):
+            train["lr_ceiling"] = args.lr
     if args.epochs is not None:
         train["epochs"] = args.epochs
     if args.minibatches is not None:

@@ -218,7 +218,11 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
             self.scene.contact_sensor.history_length = self.decimation
             self.scene.contact_sensor.filter_shape_prim_expr = ["{ENV_REGEX_NS}/Floor.*"]
             self.observations.critic.clean_grid = ObsTerm(func=mdp.snapshot, params={"key": "clean_grid"})
-            if "placement" in self.settings:
+            if "pff" in self.settings:
+                self.observations.policy.estimated_step = ObsTerm(func=mdp.snapshot, params={"key": "estimated_step"})
+                self.observations.critic.pff_labels = ObsTerm(func=mdp.snapshot, params={"key": "pff_labels"})
+                self.observations.critic.pff_valid = ObsTerm(func=mdp.snapshot, params={"key": "pff_valid"})
+            elif "placement" in self.settings:
                 self.observations.critic.placement_labels = ObsTerm(
                     func=mdp.snapshot, params={"key": "placement_labels"}
                 )
