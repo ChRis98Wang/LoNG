@@ -155,7 +155,7 @@ def test_render_and_headless_movie(tmp_path):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("Optional ffmpeg not available")
     path = tmp_path / "preview.mp4"
-    argv = ["--checkpoint", "unused.pt", "--no-window", "--video", str(path)]
+    argv = ["--dashboard", "--checkpoint", "unused.pt", "--no-window", "--video", str(path)]
     with play.output(play.parse(argv)) as show:
         for _ in range(3):
             assert show(frame)
@@ -271,6 +271,7 @@ def test_checkpoint_to_two_autoreset_episodes(monkeypatch, tmp_path, capsys):
     )
     play.main(
         [
+            "--dashboard",
             "--checkpoint",
             str(snapshot),
             "--device",

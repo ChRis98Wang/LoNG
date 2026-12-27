@@ -88,6 +88,7 @@ def test_rollout_layout_selection_and_tof(
 ):
     args = play.parse(
         [
+            "--dashboard",
             "--checkpoint",
             "test.pt",
             "--backend",

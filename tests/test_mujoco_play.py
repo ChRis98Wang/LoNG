@@ -36,6 +36,7 @@ def test_native_loop(monkeypatch, spatial):
 
     args = play.parse(
         [
+            "--dashboard",
             "--checkpoint",
             "x",
             "--backend",
@@ -92,6 +93,7 @@ def test_native_loop(monkeypatch, spatial):
 
 def test_mujoco_toy_contact_persists_for_next_frame():
     import torch
+
     from long_t1.mujoco_audit import ContactAudit
 
     goal = (3.27, 0, 0)

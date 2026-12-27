@@ -1,10 +1,28 @@
-# Play V15 · 同屏查看 T1、主 ToF 和落足预测
+# Play V16 · Isaac Lab 3.1 原生窗口
+
+六路任务共用 `LoNG-Toy-T1-v0` 和 `ManagerBasedRLEnv`。回放默认用训练时的 Newton MJWarp 物理和 Isaac Lab 的 Newton GL 窗口，单环境运行。窗口保留原生视角操作，镜头随机器人平移。右上角只显示一幅可拖动的灰度 ToF。关闭主窗口即可退出。
+
+在有桌面的 Isaac Lab 3.1 训练环境，进入本分支最新源码目录。可从旧目录直接读取权重。以下命令固定四个玩具的形状和位置，方便切换权重对比。
+
+```bash
+python -m long_t1.isaac.play --checkpoint runs/mixed14/4004/spatial/latest.pt \
+  --scene toy_l0_4 --layout-seed 2026 --random-shapes --layout-variant 0
+```
+
+- 默认 `--backend isaaclab --device cuda:0`。省略场景和布局选项会读取存档场景。使用 `--episodes 5` 并去掉 `--layout-variant 0` 可采样不同布局。
+- 主 ToF 来自头部 `tof_main`，288×190，光轴 Z，10 Hz。按 50 Hz 策略使用的曝光时间戳取出生成地形网格的那一帧。未交付或过期显示黑色，帧间保持上一幅有效图。近白远暗，空洞和量程外为黑，显示不修改网络输入。
+- 玩具训练量程为 0.25–6 m。旧存档若不同则提示并沿用存档。仿真使用 87°×58° 视场、机身坐标 (0.286, 0, −0.014) m、向下 7.5°。视场和噪声参数沿用项目配置，仍需实机标定。默认 `--dr-mode checkpoint`，可选 `clean` 关闭扰动做对照。
+- 原厂网格优先读本地，离线传 `--mesh-dir /path/to/meshes`。缺少本地文件时首次下载并校验约 45 MB。视觉层在回放临时目录生成，保留训练用碰撞体、光学坐标系和独立的地面与玩具射线网格。
+- 录制用 `--video play.mp4`。无桌面时再加 `--no-window`，需要可用的 EGL 和 ffmpeg。仅在单独做 MuJoCo 对照时添加 `--backend mujoco --device cpu`。
+- 需要旧版 UWB、风险图、落足和地图诊断时才加 `--dashboard`。以下历史示例已显式启用该选项。原生 Isaac Lab 窗口无需 OpenCV。
+
+## 可选的 V15 诊断面板（仅限 `--dashboard`）
 
 在更新后的 LoNG 源码根目录运行。可以直接读取原目录中的存档，无需迁移权重或重启训练。原来单独复制出来的 Play 目录可能还在导入旧代码。
 
 ```bash
 python -m pip install -e '.[play]'
-python -m long_t1.isaac.play --backend mujoco --device cpu \
+python -m long_t1.isaac.play --dashboard --backend mujoco --device cpu \
   --checkpoint runs/mixed14/4004/spatial/latest.pt \
   --scene toy_l0_4 --layout-seed 2026 --random-shapes --layout-variant 0 --uwb sim
 ```
@@ -61,7 +79,7 @@ python scripts/monitor_long.py --root "${RUNS_ROOT:?请设置训练输出根目�
 任务希望在向目标推进时用腿避开玩具。沿路线前进可以是正常行为。判断依据是摆腿、触地以及身体是否碰玩具。LoNG Risk 生成占据场和动作修正。Probability、Clearance、Swing 通过每只脚 5×5 个候选做局部修正。Locked 和 Spatial 会在摆动前后锁定候选，Spatial 还需要有效的空间观测记录。格点以名义落点为中心，间隔 3 cm，横纵各覆盖 ±6 cm。Clearance 的预测间隙低于 1 cm、Probability 的预测风险不低于 0.35 时，对应候选不合格。若所有候选均被拒，修正量为零，基础动作仍可继续。当前控制器没有保证落点误差的硬约束，也没有自动停车重规划。
 
 ```bash
-python -m long_t1.isaac.play --backend mujoco --device cpu \
+python -m long_t1.isaac.play --dashboard --backend mujoco --device cpu \
   --checkpoint "${SPATIAL_CK:?请设置固定的 Spatial 检查点}" \
   --scene toy_l0_4 --layout-seed 2026 --uwb off
 ```
@@ -107,13 +125,13 @@ python -m pip install -e '.[play]'
 export CK=/path/to/latest.pt
 
 # MuJoCo 单窗口同时显示三维网格、 ToF、UWB、Actor 地图和预测
-python -m long_t1.isaac.play --backend mujoco --checkpoint "$CK" --scene toy_l0_4 --uwb sim
+python -m long_t1.isaac.play --dashboard --backend mujoco --checkpoint "$CK" --scene toy_l0_4 --uwb sim
 
 # Linux 无桌面，需 EGL 和带 libx264 的 ffmpeg
-MUJOCO_GL=egl python -m long_t1.isaac.play --backend mujoco --checkpoint "$CK" --scene toy_l0_4 --uwb sim --no-window --video mj-play.mp4
+MUJOCO_GL=egl python -m long_t1.isaac.play --dashboard --backend mujoco --checkpoint "$CK" --scene toy_l0_4 --uwb sim --no-window --video mj-play.mp4
 
 # 训练端同源的 Isaac Lab Manager
-python -m long_t1.isaac.play --backend isaaclab --checkpoint "$CK" --scene toy_l0_4 --uwb sim
+python -m long_t1.isaac.play --dashboard --backend isaaclab --checkpoint "$CK" --scene toy_l0_4 --uwb sim
 ```
 
 MuJoCo 内使用 T1 XML，自由基座、12 个位置伺服和两个被动后轮。按检查点物理频率步进，要求为 200 Hz 整数倍。四次插值构成一个 50 Hz 控制步。策略读本体和按头部标定计算的 288×190 光轴深度，几何射线只与地面和固定玩具盒求交，三维展示相机不进入策略。在同一窗口内可转动视角、按 Q 退出和按空格暂停。Linux 无桌面只录制时不需要 OpenCV 窗口。
@@ -137,11 +155,11 @@ export RISK_CK=/path/to/long-risk/latest.pt
 export SPATIAL_CK=/path/to/clearance-spatial/latest.pt
 
 # 无桌面服务器。需要 ffmpeg 和 libx264，输出路径必须不存在
-python -m long_t1.isaac.play --checkpoint "$RISK_CK" \
+python -m long_t1.isaac.play --dashboard --checkpoint "$RISK_CK" \
   --scene toy_l0_4 --uwb sim --no-window --video risk-4.mp4
 
 # 有桌面且已装带 GUI 的 OpenCV。空格暂停，Q 或 Esc 退出
-python -m long_t1.isaac.play --checkpoint "$SPATIAL_CK" --uwb sim
+python -m long_t1.isaac.play --dashboard --checkpoint "$SPATIAL_CK" --uwb sim
 ```
 
 不指定场景时使用检查点所处课程，无法解析时会要求显式指定。支持 `--dr-mode clean|checkpoint|full`，默认 checkpoint。默认 50 Hz 控制、25 fps 输出，可设 `--fps 10` 降低绘制开销。`--speed` 只影响窗口播放速度。离线视频保留仿真时间。每回合结束打印可复制 JSON，含原因、用时、到达、站稳、碰撞以及局部里程计终点误差。面板只挂接在 play 入口。
@@ -177,16 +195,16 @@ t_s,x_m,y_m,quality
 
 ```bash
 # CSV 带表头，quality 列可省略。起点坐标 12,8 米，初始机头沿 UWB 的 +Y
-python -m long_t1.isaac.play --checkpoint "$RISK_CK" \
+python -m long_t1.isaac.play --dashboard --checkpoint "$RISK_CK" \
   --uwb csv --uwb-csv uwb.csv --uwb-origin 12 8 --uwb-yaw-deg 90 \
   --uwb-gain 0 --no-window --video uwb-monitor.mp4
 
 # Linux 实时管道不带表头，每行 t_s,x_m,y_m[,quality]，在回合启动时同步时钟
-your_uwb_reader | python -m long_t1.isaac.play --checkpoint "$RISK_CK" \
+your_uwb_reader | python -m long_t1.isaac.play --dashboard --checkpoint "$RISK_CK" \
   --uwb stream --uwb-origin 12 8 --uwb-yaw-deg 90 --uwb-gain 0
 
 # 先在相同仿真条件下只改增益，复查输入和站稳
-python -m long_t1.isaac.play --checkpoint "$RISK_CK" --scene toy_l0_4 \
+python -m long_t1.isaac.play --dashboard --checkpoint "$RISK_CK" --scene toy_l0_4 \
   --uwb sim --uwb-gain 0.10 --no-window --video risk-4-fused.mp4
 ```
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from importlib.util import find_spec
 from typing import Any
 
@@ -55,7 +55,7 @@ def make_toy_env_cfg(settings: dict[str, Any], seed: int) -> Any:
 
 
 @contextmanager
-def launch_toy(settings: dict[str, Any], seed: int) -> Iterator[Any]:
+def launch_toy(settings: dict[str, Any], seed: int, *, native_play=None) -> Iterator[Any]:
     import gymnasium as gym
     from isaaclab.app import launch_simulation
 
@@ -63,9 +63,15 @@ def launch_toy(settings: dict[str, Any], seed: int) -> Iterator[Any]:
     if settings.get("isaac", {}).get("evaluation_dr") == "clean":
         cfg.observations.policy.enable_corruption = False
     launcher_args = {"device": cfg.sim.device, "device_explicit": True}
-    if settings.get("isaac", {}).get("play_single_window"):
+    visuals = nullcontext()
+    if native_play is not None:
+        from .play_native import native_scene
+
+        visuals = native_scene(cfg, native_play)
+        launcher_args["visualizer"] = "newton"
+    elif settings.get("isaac", {}).get("play_single_window"):
         launcher_args["visualizer"] = "none"
-    with launch_simulation(cfg=cfg, launcher_args=launcher_args):
+    with visuals, launch_simulation(cfg=cfg, launcher_args=launcher_args):
         env = gym.make(TOY_TASK_ID, cfg=cfg)
         try:
             yield env.unwrapped

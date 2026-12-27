@@ -1,10 +1,15 @@
 # LoNG · QYRO T1 四足自主导航
 
-## Play V15 · 单窗口网格回放
+## Play V16 · Isaac Lab 3.1 原生回放
 
-[运行与交互说明](docs/PlayOdometry.md) · [实验记录](docs/ExperimentLog.md)
+在训练环境中运行。默认打开一个 Newton GL 窗口，显示原厂 T1 Mesh 和右上角的灰度主 ToF。把路径换成要看的权重。
 
-MuJoCo 和 Isaac Lab 共用 1920×900 画面，显示 T1 原厂网格、主 ToF、Actor 地形、预测与 UWB。首次回放优先使用本地网格，缺少时下载并校验约 45 MB 的上游 STL。训练不需要 STL。按 D 切换深度轮廓。
+```bash
+python -m long_t1.isaac.play --checkpoint runs/mixed14/4004/spatial/latest.pt \
+  --scene toy_l0_4 --layout-seed 2026 --random-shapes --layout-variant 0
+```
+
+[回放说明与离线网格](docs/PlayOdometry.md) · [实验记录](docs/ExperimentLog.md)
 
 ## T1-20261227-14 · 从六路现有权重切换到混合课程
 
@@ -69,7 +74,7 @@ python scripts/train_fresh12.py "$HOST_ID" --launch --monitor --port 16011
 
 > **T1-20261227-09 · Play 与 GRU 里程计**　[回放、UWB 米制 XY、训练和接管对照](docs/PlayOdometry.md) · [本次实验记录](docs/ExperimentLog.md#t1-20261227-09--传感器回放和残差里程计)
 >
-> `python -m long_t1.isaac.play --checkpoint /path/to/latest.pt --uwb sim --no-window --video play.mp4`。默认仅显示 UWB。旧策略保持解析里程计。
+> `python -m long_t1.isaac.play --dashboard --checkpoint /path/to/latest.pt --uwb sim --no-window --video play.mp4`。默认仅显示 UWB。旧策略保持解析里程计。
 
 > **T1-20261226-08 · 落足、PFF15 与可选空间锁点**　[单卡测速与续训](docs/Performance08.md) · [空间锁点与后足实验](docs/SpatialLock.md) · [实验记录](docs/ExperimentLog.md)
 

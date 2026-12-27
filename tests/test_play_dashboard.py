@@ -103,7 +103,7 @@ def test_one_desktop_surface_controls_and_teardown(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "cv2", cv)
     monkeypatch.setenv("DISPLAY", ":test")
-    a = play.parse(["--backend", "mujoco", "--checkpoint", "unneeded.pt"])
+    a = play.parse(["--dashboard", "--backend", "mujoco", "--checkpoint", "unneeded.pt"])
     im = Image.new("RGB", (1920, 900))
     with play.output(a) as show:
         assert show(im) and a.raw_tof
@@ -121,7 +121,7 @@ def test_one_desktop_surface_controls_and_teardown(monkeypatch):
     assert all(name == windows[0] and size == (900, 1920, 3) for name, size in shown)
 
 
-def test_isaac_play_disables_the_simulator_viewer_only_for_play(monkeypatch):
+def test_isaac_legacy_dashboard_disables_the_simulator_viewer(monkeypatch):
     from contextlib import nullcontext
 
     from long_t1.isaac import toy_register

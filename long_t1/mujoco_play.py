@@ -3,6 +3,7 @@
 import json
 import math
 import time
+from contextlib import nullcontext
 from xml.etree import ElementTree as ET
 
 import mujoco as mj
@@ -19,7 +20,7 @@ from .play_scores import act_with_scores
 from .shadow import Shadow
 
 
-def world(scene, seed, hz, goal, *, random_shapes=False, variant=0):
+def world(scene, seed, hz, goal, *, random_shapes=False, variant=0, visual_path=None):
     """Return the physics model and the identical unpadded box list for ToF."""
     if hz <= 0 or hz % 200:
         raise ValueError(
@@ -28,7 +29,7 @@ def world(scene, seed, hz, goal, *, random_shapes=False, variant=0):
     xml = ET.parse(ASSET.with_suffix(".xml")).getroot()
     xml.find("option").set("timestep", str(1 / hz))
     visual = ET.SubElement(xml, "visual")
-    ET.SubElement(visual, "global", offwidth="1120", offheight="900")
+    ET.SubElement(visual, "global", offwidth="1280", offheight="900")
     ET.SubElement(visual, "headlight", ambient=".52 .52 .52", diffuse=".72 .72 .72")
     assets = ET.SubElement(xml, "asset")
     ET.SubElement(
@@ -51,6 +52,13 @@ def world(scene, seed, hz, goal, *, random_shapes=False, variant=0):
         texuniform="true",
     )
     body = xml.find("worldbody")
+    if visual_path is not None:
+        from .play_urdf import attach_urdf
+
+        # MuJoCo hides group 3 by default. Keep all contact shapes in physics.
+        for geom in body.findall("body//geom"):
+            geom.set("group", "3")
+        attach_urdf(xml, visual_path)
     ET.SubElement(body, "light", pos="1 0 4", dir="0.2 0 -1")
     ET.SubElement(
         body, "geom", type="plane", size="0 0 .1", material="floor", name="floor"
@@ -199,6 +207,13 @@ def simulate(actor, data, a, nav, show, supervised):
         title += f"  /  {cfg['foothold_control']}"
     if data["iteration"] == 0:
         title = "UNTRAINED / " + title
+    native = getattr(a, "native", False)
+    visual_path = None
+    if native:
+        from .mujoco_native import native_output
+        from .play_mesh import mesh_source
+
+        visual_path = mesh_source(a.mesh_source)
     for ep in range(1, a.episodes + 1):
         x, radius = {
             "toy_empty_walk": (rng.uniform(0.65, 1.05), 0.04),
@@ -214,6 +229,7 @@ def simulate(actor, data, a, nav, show, supervised):
             goal,
             random_shapes=random_shapes,
             variant=variant,
+            visual_path=visual_path,
         )
         d = mj.MjData(m)
         mj.mj_resetDataKeyframe(m, d, 0)
@@ -239,25 +255,38 @@ def simulate(actor, data, a, nav, show, supervised):
         c.wheels = [m.joint(n).dofadr[0] for n in WHEELS]
         body_names = [m.body(i).name for i in range(m.nbody)]
         reason = "time_limit"
-        deadline = time.perf_counter()
-        for tick in range(round(TOY_BUDGET_S[a.scene] / DT)):
-            if d.qpos[2] < 0.16 or d.body("BASELINK").xmat[8] < 0.45:
-                reason = "fall"
-                break
-            target = c.decide(d, tick)
-            c.audit.command(d, target)
-            if tick % (50 // a.fps) == 0 and not show(
-                compose(
-                    getattr(a, "view", None), body_names, d, c, title, ep, a, supervised
-                )
-            ):
-                return
-            advance(m, d, target, c.audit)
-            c.audit.finish(d, c.moving)
-            if not a.no_window or a.uwb == "stream":
-                deadline += DT / a.speed
-                time.sleep(max(0, deadline - time.perf_counter()))
-                deadline = max(deadline, time.perf_counter() - 0.1)
+        output = native_output(m, d, a, show) if native else nullcontext()
+        with output as present:
+            deadline = time.perf_counter()
+            for tick in range(round(TOY_BUDGET_S[a.scene] / DT)):
+                if d.qpos[2] < 0.16 or d.body("BASELINK").xmat[8] < 0.45:
+                    reason = "fall"
+                    break
+                target = c.decide(d, tick)
+                c.audit.command(d, target)
+                if tick % (50 // a.fps) == 0:
+                    if present is not None:
+                        if not present(c):
+                            return
+                    elif not show(
+                        compose(
+                            getattr(a, "view", None),
+                            body_names,
+                            d,
+                            c,
+                            title,
+                            ep,
+                            a,
+                            supervised,
+                        )
+                    ):
+                        return
+                advance(m, d, target, c.audit)
+                c.audit.finish(d, c.moving)
+                if not a.no_window or a.uwb == "stream":
+                    deadline += DT / a.speed
+                    time.sleep(max(0, deadline - time.perf_counter()))
+                    deadline = max(deadline, time.perf_counter() - 0.1)
         print(
             json.dumps(
                 {

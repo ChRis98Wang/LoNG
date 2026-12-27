@@ -1,4 +1,4 @@
-"""Isaac Lab 3.0 manager-based workflow configuration for the QYRO T1 (Newton MJWarp only)."""
+"""Isaac Lab 3.1 manager-based workflow configuration for the QYRO T1 (Newton MJWarp only)."""
 
 from dataclasses import field
 

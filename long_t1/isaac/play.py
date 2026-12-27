@@ -1,6 +1,6 @@
-"""One-robot deterministic LoNG playback with synchronized ToF, UWB and risk panels.
+"""Native Isaac Lab 3.1 playback with one head ToF inset.
 
-python -m long_t1.isaac.play --checkpoint runs/example/latest.pt --uwb sim
+python -m long_t1.isaac.play --checkpoint runs/example/latest.pt --scene toy_l0_4
 """
 
 import argparse
@@ -33,6 +33,12 @@ def parse(argv=None):
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--backend", choices=("isaaclab", "mujoco"), default="isaaclab")
     p.add_argument("--device")
+    p.add_argument(
+        "--dashboard",
+        dest="native",
+        action="store_false",
+        help="Opt into the legacy OpenCV diagnostics instead of the native viewer.",
+    )
     meshes = p.add_mutually_exclusive_group()
     meshes.add_argument(
         "--mesh-dir",
@@ -49,7 +55,7 @@ def parse(argv=None):
     p.add_argument(
         "--raw-tof",
         action="store_true",
-        help="Start without the depth-only edge overlay.",
+        help="Disable the edge overlay in --dashboard. Native playback always uses grayscale.",
     )
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
@@ -83,7 +89,7 @@ def parse(argv=None):
         "--video", type=Path, help="New MP4 file. Requires ffmpeg with libx264."
     )
     p.add_argument(
-        "--no-window", action="store_true", help="Write video without OpenCV display"
+        "--no-window", action="store_true", help="Write video without a desktop window"
     )
     p.add_argument("--fps", type=int, choices=(10, 25, 50), default=25)
     p.add_argument(
@@ -184,13 +190,16 @@ def navigation(a):
 @contextmanager
 def output(a):
     """Write each presented frame once. Pausing does not duplicate video frames."""
-    from ..play_mesh import MeshView
+    size = (1280, 720) if a.native else (1920, 900)
+    a.view = None
+    if not a.native:
+        from ..play_mesh import MeshView
 
-    a.view = MeshView(a.mesh_source)
+        a.view = MeshView(a.mesh_source)
     cv = writer = None
     opened = False
     name = "LoNG T1 | Play"
-    if not a.no_window:
+    if not a.native and not a.no_window:
         if sys.platform.startswith("linux") and not (
             os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")
         ):
@@ -220,7 +229,7 @@ def output(a):
                     "-pixel_format",
                     "rgb24",
                     "-video_size",
-                    "1920x900",
+                    f"{size[0]}x{size[1]}",
                     "-framerate",
                     str(a.fps),
                     "-i",
@@ -243,7 +252,7 @@ def output(a):
 
         def show(image):
             nonlocal opened
-            if image.size != (1920, 900) or image.mode != "RGB":
+            if image.size != size or image.mode != "RGB":
                 raise ValueError("Invalid RGB frame")
             if writer:
                 writer.stdin.write(image.tobytes())
@@ -282,9 +291,10 @@ def output(a):
                 and cv.getWindowProperty(name, cv.WND_PROP_VISIBLE) >= 1
             )
 
-        yield show
+        yield show if writer or not a.native else None
     finally:
-        a.view.close()
+        if a.view is not None:
+            a.view.close()
         if opened:
             cv.destroyWindow(name)
         if writer:
@@ -452,6 +462,11 @@ def play(env, model, data, a, nav, show, supervised):
         method = "LoNG Risk"
     title = f"{method} / {cfg.get('foothold_control', 'free')} / #{data['iteration']}"
     obs, _ = env.reset()
+    native = None
+    if a.native:
+        from .play_native import NativePlay
+
+        native = NativePlay(env, a.no_window)
     tick = 0
     episode = 1
     state0 = model.initial_state if "pff" in cfg else model.initial_actor_state
@@ -462,7 +477,12 @@ def play(env, model, data, a, nav, show, supervised):
         action, state, *prediction = act_with_scores(
             model, policy, state, task.placement_trace
         )
-        if tick % (50 // a.fps) == 0:
+        if native is not None:
+            if not native.update(task, tap):
+                return
+            if show and tick % (50 // a.fps) == 0 and not show(native.movie_frame()):
+                return
+        elif tick % (50 // a.fps) == 0:
             image = render(
                 task,
                 policy,
@@ -524,6 +544,13 @@ def main(argv=None):
         or cfg["isaac"]["depth_mode"] != "axial"
     ):
         raise ValueError("Expected the axial 288x190 main ToF")
+    sensor = cfg["camera"]
+    if (sensor["min_depth"], sensor["max_depth"]) != (0.25, 6.0):
+        print(
+            f"WARNING: using checkpoint ToF {sensor['min_depth']:g}–{sensor['max_depth']:g} m "
+            "instead of T1 0.25–6 m.",
+            flush=True,
+        )
     from .course_progress import set_memory_ttl
 
     set_memory_ttl(cfg, a.spatial_ttl_s)
@@ -559,7 +586,7 @@ def main(argv=None):
         layout_seed=layout,
         warmup=False,
         evaluation_dr=a.dr_mode,
-        play_single_window=True,
+        play_single_window=not a.native,
     )
     cfg["train"].update(device=a.device, num_envs=1)
     setup(a.device, 1, a.seed)
@@ -576,7 +603,17 @@ def main(argv=None):
         with output(a) as show:
             simulate(model, data, a, nav, show, supervised)
         return
-    with launch_toy(cfg, a.seed) as env, output(a) as show:
+    if (
+        a.native
+        and not a.no_window
+        and sys.platform.startswith("linux")
+        and not os.getenv("DISPLAY")
+    ):
+        raise RuntimeError(
+            "Newton GL needs DISPLAY. Use --no-window --video result.mp4 for offscreen Play."
+        )
+    options = {"native_play": a} if a.native else {}
+    with launch_toy(cfg, a.seed, **options) as env, output(a) as show:
         play(env, model, data, a, nav, show, supervised)
 
 
