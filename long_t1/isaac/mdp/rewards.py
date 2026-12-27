@@ -1,6 +1,7 @@
 """LoNG reward rates. Isaac Lab applies the control timestep to the scalar total."""
 
 from ..foothold import trot_rate
+from ..mixed import collision_scale
 from ..staged import step_rate
 from ..task import reward_rates
 from .state import task_state
@@ -39,10 +40,20 @@ def _rates(env):
         if getattr(s, "staged", False):
             s.rates[:, 1] += step_rate(s)
         if s.experimental:
-            s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - s.signals.step_pen / env.step_dt
+            penalty = s.signals.step_pen
+            mixed = getattr(s, "mixed", False)
+            if mixed:
+                # Relax only the training penalty. Contact accounting, the
+                # zero-collision finish criterion and promotion remain strict.
+                scale = collision_scale(getattr(s.curriculum, "mix_iteration", 1))
+                penalty = penalty * s.toy_rows * scale
+            s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - penalty / env.step_dt
             s.rates[:, 1] += (s.signals.bonus + s.signals.route) / env.step_dt
             if getattr(s, "placement", None) is not None:
-                s.rates[:, 0] += s.placement.reward / env.step_dt
+                placement = s.placement.reward
+                if mixed:
+                    placement = placement * s.toy_rows
+                s.rates[:, 0] += placement / env.step_dt
     return s.rates
 
 

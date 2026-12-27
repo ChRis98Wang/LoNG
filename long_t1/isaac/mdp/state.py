@@ -18,6 +18,7 @@ from ..frames import HeadToF
 from ..staged import distance_gate, nonfoot_failure, staged
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
+from ..toy_world import TOY_COUNTS
 from ..world import FEET, WHEELS, courses, specification
 
 
@@ -36,6 +37,7 @@ class T1State:
     """Cache a single physical transition for all observation, reward and termination queries."""
 
     scenes = SCENES
+    mixed = False
 
     def courses(self, settings):
         self.scene_name = settings["task"]["scene"]
@@ -422,6 +424,12 @@ class T1State:
                 )
                 self.failed |= self.bad
             impact = residual.norm(dim=-1)
+            if self.mixed:
+                # Body/floor termination above still applies to all rows. Only
+                # a toy lane can produce an actual toy hit. Keep the navigation
+                # mask intact so empty lanes retain arrival and hold statistics.
+                self.toy_rows = self.levels < len(TOY_COUNTS)
+                impact.masked_fill_(~self.toy_rows[:, None, None], 0.0)
             load = impact.amax((1, 2))
             if self.placement is not None:
                 self.placement.update(

@@ -11,6 +11,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .angles import safe_atan2
+from .geometry_mask import frame_mean
 from .isaac.world import specification
 from .odometry import foot_centres
 
@@ -118,22 +119,23 @@ class PlacementHead(nn.Module):
         action = 0.20 * torch.tanh(delta / 0.20) * weight.unsqueeze(-1)
         return raw, action.flatten(-2)
 
-    def auxiliary_loss(self, raw, labels):
+    def auxiliary_loss(self, raw, labels, *, mask=None):
         """Counterfactual geometric targets, never treated as contact telemetry."""
         ref, valid = self.grid.reference_index(labels)
         if self.method == "direct":
             pred = raw[..., :2].tanh()
             target = self.grid.offsets[ref] / SPAN
             err = F.smooth_l1_loss(pred, target, beta=0.25, reduction="none").mean(-1)
-            xy = (err * valid).sum() / valid.sum().clamp_min(1)
-            loss = xy + 0.25 * F.binary_cross_entropy_with_logits(raw[..., 2], valid.float())
+            valid_xy = valid if mask is None else valid & mask[..., None]
+            xy = (err * valid_xy).sum() / valid_xy.sum().clamp_min(1)
+            loss = xy + 0.25 * frame_mean(F.binary_cross_entropy_with_logits(raw[..., 2], valid.float(), reduction="none"), mask)
         elif self.method == "clearance":
-            loss = F.smooth_l1_loss(raw.tanh(), labels[..., 1] / MAX_GAP, beta=0.125)
+            loss = frame_mean(F.smooth_l1_loss(raw.tanh(), labels[..., 1] / MAX_GAP, beta=0.125, reduction="none"), mask)
         else:
             target = labels[..., 0]
             if self.method == "swing":
                 target = torch.cat((target, labels[..., 2]), -1)
-            loss = F.binary_cross_entropy_with_logits(raw, target)
+            loss = frame_mean(F.binary_cross_entropy_with_logits(raw, target, reduction="none"), mask)
         with torch.no_grad():
             shift, confidence, idx = self.select(raw)
             accepted = confidence > 0
@@ -141,25 +143,25 @@ class PlacementHead(nn.Module):
             distance = (shift - self.grid.offsets[ref]).norm(dim=-1)
             # Conditional rates are divided by their coverage after pooling PPO batches.
             metrics = {
-                "placement_available": valid.float().mean(),
-                "placement_accept": accepted.float().mean(),
-                "placement_matched": both.float().mean(),
-                "placement_choice_error_mm": 1000 * (distance * both).mean(),
+                "placement_available": frame_mean(valid.float(), mask),
+                "placement_accept": frame_mean(accepted.float(), mask),
+                "placement_matched": frame_mean(both.float(), mask),
+                "placement_choice_error_mm": 1000 * frame_mean((distance * both), mask),
             }
             if idx is not None:
                 picked = labels[..., 0].gather(-1, idx.unsqueeze(-1)).squeeze(-1)
-                metrics["placement_selected_risk"] = (picked * accepted).mean()
+                metrics["placement_selected_risk"] = frame_mean((picked * accepted), mask)
             if self.method in ("probability", "swing"):
                 pred = raw[..., :N_GRID].sigmoid()
-                metrics["placement_endpoint_brier"] = (pred - labels[..., 0]).square().mean()
-                metrics["placement_endpoint_mean"] = pred.mean()
-                metrics["placement_endpoint_target"] = labels[..., 0].mean()
+                metrics["placement_endpoint_brier"] = frame_mean((pred - labels[..., 0]).square(), mask)
+                metrics["placement_endpoint_mean"] = frame_mean(pred, mask)
+                metrics["placement_endpoint_target"] = frame_mean(labels[..., 0], mask)
                 dangerous = labels[..., 0] > 0.5
-                metrics["placement_danger_fraction"] = dangerous.float().mean()
-                metrics["placement_false_safe"] = (dangerous & (pred < 0.35)).float().mean()
+                metrics["placement_danger_fraction"] = frame_mean(dangerous.float(), mask)
+                metrics["placement_false_safe"] = frame_mean((dangerous & (pred < 0.35)).float(), mask)
                 if self.method == "swing":
                     path = raw[..., N_GRID:].sigmoid()
-                    metrics["placement_swing_brier"] = (path - labels[..., 2]).square().mean()
+                    metrics["placement_swing_brier"] = frame_mean((path - labels[..., 2]).square(), mask)
             if self.method == "clearance":
-                metrics["placement_gap_mae_mm"] = 1000 * (MAX_GAP * raw.tanh() - labels[..., 1]).abs().mean()
+                metrics["placement_gap_mae_mm"] = 1000 * frame_mean((MAX_GAP * raw.tanh() - labels[..., 1]).abs(), mask)
         return loss, metrics

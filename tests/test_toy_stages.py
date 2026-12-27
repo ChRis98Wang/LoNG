@@ -263,11 +263,12 @@ def test_fresh_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch, variant, smok
                     progressive_dr=True,
                 )
             )
-            t.courses(cfg)
+            t.offsets, t._courses = t.courses(cfg)
             assert (
-                t.curriculum.stage_name == ("toys" if smoke else "walk")
+                t.curriculum.stage_name == ("toys" if smoke or t.mixed else "walk")
                 and t.curriculum.full_limit == 32768
             )
+            t.levels = torch.zeros(2, dtype=torch.long)
             assert t.layouts.counts[0] == 8
             t.placement_trace = None
             t.camera = SimpleNamespace(total_steps=0)
@@ -316,6 +317,12 @@ def test_fresh_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch, variant, smok
         def reset(self):
             ids = torch.arange(2)
             self.task.odom.reset(ids)
+            if self.task.mixed:
+                t = self.task
+                t.levels[:] = t.reset_levels(ids)
+                t.boxes = t._courses[t.layouts.rows]
+                t.layouts.place(ids, t.levels, torch.Generator(), torch.zeros(2, 3),
+                                torch.zeros(2, 3), t.offsets, t.boxes, t._courses)
             return self.observe(ids), {}
 
         def step(self, action):
@@ -402,3 +409,23 @@ def test_fresh_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch, variant, smok
     assert rows[1]["odo_holdout_envs"] == 1 and rows[1]["odo_n_100"] == 29
     assert rows[1]["odo_base_xy_100_m"] == pytest.approx(0.30, abs=1e-6)
     assert rows[1]["odo_gru_xy_100_m"] == rows[1]["odo_base_xy_100_m"]
+
+
+    if not smoke:
+        # Reuse actual weights, GRU optimizer, PPO moments and global iteration.
+        from scripts.train_mixed14 import verify_smoke
+
+        out = tmp_path / "mix" / variant
+        source = tmp_path / "latest.pt"
+        toy_train.main(["--mixed-course", "--out", str(out), "--resume", str(source),
+                        "--device", "cpu", "--smoke", "--iterations", "50000"])
+        verify_smoke(out, (2, 1))
+        assert torch.load(source, map_location="cpu", weights_only=True)["iteration"] == 2
+        data = torch.load(out / "latest.pt", map_location="cpu", weights_only=True)
+        assert data["config"]["mix_from"]["iteration"] == 2
+        assert data["config"]["mixed_smoke"] and data["curriculum"]["level"] == 0
+        assert data["config"]["odo_handover"]["valid"] == 29
+        assert data["gru_odom"]["optimizer"]["state"][0]["step"].item() == 2
+        assert data["optimizer"]["state"][0]["step"].item() > ck["optimizer"]["state"][0]["step"].item()
+        mixed_rows = [json.loads(line) for line in (out/"metrics.jsonl").read_text().splitlines()]
+        assert all(r["active_toy"] == r["geometry_sample_fraction"] == .5 for r in mixed_rows)

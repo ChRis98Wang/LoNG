@@ -9,7 +9,10 @@ def reset_robot(env, env_ids):
     state = task_state(env)
     ids = indices(env, env_ids)
     robot = env.scene["robot"]
-    if state.scene_name == "curriculum":
+    mixed = getattr(state, "mixed", False)
+    if mixed:
+        level = state.reset_levels(ids)
+    elif state.scene_name == "curriculum":
         level = state.curriculum.level
     else:
         level = state.scenes.index(state.scene_name)
@@ -46,7 +49,7 @@ def reset_robot(env, env_ids):
             state.placement.reset(ids)
             if state.placement_trace is not None:
                 state.placement_trace.reset(ids)
-        physical, heavy = state.dr_probabilities()
+        physical, heavy = state.dr_probabilities(level) if mixed else state.dr_probabilities()
         if state.dr is not None:
             state.dr.reset(ids, q, v, physical)
         state.camera.reset(ids, heavy)

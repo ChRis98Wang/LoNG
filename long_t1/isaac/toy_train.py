@@ -156,6 +156,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--odom-gain", type=float, help="Override fitted residual gain [0,1].")
     parser.add_argument("--spatial-ttl-s", type=float,
                         help="Spatial terrain memory lifetime on a new run or transfer. Default 6 s.")
+    parser.add_argument("--mixed-course", action="store_true",
+                        help="Migrate a joint checkpoint to concurrent walk, stop and toy slots. --iterations is the final iteration.")
     parser.add_argument("--fresh-course", action="store_true",
                         help="Train policy and GRU from scratch with bounded parking stages and zero correction gain.")
     parser.add_argument("--toy-transfer", action="store_true",
@@ -179,6 +181,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
 
+    if args.mixed_course:
+        if not args.resume or not args.out or args.out.resolve() == args.resume.resolve().parent:
+            parser.error("--mixed-course needs --resume and a separate --out")
+        if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+            parser.error("Mixed training requires an empty output directory")
+        if (args.scene or args.start_stage or args.fresh_course or args.toy_transfer
+                or args.train_odom is not None or args.odom_gain is not None
+                or args.steps not in (None, 64) or args.risk_weight is not None):
+            parser.error("Mixed training owns the scene, GRU handover, geometry and 64-step rollout")
     if args.fresh_course:
         if args.resume or args.toy_transfer or args.scene or args.start_stage or not args.out:
             parser.error("--fresh-course requires --out and starts at walk without a checkpoint or scene override")
@@ -208,6 +219,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     if latest.exists() and (args.resume is None or latest.resolve() != args.resume.resolve()):
         raise FileExistsError(f"Refusing to overwrite {latest}. Choose --resume or a new --out.")
     ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    if args.mixed_course:
+        from .mixed import migrate
+        ckpt = migrate(ckpt)
+        args.iterations = (50000 if args.iterations is None else args.iterations) - ckpt["iteration"]
+        if args.iterations <= 0:
+            parser.error("The final iteration must exceed the source iteration")
+        if args.smoke:
+            args.iterations = 3
+            ckpt["config"]["mixed_smoke"] = True
     if args.toy_transfer:
         from .course_progress import transfer_to_toys
         ckpt = transfer_to_toys(ckpt, args.rear_clean_min)
@@ -230,6 +250,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             if not 0 <= args.odom_gain <= 1:
                 parser.error("Expected --odom-gain in [0,1]")
             cfg["gru_odom"]["gain"] = args.odom_gain
+    mixed = cfg["toy"]["curriculum"].get("profile") == "mixed14"
+    if mixed and not args.mixed_course:
+        parser.error("Use --mixed-course with a new --out to preserve the odometry gate")
     configure_placement(cfg, args.foothold_method, ckpt is not None)
     configure_control(cfg, args.foothold_control, ckpt is not None)
     if args.fresh_course:
@@ -284,11 +307,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             cfg["toy"]["curriculum"]["start_stage"] = "toys"
             cfg["fresh_smoke"] = True
         train["num_envs"] = min(int(train.get("num_envs", 16)), 16)
-        train["steps"] = 64 if args.fresh_course else min(int(train.get("steps", 16)), 16)
+        train["steps"] = 64 if args.fresh_course or mixed else min(int(train.get("steps", 16)), 16)
         train["iterations"] = min(int(train.get("iterations", 3)), 3)
         train["minibatches"] = min(int(train.get("minibatches", 2)), 2)
 
-    if args.fresh_course and train["num_envs"] < 2:
+    if (args.fresh_course or mixed) and train["num_envs"] < 2:
         parser.error("GRU supervision needs at least one training and one held-out environment")
     start = int(ckpt["iteration"]) if ckpt is not None else 0
     device = str(train["device"])

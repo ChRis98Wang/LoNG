@@ -6,6 +6,7 @@ from math import isfinite
 import torch
 from torch.nn import functional as F
 
+from .geometry_mask import frame_mean
 from .model import mirror_action
 
 
@@ -71,7 +72,7 @@ def terrain_loss(predicted, terrain):
     return error
 
 
-def risk_field_loss(logits, terrain, edge_threshold_m: float = 0.015, *, legacy_pooling=False):
+def risk_field_loss(logits, terrain, edge_threshold_m: float = 0.015, *, legacy_pooling=False, mask=None):
     """Supervise occupied cell centres. Only the actor applies footprint geometry."""
     target = (terrain[..., 0, :27, 5:25] > edge_threshold_m).to(logits.dtype)
     if legacy_pooling:
@@ -80,9 +81,9 @@ def risk_field_loss(logits, terrain, edge_threshold_m: float = 0.015, *, legacy_
         ring1 = F.max_pool2d(core, 3, stride=1, padding=1)
         ring2 = F.max_pool2d(ring1, 3, stride=1, padding=1)
         target = torch.maximum(core, torch.maximum(0.55 * ring1, 0.20 * ring2)).reshape_as(target)
-    loss = F.binary_cross_entropy_with_logits(logits, target)
+    loss = frame_mean(F.binary_cross_entropy_with_logits(logits, target, reduction="none"), mask)
     with torch.no_grad():
-        brier = (torch.sigmoid(logits) - target).square().mean()
+        brier = frame_mean((torch.sigmoid(logits) - target).square(), mask)
     return loss, brier
 
 
@@ -160,14 +161,20 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
     has_snapshot = old_mean is not None and old_std is not None
     if has_snapshot:
         rollout["policy_std_min"] = old_std.detach().amin()
+    # This training-only tensor must never reach the actor or its encoder.
+    geometry = obs.get("_toy_mask")
+    if geometry is not None:
+        obs = {k: v for k, v in obs.items() if k != "_toy_mask"}
+        rollout["geometry_sample_fraction"] = geometry.float().mean()
     if cfg.risk_field > 0 and "hazard" in obs:
         occupied = obs["hazard"][..., 0, :27, 5:25] > cfg.risk_edge_threshold_m
-        rollout["hazard_positive_fraction"] = occupied.sum(dtype=torch.float32) / occupied.numel()
+        rollout["hazard_positive_fraction"] = frame_mean(occupied.float(), geometry)
         del occupied
     if "foothold_map" in obs:
         confidence = obs["foothold_map"][..., 1]
-        rollout["candidate_known_fraction"] = (confidence > 0).float().mean()
-        rollout["rear_candidate_known_fraction"] = (confidence[:, :, 2:] > 0).float().mean()
+        rollout["candidate_known_fraction"] = frame_mean((confidence > 0).float(), geometry)
+        rollout["rear_candidate_known_fraction"] = frame_mean((confidence[:, :, 2:] > 0).float(), geometry)
+    toy_counts = []
     totals = []
     counts = []
     diagnostics = {}
@@ -215,11 +222,14 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             rec = terrain_loss(prediction, batch["terrain"])
             sym = F.mse_loss(mirrored, mirror_action(out.mean.detach()))
             entropy = out.dist.entropy().mean()
+            mask = geometry[:, ids] if geometry is not None else None
+            if mask is not None:
+                toy_counts.append(mask.sum())
             risk_logits = getattr(m, "_seq_risk_logits", None)
             if cfg.risk_field > 0.0 and risk_logits is not None:
                 rf_loss, rf_brier = risk_field_loss(
                     risk_logits, batch["hazard"], edge_threshold_m=cfg.risk_edge_threshold_m,
-                    legacy_pooling=risk.legacy_pooling,
+                    legacy_pooling=risk.legacy_pooling, mask=mask,
                 )
             else:
                 rf_loss = rec.new_zeros(())
@@ -229,7 +239,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                     + geometry_weight * cfg.risk_field * rf_loss)
 
             if placement is not None:
-                aux, diagnostics = placement.auxiliary_loss(m._seq_placement, batch["placement_labels"])
+                aux, diagnostics = placement.auxiliary_loss(m._seq_placement, batch["placement_labels"], mask=mask)
                 loss = loss + geometry_weight * cfg.placement_weight * aux
                 diagnostics["placement_loss"] = aux.detach()
             if pff:
@@ -289,6 +299,15 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 if key.endswith(("_brier", "_target_mean", "_pred_mean")):
                     conditional.append(key)
                     summary[i] = (pooled[:, i] * valid).sum() / denominator
+    if toy_counts:
+        # Avoid giving minibatches with few or no toy frames equal weight in telemetry.
+        counts_toy = torch.stack(toy_counts).to(pooled.dtype)
+        weights_toy = counts_toy / counts_toy.sum().clamp_min(1)
+        for i, key in enumerate((*keys, *diagnostics)):
+            if key in ("risk_field_loss", "risk_field_brier") or (
+                key.startswith("placement_") and not key.endswith("_grad")
+            ):
+                summary[i] = (pooled[:, i] * weights_toy).sum()
     summary = torch.cat((summary, torch.stack(tuple(rollout.values()))))
     metrics = dict(zip((*keys, *diagnostics, *rollout), summary.tolist(), strict=True))
     metrics.update(

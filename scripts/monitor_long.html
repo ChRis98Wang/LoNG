@@ -215,7 +215,14 @@
       background: #f1f8f6;
       border-radius: 8px;
     }
-    .odo table {
+    .mix td, .mix th {
+      padding: 3px 2px;
+    }
+    .mix tbody tr:last-child {
+      font-weight: 650;
+      color: #205478;
+    }
+    .mix table, .odo table {
       font-size: 13px;
       font-variant-numeric: tabular-nums;
       margin: 6px 0;
@@ -518,7 +525,7 @@
         <button id="copySummary" class="primary" disabled>复制摘要</button>
       </div>
     </nav>
-    <div class="path"><b>课程路径</b> 空场行走 → 短程停车 → 全程停车 → L0 · 4 个玩具 → … → L11 · 96 个玩具</div>
+    <div class="path" id="courseGuide"></div>
     <div class="tags" id="choices"></div>
     <div id="error" role="alert"></div>
     <div id="copyStatus" role="status" aria-live="polite"></div>
@@ -562,10 +569,38 @@
         (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
       );
     const colors = ["#2065d8", "#05856f", "#a54ac5", "#c46908", "#0785ab", "#b03d60", "#657c27", "#5051bb"];
+    const mixLabels = {
+      mixed_course: "混合课程（1 开启）",
+      mix_walk: "空场行走目标占比",
+      mix_stop: "空场停车目标占比",
+      mix_toy: "随机玩具目标占比",
+      active_walk: "轮末实际行走环境占比",
+      active_stop: "轮末实际停车环境占比",
+      active_toy: "轮末实际玩具环境占比",
+      collision_scale: "碰撞惩罚系数",
+      all_episodes: "全部结算回合",
+      walk_episodes: "行走结算回合",
+      stop_episodes: "停车结算回合",
+      toy_episodes: "玩具结算回合",
+      walk_reach_rate: "行走到达率",
+      stop_settle_rate: "停车站稳率",
+      toy_reach_rate: "玩具到达率",
+      toy_settle_rate: "玩具站稳率",
+      toy_zero_rate: "玩具零碰撞成功率",
+      toy_failure_rate: "玩具失败率",
+      odo_gate_passed: "GRU 闭环试验（1 开启）",
+      odo_target_gain: "GRU 试验组增益",
+      odo_gate_windows: "GRU 留出验证连续达标窗口",
+      odo_gate_ratio: "2 s 误差比（GRU / 解析）",
+      odo_gate_delta: "上轮玩具闭环到达率差（试验 − 对照）",
+      odo_control_episodes: "当前闭环对照组结算局数",
+      odo_probe_episodes: "当前闭环试验组结算局数",
+    };
     const labels = {
       iteration: "最新轮次",
       level: "课程等级",
       toy_count: "玩具数",
+      ...mixLabels,
       random_shapes: "随机组合玩具（1 开启）",
       layout_seed: "布局种子",
       geometry_weight: "几何监督阶段系数",
@@ -716,6 +751,9 @@
       采样分析: ["profile_collect_ms", "profile_env_ms", "profile_tof_ms", "profile_terrain_ms", "profile_policy_ms", "profile_reset_ms", "profile_bootstrap_ms"],
       玩具与落足: ["toy_events", "toy_peak_n", "phase_mae", "slip_m_s"],
       玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
+      混合课程: ["mix_toy", "active_toy", "active_walk", "active_stop", "toy_episodes", "collision_scale"],
+      分组表现: ["walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate"],
+      "GRU 接管": ["odo_gain", "odo_target_gain", "odo_gate_ratio", "odo_gate_delta", "odo_control_episodes", "odo_probe_episodes"],
       阶段进度: ["curriculum_stage_episodes", "curriculum_stage_limit", "curriculum_forced_total", "spatial_ttl_s"],
       "GRU 里程计": ["odo_base_xy_25_m", "odo_gru_xy_25_m", "odo_base_xy_50_m", "odo_gru_xy_50_m", "odo_base_xy_100_m", "odo_gru_xy_100_m"],
       "GRU 长时漂移": ["odo_base_xy_200_m", "odo_gru_xy_200_m", "odo_base_xy_300_m", "odo_gru_xy_300_m", "odo_base_xy_400_m", "odo_gru_xy_400_m"],
@@ -741,6 +779,9 @@
       ["toys", "玩具课程"],
     ]);
     const toyCounts = [4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96];
+    const isMix = (s) => s.mixed_course === 1;
+    const mixGuide = "空场行走、空场停车、随机玩具并行训练。仅当前等级的玩具回合计入晋级窗口。";
+    const stagedGuide = "空场行走 → 短程停车 → 全程停车 → L0 · 4 个玩具 → … → L11 · 96 个玩具";
     const odoOnly = (s) => s.odo_only === 1;
     const hasOdo = (s) => odoOnly(s) || Number.isFinite(s.odo_updates) || Number.isFinite(s.odo_gain);
     function runType(s) {
@@ -749,6 +790,7 @@
     function coursePath(s, html = false) {
       if (odoOnly(s) || s.curriculum_fixed === 1) return "固定采样 · " + course(s);
       if (!stageLabels.has(s.stage)) return "";
+      if (isMix(s)) return mixGuide;
       const steps = [["walk", "空场行走"], ["brake", "短程停车"], ["full", "全程停车"], [0, "L0 · 4 个玩具"]];
       if (s.stage === "toys" && Number.isInteger(s.level) && s.level > 0 && s.level < 11)
         steps.push([s.level, "L" + s.level + " · " + toyCounts[s.level] + " 个玩具"]);
@@ -765,7 +807,7 @@
       const count = Number.isFinite(s.toy_count) ? " · " + fmt("toy_count", s.toy_count) + " 个玩具" : " · 玩具数未知";
       if (stageLabels.has(s.stage) && s.stage !== "toys") return stageLabels.get(s.stage) + count;
       const level = Number.isFinite(s.level) ? "L" + fmt("level", s.level) : "";
-      if (s.stage === "toys") return (level || stageLabels.get(s.stage)) + count;
+      if (s.stage === "toys") return (isMix(s) ? "混合课程 · " : "") + (level || stageLabels.get(s.stage)) + count;
       return "阶段未知" + (level ? " · " + level : "") + count;
     }
     function geometry(s) {
@@ -810,7 +852,7 @@
       if (Number.isFinite(s.curriculum_stage_episodes)) {
         const limit = s.curriculum_stage_limit;
         const detail = limit > 0 ? " / " + num(limit, 0) + " 局（到上限可转场）" : " 局" + (limit === 0 ? "（不限）" : "");
-        conditions.unshift("本阶段累计 " + num(s.curriculum_stage_episodes, 0) + detail);
+        conditions.unshift((isMix(s) ? "本级玩具累计 " : "本阶段累计 ") + num(s.curriculum_stage_episodes, 0) + detail);
       }
       if (s.curriculum_forced_total > 0)
         conditions.push("累计 " + num(s.curriculum_forced_total, 0) + " 次到上限转场，未达到晋级门槛。");
@@ -818,12 +860,41 @@
       const pair = (a, b) => fmt(a, s[a]) + " / " + fmt(b, s[b]);
       const [primary, qualified] = gateNames(s);
       return [
-        "本窗口 " + pair("curriculum_window_total", "curriculum_window_size") + " 局　连续达标 " +
+        (isMix(s) ? "玩具晋级窗口 " : "本窗口 ") + pair("curriculum_window_total", "curriculum_window_size") + " 局　连续达标 " +
           pair("curriculum_streak", "curriculum_required") + " 窗",
         primary + " " + pair("curriculum_primary", "curriculum_primary_min") + "　" +
           qualified + " " + pair("curriculum_qualified", "curriculum_qualified_min") + "（当前 / 门槛）",
         ...conditions,
       ];
+    }
+    function mixPanel(s) {
+      if (!isMix(s)) return "";
+      const f = (k) => fmt(k, s[k]);
+      const rows = [
+        ["walk", "空场行走", "到达", "walk_reach_rate"],
+        ["stop", "空场停车", "站稳", "stop_settle_rate"],
+        ["toy", "随机玩具", "零碰成功", "toy_zero_rate"],
+      ].map(([key, label, metric, rate]) =>
+        "<tr><td>" + label + "</td><td>" + f("mix_" + key) + "</td><td>" + f("active_" + key) +
+        "</td><td>" + f(key + "_episodes") + "</td><td>" + metric + " " + f(rate) + "</td></tr>");
+      return '<div class="mix scroll"><table aria-label="混合课程分组"><thead><tr>' +
+        "<th>并行组</th><th>目标占比</th><th>轮末实际</th><th>结算局数</th><th>分组表现</th>" +
+        "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>" +
+        "<div>玩具到达 " + f("toy_reach_rate") + "　站稳 " + f("toy_settle_rate") +
+        "　失败 " + f("toy_failure_rate") + "　碰撞惩罚系数 " + f("collision_scale") + "</div>";
+    }
+    function gateStatus(s, html = false) {
+      if (!isMix(s) || !Number.isFinite(s.odo_gate_passed)) return "";
+      const f = (k) => fmt(k, s[k]);
+      const active = s.odo_gate_passed === 1;
+      const lines = [
+        "留出验证 · 2 s 误差比 " + f("odo_gate_ratio") + "　连续达标 " + f("odo_gate_windows") + " 窗（需 3 窗）",
+        active ? "闭环试验中 · 试验组增益 " + f("odo_target_gain") + "　对照组增益 0" : "闭环试验未开启",
+      ];
+      if (active)
+        lines.push("当前比较 · 对照组 " + f("odo_control_episodes") + " / 256 局　试验组 " + f("odo_probe_episodes") + " / 256 局");
+      lines.push("上轮闭环到达率差（试验 − 对照） " + f("odo_gate_delta"));
+      return lines.join(html ? "<br>" : "　");
     }
     function coursePanel(s) {
       const progress = gateProgress(s);
@@ -834,9 +905,10 @@
       const path = !odoOnly(s) && s.curriculum_fixed !== 1 ? coursePath(s, true) : "";
       const ttl = Number.isFinite(s.spatial_ttl_s) ? "　空间记忆 " + fmt("spatial_ttl_s", s.spatial_ttl_s) + " s" : "";
       return '<div class="course"><div class="row between"><strong>' +
-        (odoOnly(s) ? "GRU 采样 · " : "当前课程 · ") + course(s) +
+        (odoOnly(s) ? "GRU 采样 · " : isMix(s) ? "" : "当前课程 · ") + course(s) +
         '</strong><span class="tag ' + ((s.geometry_loss_coefficient ?? s.geometry_weight) > 0 ? "live" : "") + '">' +
         geometry(s) + "</span></div>" +
+        mixPanel(s) +
         (s.random_shapes === 1 && s.toy_count > 0 ? '<div>组合形状 · 每局抽取布局并平移</div>' : "") +
         (path ? '<div class="path">' + path + "</div>" : "") +
         nextStage(s) + ttl + bar +
@@ -850,9 +922,10 @@
           cells.map((k) => "<td>" + fmt(k, s[k]) + "</td>").join("") + "</tr>";
       });
       return '<div class="odo"><div class="row between"><strong>GRU 里程计</strong><small>' +
-        "监督更新 " + fmt("odo_updates", s.odo_updates) + "　增益 " + fmt("odo_gain", s.odo_gain) +
-        (s.odo_gain === 0 ? "（旁路）" : "") +
-        '</small></div><div class="scroll"><table><thead><tr><th>跨度</th><th>解析 · m</th><th>GRU · m</th><th>片段数</th></tr></thead>' +
+        "监督更新 " + fmt("odo_updates", s.odo_updates) + (isMix(s) ? "　主增益 " : "　增益 ") + fmt("odo_gain", s.odo_gain) +
+        (s.odo_gain === 0 ? (isMix(s) ? "（主组解析）" : "（旁路）") : "") +
+        '</small></div>' + (gateStatus(s) ? "<small>" + gateStatus(s, true) + "</small>" : "") +
+        '<div class="scroll"><table><thead><tr><th>跨度</th><th>解析 · m</th><th>GRU · m</th><th>片段数</th></tr></thead>' +
         "<tbody>" + rows.join("") + "</tbody></table></div><small>同轨迹验证集平移误差，按有效片段数加权。</small></div>";
     }
     const options = Object.keys(labels)
@@ -865,6 +938,8 @@
       ),
     );
     for (const key of [
+      "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
+      "walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate",
       "curriculum_primary", "curriculum_qualified", "curriculum_primary_min", "curriculum_qualified_min",
       "front_evidence_fraction", "rear_evidence_fraction", "candidate_overlap_fraction",
       "rear_clean_min", "precision_qualified",
@@ -878,6 +953,7 @@
     function fmt(k, v) {
       if (k === "stage") return stageLabels.get(v) ?? "—";
       if (!Number.isFinite(v)) return "—";
+      if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";
       if (pct.has(k)) return num(v * 100, 1) + "%";
       if (v === 0) return "0";
       if (k.startsWith("odo_") && k.endsWith("_m")) return num(v, 4);
@@ -886,6 +962,8 @@
       if (Number.isInteger(v) || Math.abs(v) >= 1000) return num(v, 0);
       return num(v, Math.abs(v) < 0.1 ? 4 : 2);
     }
+    const displayStage = (s) => isMix(s) ? "混合课程" : fmt("stage", s.stage);
+    const visibleLabel = (k, s) => isMix(s) || !(k in mixLabels);
     const date = () => new Date().toLocaleString("zh-CN", { hour12: false });
     let index = { runs: [], gpus: {} },
       runs = [],
@@ -904,6 +982,10 @@
       return " · " + (odoOnly(s) ? "GRU 采样 · " : "") + course(s.stage ? s : r);
     }
     function tags() {
+      const current = visible().filter(chosen).map((r) => runs.find((x) => x.id === r.id)?.summary ?? r);
+      $("courseGuide").textContent = current.some(isMix)
+        ? (current.every(isMix) ? mixGuide : "已选任务使用不同课程，晋级条件见各训练卡片。")
+        : current.some((s) => !odoOnly(s) && s.curriculum_fixed !== 1) ? stagedGuide : "";
       $("choices").innerHTML = visible()
         .map(
           (r) =>
@@ -1080,7 +1162,7 @@
         " × " +
         f("steps") +
         "　" +
-        f("episodes") +
+        (isMix(s) ? "共 " + f("all_episodes") : f("episodes")) +
         " 局" +
         (r.live && eta > 0 ? "　约剩 " + num(eta, 1) + " h" : "") +
         "</small></div>" +
@@ -1104,6 +1186,7 @@
         " / " +
         num(s.peak_reserved_mib / 1024, 2) +
         " GiB</small></div>" +
+        (isMix(s) ? '<small>以下回合与落足指标仅统计玩具组</small>' : "") +
         '<div class="mini">' +
         mini.map(([k, t]) => "<div><small>" + t + "</small><b>" + f(k) + "</b></div>").join("") +
         "</div>" +
@@ -1295,13 +1378,13 @@
         "<table><tr><th>指标</th>" +
         runs.map((r) => "<th>" + mark(r) + "</th>").join("") +
         "</tr>" +
-        Object.entries(allLabels)
+        Object.entries(allLabels).filter(([k]) => runs.some((r) => visibleLabel(k, r.summary)))
           .map(
             ([k, v]) =>
               "<tr><td>" +
               v +
               "</td>" +
-              runs.map((r) => "<td>" + fmt(k, r.summary[k]) + "</td>").join("") +
+              runs.map((r) => "<td>" + (k === "stage" ? displayStage(r.summary) : fmt(k, r.summary[k])) + "</td>").join("") +
               "</tr>",
           )
           .join("") +
@@ -1309,7 +1392,8 @@
       $("help").textContent =
         "每 5 秒刷新 · " +
         index.active_seconds +
-        " 秒内写入视为活跃 · 续训、阶段切换或采样与优化配置变化会切分训练段。自适应学习率变化不切段。缺失值用 — 表示。回合指标按结算数加权，阶段、等级、玩具数和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。";
+        " 秒内写入视为活跃 · 续训、阶段切换或采样与优化配置变化会切分训练段。自适应学习率变化不切段。缺失值用 — 表示。回合指标按结算数加权，阶段、等级、玩具数和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。" +
+        (runs.some((r) => isMix(r.summary)) ? "混合课程分组表现按各组结算数加权，目标与实际环境占比均取末轮。混合课程中的常规回合指标仅统计玩具组。" : "");
       setCopyEnabled(runs.some((r) => r.summary.rows));
     }
     const get = async (url) => {
@@ -1371,12 +1455,17 @@
         return /^[\s=+@-]/.test(text) ? "'" + text : text;
       };
       const onlyOdo = data.every((r) => odoOnly(r.summary));
+      const hasMix = data.some((r) => isMix(r.summary));
       const fields = [
         ["任务", (r) => r.name],
         ["GPU", (r) => r.gpu],
         ["训练类型", (r) => runType(r.summary)],
         ["当前课程或采样场景", (r) => course(r.summary)],
         ["课程路径", (r) => coursePath(r.summary)],
+        ...(hasMix ? [
+          ["常规回合统计范围", (r) => isMix(r.summary) ? "玩具组" : "全部回合"],
+          ["GRU 闭环试验进度", (r) => gateStatus(r.summary)],
+        ] : []),
         ["整卡占用 · MiB", (r) => r.board?.used],
         ["GPU 利用率", (r) => (r.board?.util == null ? null : r.board.util / 100)],
         ["起始轮", (r) => r.summary.begin],
@@ -1392,9 +1481,10 @@
         ["主指标含义", (r) => gateNames(r.summary)[0]],
         ["合格指标含义", (r) => gateNames(r.summary)[1]],
         ["玩具合格条件", (r) => qualification(r.summary)],
-        ...Object.entries(allLabels).filter(([key]) => !onlyOdo || data.some((r) => key in r.summary)).map(([key, label]) => [
+        ...Object.entries(allLabels).filter(([key]) => data.some((r) =>
+          visibleLabel(key, r.summary) && (!onlyOdo || key in r.summary))).map(([key, label]) => [
           label,
-          (r) => (key === "stage" ? fmt(key, r.summary[key]) : r.summary[key]),
+          (r) => (key === "stage" ? displayStage(r.summary) : r.summary[key]),
         ]),
       ];
       return fields
@@ -1430,9 +1520,11 @@
           ...(odoOnly(s) ? [] : ["触发 KL 有记录 " + (s.stop_kl_n ?? "—") + " 轮，分段计时 " + (s.profile_env_ms_n ?? "—") + " 轮"]),
           runType(s) + "　" + course(s) + "　" + geometry(s) + "　" + nextStage(s),
           ...(coursePath(s) ? ["课程路径　" + coursePath(s)] : []),
+          ...(isMix(s) ? ["环境占比取末轮，分组表现按各组结算数加权。常规回合指标仅统计玩具组。"] : []),
+          ...(gateStatus(s) ? [gateStatus(s)] : []),
           ...gateProgress(s),
-          ...keys.filter((k) => odoOnly(s) ? k in s : hasOdo(s) || !k.startsWith("odo_"))
-            .map((k) => allLabels[k] + "　" + fmt(k, s[k])),
+          ...keys.filter((k) => visibleLabel(k, s) && (odoOnly(s) ? k in s : hasOdo(s) || !k.startsWith("odo_")))
+            .map((k) => allLabels[k] + "　" + (k === "stage" ? displayStage(s) : fmt(k, s[k]))),
           alerts(s, r),
         );
       }

@@ -60,7 +60,7 @@ def transfer_to_toys(checkpoint, rear_clean_min=None):
     cfg = checkpoint["config"]
     schedule = cfg["toy"]["curriculum"]
     current = checkpoint["curriculum"]
-    if schedule.get("profile") == "fresh12":
+    if schedule.get("profile") in ("fresh12", "mixed14"):
         raise ValueError("Fresh runs cannot be used for --toy-transfer")
     if not schedule.get("staged") or "stage_window_episodes" not in current:
         raise ValueError("Expected a staged toy checkpoint")
@@ -110,10 +110,13 @@ def transfer_to_toys(checkpoint, rear_clean_min=None):
     return result
 
 
-def supported_leg_ticks(foothold_map):
+def supported_leg_ticks(foothold_map, mask=None):
     """Return front and rear coverage, independent of actions or teacher labels."""
     # [time, env, leg, candidate, (height, support)] -> [front, rear]
     has_data = (foothold_map[..., 1] > 0).any(dim=-1)
+    if mask is not None:
+        weight = mask.reshape(-1, 1, 1)
+        return (has_data.reshape(-1, 2, 2) & weight).float().sum((0, 2)) / (2 * mask.sum().clamp_min(1))
     return has_data.reshape(-1, 2, 2).float().mean(dim=(0, 2))
 
 

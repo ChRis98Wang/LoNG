@@ -27,18 +27,24 @@ from .terrain import SCENES
 
 
 @torch.no_grad()
-def collect(env, model, state, obs, steps, device, *, policy_snapshot=None):
+def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scene_levels=None):
     """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
     means, routes, locks = [], [], []
     state0 = state
     autoreset = getattr(env, "autoreset", False)
     batch = {key: v.new_empty((steps,*v.shape)) for key,v in obs.items()}
+    if scene_levels is not None:
+        from .isaac.mixed import WALK
+        batch["_toy_mask"] = torch.empty(steps, scene_levels.numel(), device=device, dtype=torch.bool)
     actions, logps, values, rewards, terminal, timeout = [], [], [], [], [], []
     finals, records = [], []
     trace = getattr(env, "placement_trace", None)
     for tick in range(steps):
         for key,v in obs.items():
             batch[key][tick].copy_(v)
+        if scene_levels is not None:
+            # Capture the label's lane BEFORE Isaac's same-step reset.
+            torch.lt(scene_levels, WALK, out=batch["_toy_mask"][tick])
         with section("policy"):
             out = model(obs, state) if trace is None else model(obs, state, placement_trace=trace)
             if policy_snapshot is not None:
@@ -230,6 +236,17 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             # supervisor run the GRU once per sequence instead of twice.
             runtime.defer_shadow = runtime.gain == 0
             task.odom_supervisor = supervisor
+    mixed = cfg.get("toy", {}).get("curriculum", {}).get("profile") == "mixed14"
+    scene_levels = None
+    if mixed:
+        from .isaac.mixed import mixed_metrics, verify_initial_mix
+        from .isaac.mixed_odom import Handover
+        if supervisor is None or not task.mixed:
+            raise ValueError("Mixed training requires joint odometry and the mixed Manager task")
+        scene_levels = task.levels
+        env.curriculum.mix_iteration = start + 1
+        gate = Handover.restore(cfg)
+        gate.bind(runtime)
     if "toy" in cfg:
         cfg["toy_outcome_schema"] = "settled-v1"
     out.mkdir(exist_ok=True, parents=True)
@@ -245,6 +262,10 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
           f"resolution={camera['width']}x{camera['height']} n={n} H={steps} hidden={model.hidden} "
           f"parameters={sum(p.numel() for p in model.parameters()):,}", flush=True)
     obs = on_device(env.reset(), device)
+    if mixed:
+        occupied = verify_initial_mix(task)
+        print(f"mixed14 first reset: {occupied}/{n} toy environments, "
+              f"{env.curriculum.toy_count} toys each, next iteration {start+1}", flush=True)
     state = model.initial_state(n)
     end = start + train["iterations"]
     previous_start = None
@@ -253,12 +274,14 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
+        if mixed:
+            env.curriculum.mix_iteration = it
         policy_snapshot = {}
         if supervisor is not None:
             supervisor.begin()
         with profile_rollout(it, device) as timings:
             batch, state, obs, records = collect(
-                env, model, state, obs, steps, device, policy_snapshot=policy_snapshot
+                env, model, state, obs, steps, device, policy_snapshot=policy_snapshot, scene_levels=scene_levels
             )
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
@@ -293,6 +316,10 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         # Null means no rejected minibatch. Older logs may omit the fields entirely.
         for key in ("stop_kl", "stop_exact_kl", "stop_kl_top_share"):
             metrics.setdefault(key, None)
+        all_records = records
+        if mixed:
+            records = mixed_metrics(metrics, all_records, scene_levels, it)
+            gate.finish(runtime, metrics, records, env.curriculum.toy_count, cfg)
         metrics.update(iteration=it, samples=n*steps, episodes=len(records),
                        num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
@@ -304,14 +331,16 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         keys = ("reward_stab", "reward_nav", "visible_fraction", "new_frame_fraction", "positive_nav_fraction")
         if "placement_labels" in batch[0]:
             # Signed clearance is the same geometric reference across the four selectors.
-            overlap = (batch[0]["placement_labels"][..., 1] <= 0).float().mean()
+            from .geometry_mask import frame_mean
+            overlap = frame_mean((batch[0]["placement_labels"][..., 1] <= 0).float(), batch[0].get("_toy_mask"))
             summary = torch.cat((summary, overlap.reshape(1)))
             keys += ("candidate_overlap_fraction",)
         if "foothold_map" in batch[0]:
             # Fraction of leg-ticks with ANY evidence in their 5x5 lattices.
             # Not a confidence threshold or a locked-choice acceptance rate.
             from .isaac.course_progress import supported_leg_ticks
-            summary = torch.cat((summary, supported_leg_ticks(batch[0]["foothold_map"])))
+            summary = torch.cat((summary, supported_leg_ticks(
+                batch[0]["foothold_map"], batch[0].get("_toy_mask"))))
             keys += ("front_evidence_fraction", "rear_evidence_fraction")
         metrics.update(zip(keys, summary.tolist(), strict=True))
         if cfg.get("foothold_control") == "spatial":
@@ -356,7 +385,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 from .isaac.placement_summary import aggregate
 
                 metrics.update(aggregate(records))
-            append_episodes(out / "episodes.jsonl", it, records)
+        if all_records:
+            append_episodes(out / "episodes.jsonl", it, all_records)
         print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
         if it % train["save_every"] == 0 or it == end:
             if "toy" in cfg:

@@ -41,7 +41,15 @@ EPISODE = {
     "peak_sampled_n",
 }
 PEAK = {"toy_peak_n", "peak_cuda_mib", "peak_reserved_mib"}
+MIX_SNAPSHOTS = {
+    "mixed_course", "mix_walk", "mix_stop", "mix_toy",
+    "active_walk", "active_stop", "active_toy", "collision_scale",
+    "odo_gate_passed", "odo_target_gain", "odo_gate_windows",
+    "odo_gate_ratio", "odo_gate_delta",
+    "odo_control_episodes", "odo_probe_episodes",
+}
 LAST = {
+    *MIX_SNAPSHOTS,
     "level",
     "toy_count",
     "layout_seed", "random_shapes",
@@ -75,6 +83,7 @@ LAST = {
     "optimizer_steps_planned",
 }
 SUM = {
+    "all_episodes", "walk_episodes", "stop_episodes", "toy_episodes",
     "samples", "episodes", "selected_tracked", "placement_moving_touchdowns",
     "rear_moving_touchdowns", "rear_selected_tracked", "rear_selected_hits_2cm",
     "rear_selected_clean_hits_2cm", "lock_at_release", "lock_deferred",
@@ -82,6 +91,14 @@ SUM = {
     *(f"odo_n_{h}" for h in ODO_HORIZONS),
 }
 WEIGHTED = {
+    # The three tasks run concurrently. Their episode lengths and therefore
+    # their numbers of completed episodes in one rollout differ.
+    "walk_reach_rate": "walk_episodes",
+    "stop_settle_rate": "stop_episodes",
+    "toy_reach_rate": "toy_episodes",
+    "toy_settle_rate": "toy_episodes",
+    "toy_zero_rate": "toy_episodes",
+    "toy_failure_rate": "toy_episodes",
     "selected_hit_rate_2cm": "selected_tracked",
     "selected_error_mm": "selected_tracked",
     "selected_coverage": "placement_moving_touchdowns",
@@ -161,8 +178,10 @@ TOY_COUNTS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96)
 FIXED_SCENES = tuple(f"toy_l{i}_{n}" for i, n in enumerate(TOY_COUNTS)) + tuple(
     f"toy_empty_{stage}" for stage in STAGES[:-1]
 )
-# Stage transitions change the task. Ordinary L0 -> L1 promotion stays in the same segment.
+# Stage and cohort transitions change the task. Ordinary L0 -> L1 promotion
+# stays in the same segment. Active proportions drift while episodes finish.
 CONFIG_KEYS = (
+    "mixed_course",
     "samples",
     "num_envs",
     "steps",
@@ -199,6 +218,8 @@ def course_fields(raw, params=None):
     if stage != "toys":
         return {"stage": stage, "toy_count": 0}
     values = {"stage": stage}
+    if raw.get("mixed_course") == 1:
+        values["mixed_course"] = 1
     for key, value in (("level", level), ("toy_count", raw.get("toy_count"))):
         if type(value) in (float, int) and 0 <= value < 10000 and int(value) == value:
             values[key] = int(value)

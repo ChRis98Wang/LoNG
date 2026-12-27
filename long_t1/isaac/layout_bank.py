@@ -66,17 +66,31 @@ class EpisodeLayouts:
         self.scenes = scenes_for(key)
         self.pin = variant
         self.rows = torch.zeros(n, device=device, dtype=torch.long)
+        # A reset may cover both empty lanes and toy lanes. Index these small
+        # tables on device without grouping or reading environment IDs on CPU.
+        self._first = self.rows.new_tensor(self.starts)
+        self._count = self.rows.new_tensor(self.counts)
+        self._empty = torch.tensor(
+            [scene in BOOTSTRAP_SCENES for scene in self.scenes], device=device
+        )
         self.variants = torch.full_like(self.rows, -1)
         self.shift = torch.zeros(n, 3, device=device)
         self.span = self.shift.new_tensor([0.05, 0.04, 0.0])
 
     def reset(self, ids, level, rng):
-        first, count = self.starts[level], self.counts[level]
-        if self.scenes[level] in BOOTSTRAP_SCENES or self.pin >= 0:
+        if torch.is_tensor(level):
+            first, count, empty = self._first[level], self._count[level], self._empty[level]
+        else:
+            first, count = self.starts[level], self.counts[level]
+            empty = self.scenes[level] in BOOTSTRAP_SCENES
+            if empty:
+                self.rows[ids] = first
+                self.variants[ids] = -1
+                self.shift[ids] = 0
+                return
+        if self.pin >= 0:
             self.rows[ids] = first
-            self.variants[ids] = (
-                -1 if self.scenes[level] in BOOTSTRAP_SCENES else self.pin
-            )
+            self.variants[ids] = torch.where(empty, -1, self.pin) if torch.is_tensor(level) else self.pin
             self.shift[ids] = 0
             return
         # Draw uniformly. If the previous layout belongs to this level, exclude it.
@@ -85,9 +99,13 @@ class EpisodeLayouts:
         skip = (self.variants[ids] >= 0) & (old >= 0) & (old < count) & (count > 1)
         pick = (u[:, 0] * (count - skip.long())).long()
         pick += (skip & (pick >= old)).long()
-        self.variants[ids] = pick
         self.rows[ids] = pick + first
-        self.shift[ids] = (2 * u[:, 1:] - 1) * self.span
+        shift = (2 * u[:, 1:] - 1) * self.span
+        if torch.is_tensor(level):
+            pick.masked_fill_(empty, -1)
+            shift.masked_fill_(empty[:, None], 0.0)
+        self.variants[ids] = pick
+        self.shift[ids] = shift
 
     def place(self, ids, level, rng, origins, base, offsets, boxes, bank):
         self.reset(ids, level, rng)

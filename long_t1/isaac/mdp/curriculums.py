@@ -39,6 +39,14 @@ def episode_records(state, ids):
     layouts = getattr(state, "layouts", None)
     if layouts is not None:
         fields += (layouts.variants[ids], layouts.shift[ids, 0], layouts.shift[ids, 1])
+    # Snapshot the actual gain used since each episode's reset. Other lanes
+    # may already have adopted a different gain in the same PPO rollout.
+    episode_gain = None
+    if getattr(state, "mixed", False):
+        corrector = getattr(getattr(state, "odom", None), "corrector", None)
+        episode_gain = getattr(corrector, "episode_gain", None)
+        if episode_gain is not None:
+            fields += (episode_gain[ids],)
     summary = torch.stack(
         (
             ids,
@@ -73,6 +81,8 @@ def episode_records(state, ids):
                 "warmup": state.warmup,
             }
         )
+        if episode_gain is not None:
+            rows[-1]["odo_episode_gain"] = float(toy.pop())
         if layouts is not None:
             variant, dx, dy = toy[-3:]
             toy = toy[:-3]

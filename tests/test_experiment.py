@@ -25,7 +25,7 @@ def test_append_resume_and_config_digest(tmp_path):
     lines = (out / "experiment.jsonl").read_text(encoding="utf-8")
     assert list(map(json.loads, lines.splitlines())) == [first, second]
     assert "do-not-print" not in lines
-    assert first["experiment_id"] == "T1-20261227-13"
+    assert first["experiment_id"] == "T1-20261227-14"
     assert datetime.fromisoformat(first["timestamp_utc"]).utcoffset().total_seconds() == 0
     assert first["method"] == "task_fmn" and not first["resume"]
     assert second["method"] == "risk" and second["resume"]
