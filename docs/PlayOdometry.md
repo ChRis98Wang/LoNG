@@ -1,3 +1,24 @@
+# Play V15 · 同屏查看 T1、主 ToF 和落足预测
+
+在更新后的 LoNG 源码根目录运行。可以直接读取原目录中的存档，无需迁移权重或重启训练。原来单独复制出来的 Play 目录可能还在导入旧代码。
+
+```bash
+python -m pip install -e '.[play]'
+python -m long_t1.isaac.play --backend mujoco --device cpu \
+  --checkpoint runs/mixed14/4004/spatial/latest.pt \
+  --scene toy_l0_4 --layout-seed 2026 --random-shapes --layout-variant 0 --uwb sim
+```
+
+把 `--checkpoint` 换成本机的实际文件。保留这组场景参数可在六路之间对比同一布局。默认 UWB 融合增益为 0。去掉 `--layout-variant 0`，再加 `--episodes 5`，即可观察多种布局。训练端用 `--backend isaaclab --device cuda:0`，可加 `--dr-mode clean`。
+
+**一个窗口**　左侧是三维网格和仿真平面图，右上为本次决策可用的头部轴向深度。下方分别显示模型预测、实际输入策略的 40×30 地形网格、里程计与 UWB。三维区按住左键拖动旋转，滚轮缩放，R 复位。移动鼠标到深度图上可读像素坐标和米制 Z。空格暂停或继续，实时 UWB 流模式禁用暂停。按 Q 或 Esc 退出。录制用 `--video play.mp4`，无桌面时使用 `MUJOCO_GL=egl` 并加 `--no-window`。桌面和录制共用一张 1920×900 画布。
+
+**如何看 ToF**　主 ToF 以 10 Hz 曝光，策略以 50 Hz 运行。帧号和帧龄跟踪送到策略的曝光，两个曝光之间深度画面会保持。图像按存档量程以对数色阶着色，深色为空洞或超量程。青线仅为显示辅助，使用当前有效像素拟合逆深度平面，勾出相对平面更近的连续回波。斜面、噪声或密集遮挡可能造成漏标或误标。青线不读取仿真布局，不进入 Actor，也不表示模型识别出了玩具。按 D 或启动时加 `--raw-tof` 可关闭青线。玩具离开视野后，对照 Actor terrain 中是否仍有记忆，再核对落足预测与实际触地。
+
+**T1 原厂网格**　使用 [T1-V2 的上游版本](https://github.com/QyroTech/qyro-t1-urdf/tree/3a3a8b1bb31233f9add4362ccb9389821e85d86c/meshes)。可直接传 `--mesh-dir /path/to/meshes` 或设置 `T1_MESHDIR`，也可传 `--visual-urdf /path/to/T1-V2.urdf` 读取本地视觉文件。默认搜索项目附近的 `robot_source/meshes`、`toy/robot_source/meshes`、`qyro-t1-urdf/meshes`。缺少本地资源时首次从 GitHub 下载约 45 MB 的 17 个 STL，核对 Git blob ID，缓存在 `~/.cache/long-t1` 或 `$XDG_CACHE_HOME/long-t1`。离线机器请传完整的本地路径。网格不完整会明确报错。渲染模型只接收刚体位姿，仿真接触和头部传感器继续使用训练定义。
+
+---
+
 # T1-20261227-11 · 玩具课程、触地诊断与独立续训
 
 **先检查保存阶段，再决定是否迁移。** 一直在空场停车的模型可以保留已学动作。进入玩具课程后，优先检查几何监督和脚落下的位置。GRU 旁路只学习里程计，冻结的 Actor 保留原来的训练阶段。
@@ -45,7 +66,7 @@ python -m long_t1.isaac.play --backend mujoco --device cpu \
   --scene toy_l0_4 --layout-seed 2026 --uwb off
 ```
 
-在新版代码根目录运行，直接引用旧目录存档。原生 3D 窗口旁的传感器窗口会分别标明回放场景和保存场景。右侧为仿真真值全图、脚边放大图和落地统计。编号橙块是玩具，红色是接触，蓝色十字是选中的目标。下方 Supported / 25 表示四足候选各有多少格具备地形记录，只有 Spatial 提供该通道。支持度只表示观测时效。MuJoCo 在物理子步读取单接触法向力，以 0.5 N 和连续 20 ms 控制区间计事件。Isaac Lab 训练使用扣除地面后的净接触力，两者的峰值和事件数请分开比较。
+在新版代码根目录运行，直接引用旧目录存档。启动日志标明回放场景和保存场景。同一窗口下方为仿真真值全图、脚边放大图和落地统计。编号橙块是玩具，红色是接触，蓝色十字是选中的目标。各足名称旁的 n/25 表示四足候选各有多少格具备地形记录，只有 Spatial 提供该通道。支持度只表示观测时效。MuJoCo 在物理子步读取单接触法向力，以 0.5 N 和连续 20 ms 控制区间计事件。Isaac Lab 训练使用扣除地面后的净接触力，两者的峰值和事件数请分开比较。
 
 - 候选长期无记录时，查盲区、里程计错位和记录时效。初始站位下尚未扫过足底区域很常见。
 - 有记录但拒选多时，检查预测阈值及几何训练样本。错过锁定则检查相位与物理离地的时序。
@@ -85,7 +106,7 @@ python -m long_t1.isaac.evaluate --checkpoint runs/spatial_toy11/latest.pt \
 python -m pip install -e '.[play]'
 export CK=/path/to/latest.pt
 
-# MuJoCo 原生三维窗口，另一个窗口显示 ToF、UWB、Actor 地图和预测
+# MuJoCo 单窗口同时显示三维网格、 ToF、UWB、Actor 地图和预测
 python -m long_t1.isaac.play --backend mujoco --checkpoint "$CK" --scene toy_l0_4 --uwb sim
 
 # Linux 无桌面，需 EGL 和带 libx264 的 ffmpeg
@@ -95,7 +116,7 @@ MUJOCO_GL=egl python -m long_t1.isaac.play --backend mujoco --checkpoint "$CK" -
 python -m long_t1.isaac.play --backend isaaclab --checkpoint "$CK" --scene toy_l0_4 --uwb sim
 ```
 
-MuJoCo 内使用 T1 XML，自由基座、12 个位置伺服和两个被动后轮。按检查点物理频率步进，要求为 200 Hz 整数倍。四次插值构成一个 50 Hz 控制步。策略读本体和按头部标定计算的 288×190 光轴深度，几何射线只与地面和固定玩具盒求交，三维展示相机不进入策略。使用原生窗口时可转动视角，Q 退出和空格暂停在传感器窗口操作。Linux 无桌面只录制时不需要 OpenCV 窗口。
+MuJoCo 内使用 T1 XML，自由基座、12 个位置伺服和两个被动后轮。按检查点物理频率步进，要求为 200 Hz 整数倍。四次插值构成一个 50 Hz 控制步。策略读本体和按头部标定计算的 288×190 光轴深度，几何射线只与地面和固定玩具盒求交，三维展示相机不进入策略。在同一窗口内可转动视角、按 Q 退出和按空格暂停。Linux 无桌面只录制时不需要 OpenCV 窗口。
 
 该后端使用 clean 模式，复用布局生成器但单独抽取目标，随机数流与 Isaac Lab 不同。跌倒诊断采用基座高度小于 0.16 m 或机体上轴与世界上轴内积小于 0.45，也可到达场景时间上限。终端打印时长、结束原因及终点距离。正式奖励、到达和连续站稳统计仍请用 Isaac Lab evaluate。以下第 1 节介绍默认 Isaac Lab 模式。
 
@@ -127,11 +148,11 @@ python -m long_t1.isaac.play --checkpoint "$SPATIAL_CK" --uwb sim
 
 | 面板 | 如何读 |
 |---|---|
-| Head ToF | 头部唯一的 tof_main，288×190，10 Hz，沿光轴 Z。展示本次决策已收到的经扰动深度及曝光时间、帧龄。等待和过期时留空。 |
-| Odometry & UWB | 青色轨迹是导航估计，蓝色标出对齐后的定位点，黄色是目标。显示米制 XY、来源、有效性和帧龄。底栏距离从本拍 Actor 的目标向量还原。 |
-| Actor height grid | 实际输入的 40×30 双通道栅格，格长 5 cm。Spatial 的支持度包括历史记忆，可能在当前 ToF 中已看不到。 |
+| Head ToF | 头部唯一的 tof_main，288×190，10 Hz，沿光轴 Z。展示本次决策已收到的深度及曝光编号、帧龄。等待和过期时留空。 |
+| Odometry & UWB | 青色 Pose 为导航估计，蓝色 UWB 为对齐后的定位点，黄色 Goal 为目标。显示米制 XY、来源、有效性和帧龄。底栏距离从本拍 Actor 的目标向量还原。 |
+| Actor terrain | 实际输入的 40×30 双通道栅格，格长 5 cm。Spatial 的支持度包括历史记忆，可能在当前 ToF 中已看不到。 |
 | Model prediction | 与本拍动作共用一次前向。主干和循环状态只推进一次。具体语义见下表。 |
-| Body motion / Nearby toys | 用仿真刚体位姿和场景几何绘制的斜视、俯视和四足中心高度，仅用于核对执行。没有额外相机输入。 |
+| T1-V2 / SIM TRUTH | 用仿真刚体位姿和场景几何绘制的三维网格、俯视和足端位置，仅用于核对执行。没有额外相机输入。 |
 
 | 检查点 | 热图语义 |
 |---|---|
@@ -141,7 +162,7 @@ python -m long_t1.isaac.play --checkpoint "$SPATIAL_CK" --uwb sim
 | Swing / PFF15 | 落地、摆动各分量的最大值，PFF15 后轮还包含滚动分量。最大值不等于联合事件概率。 |
 | Direct 或关闭预测头 | 显示无输出 |
 
-空场阶段关闭几何监督。把空场权重切到 4 个玩具可查传感器、几何和连线，不能据此证明避障。历史几何训练未知时显示 unknown。要验证概率，使用有玩具、正格非零的留出布局，分开报告正负格、Brier、可靠性曲线和实际碰撞。
+空场阶段关闭几何监督。把空场权重切到 4 个玩具可查传感器、几何和连线，不能据此证明避障。启动日志中的 None 表示几何监督历史未知。要验证概率，使用有玩具、正格非零的留出布局，分开报告正负格、Brier、可靠性曲线和实际碰撞。
 
 ## 2　接已定位的 UWB x、y
 

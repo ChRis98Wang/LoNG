@@ -33,6 +33,24 @@ def parse(argv=None):
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--backend", choices=("isaaclab", "mujoco"), default="isaaclab")
     p.add_argument("--device")
+    meshes = p.add_mutually_exclusive_group()
+    meshes.add_argument(
+        "--mesh-dir",
+        type=Path,
+        dest="mesh_source",
+        help="Local T1-V2 visual meshes. Defaults to T1_MESHDIR, nearby assets or verified cache.",
+    )
+    meshes.add_argument(
+        "--visual-urdf",
+        type=Path,
+        dest="mesh_source",
+        help="Local T1-V2 URDF referencing its visual meshes.",
+    )
+    p.add_argument(
+        "--raw-tof",
+        action="store_true",
+        help="Start without the depth-only edge overlay.",
+    )
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
     p.add_argument(
@@ -166,17 +184,24 @@ def navigation(a):
 @contextmanager
 def output(a):
     """Write each presented frame once. Pausing does not duplicate video frames."""
+    from ..play_mesh import MeshView
+
+    a.view = MeshView(a.mesh_source)
     cv = writer = None
+    opened = False
     name = "LoNG T1 | Play"
     if not a.no_window:
         if sys.platform.startswith("linux") and not (
             os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")
         ):
             raise RuntimeError("No display. Use --no-window --video result.mp4")
-        import cv2 as cv
+        try:
+            import cv2 as cv
+        except ImportError as exc:
+            raise RuntimeError(
+                "Install the GUI extras with python -m pip install -e '.[play]'"
+            ) from exc
 
-        cv.namedWindow(name, cv.WINDOW_NORMAL)
-        cv.resizeWindow(name, 1440, 675)
     try:
         if a.video:
             if not shutil.which("ffmpeg"):
@@ -217,20 +242,31 @@ def output(a):
             )
 
         def show(image):
+            nonlocal opened
             if image.size != (1920, 900) or image.mode != "RGB":
                 raise ValueError("Invalid RGB frame")
             if writer:
                 writer.stdin.write(image.tobytes())
             if cv is None:
                 return True
+            # Defer the desktop window until all mesh assets and frame 1 are ready.
+            if not opened:
+                cv.namedWindow(name, cv.WINDOW_NORMAL | cv.WINDOW_GUI_NORMAL)
+                cv.setMouseCallback(name, lambda *event: a.view.mouse(cv, *event))
+                cv.resizeWindow(name, 1440, 675)
+                opened = True
             frame = np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
             cv.imshow(name, frame)
             key = cv.waitKey(1) & 255
+            if key in (ord("d"), ord("D")):
+                a.raw_tof = not a.raw_tof
+            if key in (ord("r"), ord("R")):
+                a.view.reset_camera()
             if key == 32 and a.uwb != "stream":
                 cv.putText(
                     frame,
                     "PAUSED",
-                    (image.width - 240, 46),
+                    (image.width - 210, 116),
                     cv.FONT_HERSHEY_SIMPLEX,
                     0.8,
                     (70, 200, 255),
@@ -248,7 +284,8 @@ def output(a):
 
         yield show
     finally:
-        if cv:
+        a.view.close()
+        if opened:
             cv.destroyWindow(name)
         if writer:
             try:
@@ -263,87 +300,142 @@ def _numpy(tensor):
     return tensor.detach().cpu().numpy() if tensor is not None else None
 
 
+def controls(a):
+    if a.no_window:
+        return ""
+    pause = "" if a.uwb == "stream" else "Space pause    /    "
+    return "Drag orbit    /    Scroll zoom    /    R reset    /    " + pause + "Q quit"
+
+
 def panel(
-    task, obs, tap, nav, prediction, method, episode, scene, supervised, controls
+    task,
+    obs,
+    tap,
+    nav,
+    prediction,
+    method,
+    episode,
+    scene,
+    supervised,
+    hints,
+    *,
+    view,
+    course,
+    backend,
+    layout,
+    contrast,
+    stats=None,
+    pixel=None,
 ):
-    from ..play_view import render_frame
+    """Join telemetry only after act_with_scores. The mesh is display-only."""
+    from ..play_dashboard import dashboard
 
     kind, scores, selected = prediction
+    support = None
     if scores is not None and "foothold_map" in obs and scores.shape == (4, 25):
-        scores = scores.masked_fill(obs["foothold_map"][0, ..., 1] <= 0, torch.nan)
+        supported = obs["foothold_map"][0, ..., 1] > 0
+        scores = scores.masked_fill(~supported, torch.nan)
+        support = supported.sum(-1).tolist()
     depth, age = tap.read(task.camera)
-    fix = nav.fix
+    sensor = task.camera.sensor
     runtime = task.odom.corrector
-    mode = "analytic" if runtime is None else f"GRU gain {runtime.gain:.2f}"
-    goal = _numpy(task.goals[0])
-    # Derive current policy-visible distance from exactly the observation used for this decision.
-    distance = float(obs["goal"][0, 2].expm1())
-    status = f"50 Hz    /    Odom {mode}    /    Actor goal {distance:.2f} m    /    UWB offset {float(nav.offset.norm()):.3f} m"
-    if nav.reader:
-        status += f"    /    Dropped {nav.reader.dropped}"
-    img = render_frame(
-        depth=depth,
-        grid=_numpy(obs["grid"][0]),
-        pose=_numpy(nav.pose),
-        goal=goal,
-        trail=list(nav.trail),
-        uwb=fix.xy,
-        uwb_source=fix.source.upper(),
-        uwb_used=nav.sensor.gain > 0,
-        uwb_age_s=fix.age_s,
-        uwb_status=fix.status,
-        risk=_numpy(scores),
-        risk_kind=kind,
-        selected=_numpy(selected),
-        supervised=supervised,
-        time_s=nav.tick * DT,
+    mode = "Analytic" if runtime is None else f"GRU gain {runtime.gain:.2f}"
+    return dashboard(
+        view=view,
+        course=course,
+        backend=backend,
         method=method,
-        episode=episode,
         stage=scene,
-        frame_age_s=age,
-        status=status,
-        controls=controls,
+        episode=episode,
+        time_s=nav.tick * DT,
+        controls=hints,
+        depth=depth,
+        age=age,
+        stamp=float(task.camera.actor.stamp[0]),
+        limits=(sensor.min_depth, sensor.max_depth),
+        contrast=contrast,
+        pixel=pixel,
+        grid=_numpy(obs["grid"][0]),
+        nav=nav,
+        goal=_numpy(task.goals[0]),
+        distance=float(obs["goal"][0, 2].expm1()),
+        odom=mode,
+        kind=kind,
+        scores=_numpy(scores),
+        selected=_numpy(selected),
+        support=support,
+        supervised=supervised,
+        layout=layout,
+        stats=stats,
     )
-    if "foothold_map" in obs:
-        from PIL import ImageDraw
-
-        from ..play_view import _font
-
-        counts = (obs["foothold_map"][0, ..., 1] > 0).sum(-1).tolist()
-        draw = ImageDraw.Draw(img)
-        if not sum(counts):
-            draw.rectangle((676, 658, 1390, 796), fill="#081521")
-            draw.text(
-                (1033, 720),
-                "No supported candidates yet",
-                anchor="mm",
-                font=_font(20, False),
-                fill="#ffc177",
-            )
-        # The HUD bottom bar is shared by MuJoCo and Isaac Lab.
-        text = "Supported / 25    " + "    ".join(
-            f"{leg} {n}"
-            for leg, n in zip(("FL", "FR", "RL", "RR"), counts, strict=True)
-        )
-        draw.text((957, 875), text, anchor="mm", font=_font(15, False), fill="#c6dce6")
-    return img
 
 
 def render(
-    task, obs, tap, nav, prediction, method, episode, scene, supervised, controls
+    task,
+    obs,
+    tap,
+    nav,
+    prediction,
+    method,
+    episode,
+    scene,
+    supervised,
+    hints,
+    *,
+    a=None,
 ):
-    from ..play_scene import compose_scene
+    from ..play_scene import _articulation, _links
+    from ..toy_overlay import render_course
 
-    img = panel(
-        task, obs, tap, nav, prediction, method, episode, scene, supervised, controls
-    )
-    goal = _numpy(task.goals[0])
-    # Truth is only used to draw the side panel, after the policy decision.
     robot = task._robot
     body = robot.data.body_link_pose_w.torch[0].clone()
     body[:, :3] -= task.origin[0]
-    return compose_scene(
-        img, robot.body_names, _numpy(body), _numpy(task.boxes[0]), goal
+    poses = _numpy(body)
+    boxes = _numpy(task.boxes[0])
+    goal = _numpy(task.goals[0])
+    links = _links(robot.body_names, poses)
+    legs = _articulation(links)
+    feet = [
+        legs[leg][4] if leg in legs else (np.nan,) * 3
+        for leg in ("FL", "FR", "RL", "RR")
+    ]
+    pose = None
+    if "BASELINK" in links:
+        xyz, rot = links["BASELINK"]
+        pose = (*xyz[:2], math.atan2(rot[1, 0], rot[0, 0]))
+    layouts = getattr(task, "layouts", None)
+    parts = 2 if layouts is not None else 1
+    layout = (
+        f"Seed {a.layout_seed if a.layout_seed is not None else a.seed}" if a else ""
+    )
+    if layouts is not None and int(layouts.variants[0]) >= 0:
+        layout += f"   /   Variant {int(layouts.variants[0])}"
+    course = render_course(
+        boxes, goal, pose, feet, size=(660, 252), parts_per_toy=parts, touching=None
+    )
+    renderer = getattr(a, "view", None)
+    view = (
+        renderer.render(robot.body_names, poses, boxes, goal, parts)
+        if renderer
+        else None
+    )
+    return panel(
+        task,
+        obs,
+        tap,
+        nav,
+        prediction,
+        method,
+        episode,
+        scene,
+        supervised,
+        hints,
+        view=view,
+        course=course,
+        backend="Isaac Lab",
+        layout=layout,
+        contrast=not getattr(a, "raw_tof", False),
+        pixel=getattr(renderer, "pixel", None),
     )
 
 
@@ -359,11 +451,6 @@ def play(env, model, data, a, nav, show, supervised):
     if getattr(model, "risk_field", None) is not None and model.risk_field.enabled:
         method = "LoNG Risk"
     title = f"{method} / {cfg.get('foothold_control', 'free')} / #{data['iteration']}"
-    controls = (
-        ""
-        if a.no_window
-        else ("Q quit" if a.uwb == "stream" else "Space pause    /    Q quit")
-    )
     obs, _ = env.reset()
     tick = 0
     episode = 1
@@ -386,7 +473,8 @@ def play(env, model, data, a, nav, show, supervised):
                 episode,
                 a.scene,
                 supervised,
-                controls,
+                controls(a),
+                a=a,
             )
             if not show(image):
                 return
@@ -467,7 +555,12 @@ def main(argv=None):
         layout_seed=layout,
         layout_variant=-1 if a.layout_variant is None else a.layout_variant,
     )
-    cfg["isaac"].update(layout_seed=layout, warmup=False, evaluation_dr=a.dr_mode)
+    cfg["isaac"].update(
+        layout_seed=layout,
+        warmup=False,
+        evaluation_dr=a.dr_mode,
+        play_single_window=True,
+    )
     cfg["train"].update(device=a.device, num_envs=1)
     setup(a.device, 1, a.seed)
     model = make_model(cfg, a.device).eval()

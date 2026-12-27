@@ -1,5 +1,11 @@
 # LoNG · QYRO T1 四足自主导航
 
+## Play V15 · 单窗口网格回放
+
+[运行与交互说明](docs/PlayOdometry.md) · [实验记录](docs/ExperimentLog.md)
+
+MuJoCo 和 Isaac Lab 共用 1920×900 画面，显示 T1 原厂网格、主 ToF、Actor 地形、预测与 UWB。首次回放优先使用本地网格，缺少时下载并校验约 45 MB 的上游 STL。训练不需要 STL。按 D 切换深度轮廓。
+
 ## T1-20261227-14 · 从六路现有权重切换到混合课程
 
 在原训练仓库使用相同的 Isaac Lab 3.1 环境。沿用 4004 的 GPU 0 Spatial、2 Risk 和 2101 的 GPU 1 Probability、3 Clearance、4 Swing、5 Locked。新入口读取各自的 `runs/fresh13/<机器>/<任务>/latest.pt`。先在每台主机运行只读预检，核对保存轮次和 GRU 更新数。默认输出 `runs/mixed14`，监控器端口 16012。预检不占用训练 GPU，不停止任何进程。

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.util import find_spec
-from typing import Any, Iterator
+from typing import Any
 
 TOY_TASK_ID = "LoNG-Toy-T1-v0"
 
@@ -61,7 +62,10 @@ def launch_toy(settings: dict[str, Any], seed: int) -> Iterator[Any]:
     cfg = make_toy_env_cfg(settings, seed)
     if settings.get("isaac", {}).get("evaluation_dr") == "clean":
         cfg.observations.policy.enable_corruption = False
-    with launch_simulation(cfg=cfg, launcher_args={"device": cfg.sim.device, "device_explicit": True}):
+    launcher_args = {"device": cfg.sim.device, "device_explicit": True}
+    if settings.get("isaac", {}).get("play_single_window"):
+        launcher_args["visualizer"] = "none"
+    with launch_simulation(cfg=cfg, launcher_args=launcher_args):
         env = gym.make(TOY_TASK_ID, cfg=cfg)
         try:
             yield env.unwrapped

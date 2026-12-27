@@ -35,7 +35,7 @@ def render_course(
     if parts_per_toy not in (1, 2) or len(boxes) % parts_per_toy:
         raise ValueError("Expected complete toy footprints")
     toys = boxes.reshape(-1, parts_per_toy, 5)
-    hits = set(touching).intersection(range(len(toys)))
+    hits = set(() if touching is None else touching).intersection(range(len(toys)))
     goal = np.asarray(goal, dtype=float).ravel()
     pose = np.asarray(pose, dtype=float).ravel()
     points = (
@@ -66,7 +66,8 @@ def render_course(
 
     label(10, 15, "SIM TRUTH", CYAN, 13, bold=True)
     label(111, 15, f"TOYS  {len(toys)}", TOY, 13, bold=True)
-    label(206, 15, f"TOUCH  {len(hits)}", HIT if hits else MUTED, 13, bold=True)
+    if touching is not None:
+        label(206, 15, f"TOUCH  {len(hits)}", HIT if hits else MUTED, 13, bold=True)
     label(w - 10, 15, "+X right   /   +Y up", MUTED, 12, "rm")
     # Keep a fixed frame for the default T1 lane. Expand only for custom layouts.
     xmin, xmax, yhalf = -0.55, 3.88, 0.76

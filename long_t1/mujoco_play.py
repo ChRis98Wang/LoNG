@@ -3,15 +3,13 @@
 import json
 import math
 import time
-from contextlib import ExitStack
 from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
 import torch
-from PIL import Image, ImageDraw
 
-from .isaac.play import panel
+from .isaac.play import controls, panel
 from .isaac.task import DT
 from .isaac.toy_world import TOY_BUDGET_S, toy_courses
 from .isaac.world import ASSET, WHEELS, specification
@@ -148,16 +146,20 @@ def advance(model, d, target, audit=None):
     mj.mj_forward(model, d)
 
 
-def camera_setup(cam):
-    cam.distance = 2.15
-    cam.azimuth = 118
-    cam.elevation = -27
-
-
-def compose(renderer, cam, d, controller, title, episode, a, supervised):
-    cam.lookat[:] = d.qpos[:3] + [0.34, 0, -0.12]
-
-    hud = panel(
+def compose(renderer, names, d, controller, title, episode, a, supervised):
+    audit = controller.audit
+    poses = np.column_stack((d.xpos, d.xquat[:, [1, 2, 3, 0]]))
+    view = (
+        renderer.render(
+            names, poses, audit.boxes, audit.goal, audit.parts_per_toy, audit.touched
+        )
+        if renderer
+        else None
+    )
+    layout = f"Seed {controller.cfg['isaac']['layout_seed']}"
+    if controller.layout_variant is not None:
+        layout += f"   /   Variant {controller.layout_variant}"
+    return panel(
         controller,
         controller.obs,
         controller,
@@ -167,78 +169,15 @@ def compose(renderer, cam, d, controller, title, episode, a, supervised):
         episode,
         a.scene,
         supervised,
-        "" if a.no_window else "Q quit",
+        controls(a),
+        view=view,
+        course=audit.course(d, (660, 252)),
+        backend="MuJoCo",
+        layout=layout,
+        contrast=not a.raw_tof,
+        stats=audit.summary(),
+        pixel=getattr(renderer, "pixel", None),
     )
-    from .play_view import _font
-
-    image = Image.new("RGB", (1920, 900), "#091725")
-    stats = controller.audit.summary()
-    desktop = renderer is None
-    if desktop:
-        image.paste(hud)
-        image.paste(controller.audit.course(d, (480, 430)), (1440, 195))
-    else:
-        renderer.update_scene(d, camera=cam)
-        image.paste(Image.fromarray(renderer.render()))
-        image.paste(hud.resize((800, 500), Image.Resampling.LANCZOS), (1120, 146))
-        image.paste(controller.audit.course(d, (800, 245)), (1120, 650))
-    draw = ImageDraw.Draw(image)
-    left = 1460 if desktop else 1140
-
-    def label(y, text, color="#e6f4ff", size=18):
-        draw.text((left, y), text, font=_font(size, False), fill=color)
-
-    label(17, f"MUJOCO   /   {a.scene}   /   {stats['toy_count']} toys", "#53ead0", 21)
-    layout = f"Seed {controller.cfg['isaac']['layout_seed']}"
-    if controller.layout_variant is not None:
-        layout += f"   /   Variant {controller.layout_variant}"
-    label(
-        52,
-        f"Checkpoint {controller.saved_scene}   |   {layout}",
-        "#ffc177" if supervised is False else "#b6d1df",
-        15,
-    )
-    label(
-        84,
-        f"Toy events   {stats['toy_events_mj']}     /     Peak normal   {stats['peak_toy_normal_n']:.1f} N",
-    )
-    if supervised is False:
-        label(115, "EMPTY STAGE AT SAVE   /   geometry loss off", "#ffac72", 16)
-    else:
-        label(115, "Checkpoint stage alone cannot verify avoidance", "#b6d1df", 16)
-    if desktop:
-        label(651, "TOUCHDOWN AUDIT   /   SIM ONLY", "#53ead0")
-        label(690, f"Moving touchdowns   {stats['moving_touchdowns']}")
-        label(
-            720,
-            f"Swing / impact contacts   {stats['foot_swing_contacts']} / {stats['foot_impact_contacts']}",
-        )
-        if "selected_tracked" in stats:
-            label(
-                752,
-                f"Accepted   {stats['selected_tracked']}     /     within 2 cm   {stats['selected_hits_2cm']}",
-            )
-            label(
-                784,
-                f"Rear clean 2 cm / moving   {int(stats['rear_selected_clean_hits_2cm'])} / {int(stats['rear_moving_touchdowns'])}",
-            )
-            if "lock_refused" in stats:
-                label(
-                    816,
-                    f"Refused / missed   {stats['lock_refused']} / {stats['lock_missed']}",
-                )
-        else:
-            label(752, "No explicit foothold commands", "#ffc177")
-        label(856, "Blue +   accepted target    /    Red   toy contact", "#b6d1df", 15)
-    elif "selected_tracked" in stats:
-        draw.text(
-            (35, 850),
-            f"Selected within 2 cm   {stats['selected_hits_2cm']} / {stats['selected_tracked']}      Rear clean / moving   {int(stats['rear_selected_clean_hits_2cm'])} / {int(stats['rear_moving_touchdowns'])}",
-            font=_font(20, True),
-            stroke_width=2,
-            stroke_fill="#091725",
-        )
-    return image
 
 
 @torch.no_grad()
@@ -254,6 +193,10 @@ def simulate(actor, data, a, nav, show, supervised):
         cfg.get("placement", {}).get("method", "PFF15" if "pff" in cfg else "LoNG")
         + f" #{data['iteration']}"
     )
+    if getattr(getattr(actor, "risk_field", None), "enabled", False):
+        title = "LoNG Risk #" + str(data["iteration"])
+    if cfg.get("foothold_control", "free") != "free":
+        title += f"  /  {cfg['foothold_control']}"
     if data["iteration"] == 0:
         title = "UNTRAINED / " + title
     for ep in range(1, a.episodes + 1):
@@ -294,48 +237,27 @@ def simulate(actor, data, a, nav, show, supervised):
         c.joints = [m.joint(n).qposadr[0] for n in names]
         c.rates = [m.joint(n).dofadr[0] for n in names]
         c.wheels = [m.joint(n).dofadr[0] for n in WHEELS]
-        cam = mj.MjvCamera()
-        mj.mjv_defaultCamera(cam)
-        camera_setup(cam)
+        body_names = [m.body(i).name for i in range(m.nbody)]
         reason = "time_limit"
-        with ExitStack() as stack:
-            viewer = None
-            if not a.no_window:
-                from mujoco.viewer import launch_passive
-
-                viewer = stack.enter_context(
-                    launch_passive(m, d, show_left_ui=False, show_right_ui=False)
+        deadline = time.perf_counter()
+        for tick in range(round(TOY_BUDGET_S[a.scene] / DT)):
+            if d.qpos[2] < 0.16 or d.body("BASELINK").xmat[8] < 0.45:
+                reason = "fall"
+                break
+            target = c.decide(d, tick)
+            c.audit.command(d, target)
+            if tick % (50 // a.fps) == 0 and not show(
+                compose(
+                    getattr(a, "view", None), body_names, d, c, title, ep, a, supervised
                 )
-                with viewer.lock():
-                    camera_setup(viewer.cam)
-            renderer = (
-                stack.enter_context(mj.Renderer(m, height=900, width=1120))
-                if a.video
-                else None
-            )
-            deadline = time.perf_counter()
-            for tick in range(round(TOY_BUDGET_S[a.scene] / DT)):
-                if d.qpos[2] < 0.16 or d.body("BASELINK").xmat[8] < 0.45:
-                    reason = "fall"
-                    break
-                target = c.decide(d, tick)
-                c.audit.command(d, target)
-                if viewer:
-                    if not viewer.is_running():
-                        return
-                    with viewer.lock():
-                        viewer.cam.lookat[:] = d.qpos[:3] + [0.34, 0, -0.12]
-                    viewer.sync()
-                if tick % (50 // a.fps) == 0 and not show(
-                    compose(renderer, cam, d, c, title, ep, a, supervised)
-                ):
-                    return
-                advance(m, d, target, c.audit)
-                c.audit.finish(d, c.moving)
-                if viewer or a.uwb == "stream":
-                    deadline += DT / a.speed
-                    time.sleep(max(0, deadline - time.perf_counter()))
-                    deadline = max(deadline, time.perf_counter() - 0.1)
+            ):
+                return
+            advance(m, d, target, c.audit)
+            c.audit.finish(d, c.moving)
+            if not a.no_window or a.uwb == "stream":
+                deadline += DT / a.speed
+                time.sleep(max(0, deadline - time.perf_counter()))
+                deadline = max(deadline, time.perf_counter() - 0.1)
         print(
             json.dumps(
                 {
