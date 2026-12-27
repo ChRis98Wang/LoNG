@@ -21,7 +21,8 @@ from .play_scores import act_with_scores
 from .shadow import Shadow
 
 
-def world(scene, seed, hz, goal):
+def world(scene, seed, hz, goal, *, random_shapes=False, variant=0):
+    """Return the physics model and the identical unpadded box list for ToF."""
     if hz <= 0 or hz % 200:
         raise ValueError(
             "Expected an integer number of physics steps per 200 Hz target"
@@ -64,7 +65,12 @@ def world(scene, seed, hz, goal):
         size=".14 .001",
         rgba=".1 .96 .67 .65",
     )
-    boxes = toy_courses(scene, seed)[1][0]
+    if random_shapes:
+        from .isaac.toy_shapes import fixed_parts
+
+        boxes = fixed_parts(scene, seed, variant)
+    else:
+        boxes = toy_courses(scene, seed)[1][0]
     boxes = boxes[boxes[:, 4] > 0]
     for i, (x, y, hx, hy, h) in enumerate(boxes):
         ET.SubElement(
@@ -183,11 +189,14 @@ def compose(renderer, cam, d, controller, title, episode, a, supervised):
         draw.text((left, y), text, font=_font(size, False), fill=color)
 
     label(17, f"MUJOCO   /   {a.scene}   /   {stats['toy_count']} toys", "#53ead0", 21)
+    layout = f"Seed {controller.cfg['isaac']['layout_seed']}"
+    if controller.layout_variant is not None:
+        layout += f"   /   Variant {controller.layout_variant}"
     label(
         52,
-        f"Checkpoint   {controller.saved_scene}    |    Layout   {controller.cfg['isaac']['layout_seed']}",
+        f"Checkpoint {controller.saved_scene}   |   {layout}",
         "#ffc177" if supervised is False else "#b6d1df",
-        16,
+        15,
     )
     label(
         84,
@@ -236,6 +245,11 @@ def compose(renderer, cam, d, controller, title, episode, a, supervised):
 def simulate(actor, data, a, nav, show, supervised):
     cfg = data["config"]
     rng = np.random.default_rng(a.seed)
+    seed = cfg["isaac"]["layout_seed"]
+    random_shapes = getattr(a, "random_shapes", None)
+    if random_shapes is None:
+        random_shapes = cfg["toy"]["scene"].get("random_shapes", False)
+    pinned = getattr(a, "layout_variant", None)
     title = (
         cfg.get("placement", {}).get("method", "PFF15" if "pff" in cfg else "LoNG")
         + f" #{data['iteration']}"
@@ -249,8 +263,14 @@ def simulate(actor, data, a, nav, show, supervised):
         }.get(a.scene, (3.27, math.atan2(0.4, 3.27)))
         yaw = rng.uniform(-radius, radius)
         goal = (x, x * math.tan(yaw), yaw)
+        variant = ep - 1 if pinned is None else pinned
         m, boxes = world(
-            a.scene, cfg["isaac"]["layout_seed"], cfg["isaac"]["physics_hz"], goal
+            a.scene,
+            seed,
+            cfg["isaac"]["physics_hz"],
+            goal,
+            random_shapes=random_shapes,
+            variant=variant,
         )
         d = mj.MjData(m)
         mj.mj_resetDataKeyframe(m, d, 0)
@@ -258,7 +278,15 @@ def simulate(actor, data, a, nav, show, supervised):
         c = Controller(cfg, actor, goal)
         attach_odom(c.odom, data, gain=a.odom_gain)
         c.nav = nav
-        c.audit = ContactAudit(m, boxes, goal, c.device)
+        c.layout_variant = variant if random_shapes else None
+        c.audit = ContactAudit(
+            m, boxes, goal, c.device, parts_per_toy=2 if random_shapes else 1
+        )
+        if random_shapes:
+            print(
+                f"Episode {ep} | Layout seed {seed} | Variant {variant} | {c.audit.toy_count} toys",
+                flush=True,
+            )
         c.saved_scene = getattr(a, "saved_scene", "unknown")
         c.boxes = c.home.new_tensor(boxes)[None]
         c.goals = c.command
@@ -314,7 +342,9 @@ def simulate(actor, data, a, nav, show, supervised):
                     "backend": "mujoco",
                     "checkpoint_scene": c.saved_scene,
                     "play_scene": a.scene,
-                    "layout_seed": cfg["isaac"]["layout_seed"],
+                    "layout_seed": seed,
+                    "layout_variant": c.layout_variant,
+                    "random_shapes": random_shapes,
                     **c.audit.summary(),
                     "episode": ep,
                     "duration_s": round(d.time, 4),

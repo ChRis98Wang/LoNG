@@ -200,3 +200,168 @@ def test_rear_qualification_is_an_extra_promotion_condition(terms, monkeypatch):
     rejected, accepted = terms.records(s, torch.arange(2))
     assert accepted["precision_qualified"] and not rejected["precision_qualified"]
     assert s.curriculum.level == 1
+
+
+def test_fresh_curriculum_parking_budget_not_a_pass(terms):
+    from long_t1.isaac.course_progress import progress
+
+    state = make(terms, profile="fresh12", brake_limit=4, full_limit=8)
+    c = state.curriculum
+    for _ in range(12):
+        c.record(False, True)
+    assert c.stage_name == "walk" and c.forced_total == 0
+    for _ in range(4):
+        c.record(True, True)
+    assert c.stage_name == "brake" and c.stage_episodes == 0
+    for _ in range(3):
+        c.record(False, False)
+    assert progress(c, False)["curriculum_stage_episodes"] == 3
+    assert progress(c, False)["curriculum_stage_limit"] == 4
+    c.record(False, False)
+    assert c.stage_name == "full" and c.forced_total == 1 and c.stage_episodes == 0
+    assert not c._window_total and not c._promote_streak
+    for _ in range(4):
+        c.record(True, True)
+    assert c.stage_name == "toys" and c.toy_count == 4 and c.forced_total == 1
+    for _ in range(36):
+        c.record(False, False)
+    assert c.level == 0 and c.forced_total == 1 and c.stage_limit == 0
+    for _ in range(8):
+        c.record(True, True)
+    assert c.level == 1 and c.stage_episodes == 0
+    assert "brake_limit" not in asdict(make(terms).curriculum)
+
+
+def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
+    """Real sensor integrator, GRU and PPO. Replace only the Isaac Lab plant."""
+    import json
+    from contextlib import contextmanager
+
+    from long_t1.isaac import toy_train
+    from long_t1.odometry import LegOdometry
+
+    class TestPlant:
+        def __init__(self, cfg):
+            self.cfg = SimpleNamespace(settings=cfg)
+            t = self.task = terms.State()
+            t.device, t.num_envs = "cpu", 2
+            t.env = SimpleNamespace(
+                cfg=SimpleNamespace(
+                    scene_name="curriculum",
+                    toy_start_level=0,
+                    layout_seed=2026,
+                    progressive_dr=True,
+                )
+            )
+            t.courses(cfg)
+            assert (
+                t.curriculum.stage_name == "walk" and t.curriculum.full_limit == 32768
+            )
+            assert t.layouts.counts[0] == 8
+            t.placement_trace = None
+            t.camera = SimpleNamespace(total_steps=0)
+            t.odom = LegOdometry(2, torch.zeros(12), cfg["camera"])
+            self.command_manager = SimpleNamespace(
+                get_term=lambda key: SimpleNamespace(state=t)
+            )
+            self.pos = torch.zeros(2, 3)
+
+        def observe(self, ids=None):
+            odom = self.task.odom
+            data = torch.zeros(2, 44)
+            data[:, 5] = -1
+            target = torch.tensor([[3.27, 0.0, 0.0]]).expand(2, 3)
+            p, g, *_ = odom.measure(data, torch.ones(2, 4), target, ids)
+            self.task.odom_supervisor.observe(self.pos, torch.zeros(2), ids)
+            return {
+                "policy": {
+                    "proprio": p,
+                    "goal": g,
+                    "phase": torch.tensor([[-1.0, 0.0] * 4]).expand(2, 8),
+                    "timing": torch.zeros(2, 2),
+                    "grid": torch.zeros(2, 2, 40, 30),
+                    "foothold_map": torch.zeros(2, 4, 25, 2),
+                    "odom_pose": odom.snapshot(),
+                },
+                "critic": {
+                    "contact": torch.zeros(2, 4),
+                    "wide": torch.zeros(2, 1, 32, 32),
+                    "remaining": torch.ones(2, 1),
+                    "feet": torch.zeros(2, 4, 36),
+                    "terrain": torch.zeros(2, 1, 40, 30),
+                    "placement_labels": torch.zeros(2, 4, 25, 2),
+                },
+            }
+
+        def reset(self):
+            ids = torch.arange(2)
+            self.task.odom.reset(ids)
+            return self.observe(ids), {}
+
+        def step(self, action):
+            self.pos[:, 0] += 0.001
+            done = torch.zeros(2, dtype=torch.bool)
+            return (
+                self.observe(),
+                None,
+                done,
+                done,
+                {"episodes": [], "reward_channels": torch.randn(2, 2)},
+            )
+
+    @contextmanager
+    def launch(cfg, seed):
+        yield TestPlant(cfg)
+
+    original = toy_train.build_long_cfg_from_toy_yaml
+
+    def tiny(raw):
+        cfg = original(raw)
+        cfg["train"]["hidden"] = 32
+        return cfg
+
+    monkeypatch.setattr(toy_train, "build_long_cfg_from_toy_yaml", tiny)
+    monkeypatch.setattr(toy_train.toy_register, "launch_toy", launch)
+    args = [
+        "--fresh-course",
+        "--foothold-method",
+        "clearance",
+        "--foothold-control",
+        "spatial",
+        "--spatial-ttl-s",
+        "8",
+        "--train-odom",
+        "--rear-clean-min",
+        "0.2",
+        "--device",
+        "cpu",
+        "--out",
+        str(tmp_path),
+        "--iterations",
+        "2",
+        "--num-envs",
+        "2",
+        "--epochs",
+        "1",
+        "--minibatches",
+        "1",
+    ]
+    for extra in [
+        ["--resume", "nonexistent.pt"],
+        ["--odom-gain", "1"],
+        ["--start-stage", "toys"],
+    ]:
+        with pytest.raises(SystemExit):
+            toy_train.main(args + extra)
+    toy_train.main(args)
+    with pytest.raises(SystemExit):
+        toy_train.main(args)
+    ck = torch.load(tmp_path / "latest.pt", map_location="cpu", weights_only=True)
+    assert ck["iteration"] == 2 and ck["gru_odom"]["updates"] == 1
+    assert ck["config"]["gru_odom"]["gain"] == 0 and ck["optimizer"]["state"]
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "metrics.jsonl").read_text().splitlines()
+    ]
+    assert rows[-1]["geometry_loss_coefficient"] == 0 and rows[-1]["odo_updates"] == 1
+    assert rows[-1]["random_shapes"] and rows[-1]["toy_count"] == 0

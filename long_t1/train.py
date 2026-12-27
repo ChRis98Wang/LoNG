@@ -223,7 +223,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         from .odom_supervision import OdomSupervisor
 
         task = env.env.command_manager.get_term("goal").state
-        runtime = attach_odom(task.odom, ckpt)
+        runtime = attach_odom(task.odom, ckpt, create=ckpt is None)
         if cfg["gru_odom"].get("joint"):
             supervisor = OdomSupervisor(runtime, odom_saved)
             task.odom_supervisor = supervisor
@@ -272,6 +272,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 torch.cuda.synchronize(device)
             after_ppo = time.perf_counter()
             metrics.update(supervisor.update())
+            metrics.update(odo_gain=supervisor.runtime.gain, odo_updates=supervisor.updates)
         if "toy" in cfg:
             metrics["geometry_weight"] = policy_snapshot.get("geometry_weight", 1.0)
             coeff = ppo.placement_weight if "placement" in cfg or "pff" in cfg else ppo.risk_field
@@ -313,6 +314,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         if cfg.get("foothold_control") == "spatial":
             # The second channel includes remembered evidence in this mode.
             metrics["grid_mean_support"] = metrics.pop("visible_fraction")
+            metrics["spatial_ttl_s"] = cfg.get("spatial_ttl_s", 6.0)
         if torch.device(device).type == "cuda":
             metrics["peak_cuda_mib"] = round(torch.cuda.max_memory_allocated(device)/2**20)
             metrics["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved(device)/2**20)
@@ -331,7 +333,10 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             if "toy" in cfg:
                 from .isaac.course_progress import progress
                 metrics.update(progress(env.curriculum, cfg["toy"]["scene"]["name"] != "curriculum"))
-                metrics["rear_clean_min"] = cfg["toy"]["curriculum"].get("rear_clean_min")
+                if env.curriculum.stage_name == "toys":
+                    metrics["rear_clean_min"] = cfg["toy"]["curriculum"].get("rear_clean_min")
+                metrics["random_shapes"] = cfg["toy"]["scene"].get("random_shapes", False)
+                metrics["layout_seed"] = cfg["toy"]["scene"].get("layout_seed")
                 metrics["strict_zero_collision"] = cfg["toy"]["curriculum"].get("strict_zero_collision", False)
         if records:
             for reason in ("success", "failure", "timeout"):

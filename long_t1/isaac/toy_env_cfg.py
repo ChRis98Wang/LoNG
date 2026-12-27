@@ -9,6 +9,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.utils import configclass
 
 from . import mdp
+from .layout_bank import physical_courses
 from .mdp.toy_state import T1ToyState
 from .t1_env_cfg import T1EnvCfg, T1SceneCfg, newton_physics, static_box
 from .toy_camera import toy_ray_mesh_cfg
@@ -17,15 +18,14 @@ from .toy_world import (
     TOY_BUDGET_S,
     ToyFieldSpec,
     course_key,
-    toy_courses,
 )
 
 
 @configclass
 class T1ToySceneCfg(T1SceneCfg):
-    def configure_course(self, scene_name: str, seed: int) -> None:
+    def configure_course(self, scene_name: str, seed: int, *, random_shapes=False, variant=-1) -> None:
         spec = ToyFieldSpec()
-        offsets, boxes, count = toy_courses(scene_name, seed, spec=spec, max_boxes=MAX_TOY_BOXES)
+        offsets, boxes, count = physical_courses(scene_name, seed, random_shapes=random_shapes, variant=variant)
         self.env_spacing = spec.lane_spacing * count + 8.0
         self.floor = static_box("Floor", (0.0, 0.0, -0.05), (23.0, spec.lane_spacing * count, 0.10))
 
@@ -116,9 +116,12 @@ class T1ToyEnvCfg(T1EnvCfg):
         )
         staged = self.settings.get("toy", {}).get("curriculum", {}).get("staged", False)
         key = course_key(toy_scene, staged)
+        scene_settings = self.settings.get("toy", {}).get("scene", {})
+        shape_options = dict(random_shapes=scene_settings.get("random_shapes", False),
+                             variant=scene_settings.get("layout_variant", -1))
         self.scene.ray_mesh = toy_ray_mesh_cfg(
             scene_name=key,
             layout_seed=toy_seed,
-            max_boxes=MAX_TOY_BOXES,
+            max_boxes=MAX_TOY_BOXES, **shape_options,
         )
-        self.scene.configure_course(key, toy_seed)
+        self.scene.configure_course(key, toy_seed, **shape_options)

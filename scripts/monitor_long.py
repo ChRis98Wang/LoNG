@@ -1,4 +1,4 @@
-"""Read-only, dependency-free dashboard for LoNG metrics.jsonl files."""
+"""Read-only, dependency-free dashboard for PPO and odometry JSONL logs."""
 
 from __future__ import annotations
 
@@ -17,6 +17,9 @@ from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
 PAGE = Path(__file__).with_name("monitor_long.html")
+PPO_LOG = "metrics.jsonl"
+ODOM_LOG = "odometry.jsonl"
+ODO_HORIZONS = (25, 50, 100, 200, 300, 400)
 # Only expose known scalar metrics. No browser-supplied path is ever opened.
 EPISODE = {
     "success_rate",
@@ -41,6 +44,7 @@ PEAK = {"toy_peak_n", "peak_cuda_mib", "peak_reserved_mib"}
 LAST = {
     "level",
     "toy_count",
+    "layout_seed", "random_shapes",
     "geometry_weight",
     "geometry_loss_coefficient",
     "rear_clean_min",
@@ -54,6 +58,14 @@ LAST = {
     "curriculum_primary_min",
     "curriculum_qualified_min",
     "curriculum_fixed",
+    "curriculum_stage_episodes",
+    "curriculum_stage_limit",
+    "curriculum_forced_total",
+    "spatial_ttl_s",
+    "odo_only",
+    "actor_iteration",
+    "odo_gain",
+    "odo_updates",
     "lr",
     "num_envs",
     "steps",
@@ -67,6 +79,7 @@ SUM = {
     "rear_moving_touchdowns", "rear_selected_tracked", "rear_selected_hits_2cm",
     "rear_selected_clean_hits_2cm", "lock_at_release", "lock_deferred",
     "lock_refused", "lock_missed",
+    *(f"odo_n_{h}" for h in ODO_HORIZONS),
 }
 WEIGHTED = {
     "selected_hit_rate_2cm": "selected_tracked",
@@ -82,8 +95,17 @@ WEIGHTED = {
     "lock_refused_rate": "placement_moving_touchdowns",
     "pff_valid_fraction": "accepted_samples",
     "pff_land_brier": "accepted_samples",
+    # Use valid held-out pose windows. No metric when the count is zero.
+    **{
+        f"odo_{source}_{metric}_{h}_{unit}": f"odo_n_{h}"
+        for h in ODO_HORIZONS
+        for source in ("base", "gru")
+        for metric, unit in (("xy", "m"), ("yaw", "rad"))
+    },
 }
 MEAN = {
+    "odo_loss",
+    "seconds",
     "collect_s",
     "update_s",
     "optimizer_steps",
@@ -156,12 +178,19 @@ def course_fields(raw, params=None):
     params = params or {}
     stage = raw.get("stage")
     level = raw.get("level")
-    scene = params.get("_toy_scene")
+    scene = raw.get("scene", params.get("_toy_scene"))
     if stage is None:
         if scene in FIXED_SCENES:
             level = FIXED_SCENES.index(scene)
         elif not params.get("_toy_staged"):
-            return {}
+            # Staged toy tasks alone reserve lane indices 12..14 for bootstrap.
+            # Do not reinterpret an unrelated legacy run with just a level.
+            toy_signal = raw.get("toy_count") == 0 or any(
+                key in raw for key in ("toy_events", "toy_peak_n", "strict_zero_collision")
+            )
+            if not (type(level) is int and level >= len(TOY_COUNTS)
+                    and toy_signal and not raw.get("toy_count")):
+                return {}
         if type(level) is not int or not 0 <= level < len(FIXED_SCENES):
             return {}
         stage = "toys" if level < len(TOY_COUNTS) else STAGES[level - len(TOY_COUNTS)]
@@ -193,12 +222,33 @@ def latest_course(path):
             if isinstance(raw.get("iteration"), (int, float)) and math.isfinite(raw["iteration"]):
                 if "stage" in raw:
                     return course_fields(raw)
-                configs = settings(path.parent)
+                configs = log_settings(path)
                 start = max((i for i in configs if i < raw["iteration"]), default=None)
                 return course_fields(raw, configs[start][0] if start is not None else None)
         except (ValueError, AttributeError, OverflowError):
             continue
     return {}
+
+
+def log_settings(path):
+    if path.name != ODOM_LOG:
+        return settings(path.parent)
+    # A standalone GRU job samples a fixed scene, regardless of the frozen
+    # actor's saved course. Never borrow PPO settings from the same directory.
+    manifest = path.parent / "odometry_settings.json"
+    params = {"odo_only": 1, "curriculum_fixed": 1}
+    target = None
+    try:
+        if not manifest.is_symlink():
+            cfg = json.loads(manifest.read_text())
+            args = cfg["arguments"]
+            params.update({k: args.get(k) for k in ("num_envs", "steps", "lr", "spatial_ttl_s")})
+            params["_toy_scene"] = args.get("scene")
+            params["actor_iteration"] = cfg.get("actor_iteration")
+            target = int(args["iterations"])
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        pass
+    return {0: (params, target)}
 
 
 def settings(directory):
@@ -215,6 +265,7 @@ def settings(directory):
             }
             params["target_kl"] = config.get("ppo", {}).get("target_kl")
             params["adaptive_kl"] = train.get("adaptive_kl", False)
+            params["spatial_ttl_s"] = config.get("spatial_ttl_s")
             toy = config.get("toy", {})
             scene = toy.get("scene", {}).get("name")
             params["_toy_scene"] = scene
@@ -230,8 +281,10 @@ def settings(directory):
 def enrich(row, params):
     """Derive rates only where the matching numerator and denominator exist."""
     for k, v in params.items():
-        if k in COLUMNS and isinstance(v, (int, float)):
+        if k in COLUMNS and isinstance(v, (int, float)) and math.isfinite(v):
             row.setdefault(k, v)
+    if params.get("odo_only") and row.get("num_envs", 0) > 0 and row.get("steps", 0) > 0:
+        row.setdefault("samples", row["num_envs"] * row["steps"])
     for metric, count in (
         ("rear_selected_coverage", "rear_selected_tracked"),
         ("rear_selected_hit_rate_2cm", "rear_selected_hits_2cm"),
@@ -289,7 +342,7 @@ class Log:
         self.stamp = st.st_mtime_ns
         if st.st_size == self.offset:
             return
-        configs = settings(self.path.parent)
+        configs = log_settings(self.path)
         starts = sorted(configs)
         with self.path.open("rb") as stream:
             stream.seek(self.offset)
@@ -314,6 +367,8 @@ class Log:
                 j = bisect_left(starts, it)
                 params, self.target = configs[starts[j - 1]] if j else ({}, None)
                 enrich(row, params)
+                if raw.get("scene") in FIXED_SCENES:
+                    row["curriculum_fixed"] = 1
                 course = course_fields(raw, params)
                 stage = course.pop("stage", None)
                 row.update(course)
@@ -330,12 +385,18 @@ class Log:
                 # The controller changes LR per rollout. These are not restarts.
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
-                    run_start, stage,
+                    run_start, stage, row.get("level") if row.get("curriculum_fixed") else None,
                     *(None if adaptive and k == "lr" else row.get(k) for k in CONFIG_KEYS),
                 )
                 self.stages.append(stage)
                 if not self.segments or self.segments[-1][1] != signature:
                     self.segments.append((len(self.iters), signature))
+                else:
+                    # PPO can buffer several short chunks before an odometer
+                    # update. Carry only snapshots, never the validation errors.
+                    for k in ("odo_gain", "odo_updates"):
+                        if k not in row and math.isfinite(self.columns[k][-1]):
+                            row[k] = self.columns[k][-1]
                 for k, column in self.columns.items():
                     column.append(row.get(k, MISSING))
 
@@ -376,6 +437,14 @@ class Log:
                     else:
                         result[key] = sum(good) / len(good)
         if keys & DERIVED:
+            if self.path.name == ODOM_LOG:
+                spans = [
+                    (c["samples"][i], c["seconds"][i]) for i in range(start, end)
+                    if c["samples"][i] > 0 and c["seconds"][i] > 0
+                ]
+                if spans:
+                    result["samples_per_s"] = sum(n for n, _ in spans) / sum(dt for _, dt in spans)
+                return result
             elapsed = collect = samples = used_time = accepted = covered = available = 0
             cycles = 0
             for i in range(start, end):
@@ -484,17 +553,24 @@ class Dashboard:
         self.lock = Lock()
 
     def index(self):
-        entries = {Path(d).resolve(): (gpu, label) for gpu, label, d in self.args.run}
+        entries = {}
+        for gpu, label, d in self.args.run:
+            directory = Path(d).resolve()
+            ppo, odo = directory / PPO_LOG, directory / ODOM_LOG
+            if ppo.is_file() or not odo.is_file():
+                entries[ppo] = (gpu, label)
+            if odo.is_file():
+                entries[odo] = (gpu, label + " · GRU" if ppo.is_file() else label)
         for root in self.args.root:
-            for file in sorted(root.rglob("metrics.jsonl")):
+            for file in sorted(root.rglob("*.jsonl")):
+                if file.name not in (PPO_LOG, ODOM_LOG):
+                    continue
                 d = file.parent.resolve()
                 if d.is_relative_to(root.resolve()) and not file.is_symlink():
-                    entries.setdefault(
-                        d, (None, str(file.parent.relative_to(root.parent)))
-                    )
+                    label = str(file.parent.relative_to(root.parent))
+                    entries.setdefault(d / file.name, (None, label + " · GRU" if file.name == ODOM_LOG else label))
         runs = []
-        for directory, (gpu, name) in entries.items():
-            path = directory / "metrics.jsonl"
+        for path, (gpu, name) in entries.items():
             if path.is_symlink():
                 continue
             idx = self.paths.setdefault(path, str(len(self.paths)))
@@ -505,6 +581,7 @@ class Dashboard:
             runs.append(
                 {
                     **(latest_course(path) if age is not None else {}),
+                    **({"odo_only": 1, "curriculum_fixed": 1} if path.name == ODOM_LOG else {}),
                     "id": idx,
                     "name": name,
                     "gpu": gpu,

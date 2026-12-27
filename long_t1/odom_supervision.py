@@ -4,8 +4,10 @@ import math
 
 import torch
 
-from .gru_odom import HORIZONS, odom_loss
+from .gru_odom import HORIZONS, _poses, _relative, odom_loss
 from .odom_runtime import SCHEMA, rotate_xy
+
+LONG_HORIZONS = (200, 300, 400)  # 4, 6 and 8 seconds at 50 Hz, validation only.
 
 
 def local_increment(before, after):
@@ -45,6 +47,42 @@ class OdomSupervisor:
                 group["lr"] = self.lr
         self.samples = []
         self.start = None
+        self._history = None
+
+    @torch.no_grad()
+    def _long_drift(self, base, pred, target, reset):
+        """Score windows ending in this chunk using the pre-update estimates of each chunk."""
+        steps = len(reset)
+        increments = torch.cat((base, pred, target), dim=1).float()
+        if self._history is not None:
+            old, starts = self._history
+            increments = torch.cat((old, increments))
+            reset = torch.cat((starts, reset))
+        # Copy only the holdout tail. Do not retain a rollout or its autograd graph.
+        tail = 1 - max(LONG_HORIZONS)
+        self._history = increments[tail:].clone(), reset[tail:].clone()
+        poses = _poses(increments)
+        episode = reset.int().cumsum(0)
+        values = {}
+        for h in LONG_HORIZONS:
+            # Reset at the first increment is allowed. Count each end time only once.
+            valid = (episode[h - 1 :] == episode[: max(0, len(reset) - h + 1)])[-steps:]
+            count = valid.sum()
+            values[f"odo_n_{h}"] = count
+            xy, yaw = _relative(poses, h)
+            translations = xy[-steps:].chunk(3, 1)
+            headings = yaw[-steps:].chunk(3, 1)
+            for i, name in enumerate(("base", "gru")):
+                distance = (translations[i] - translations[2]).norm(dim=-1)
+                angle = headings[i] - headings[2]
+                angle = torch.atan2(angle.sin(), angle.cos()).abs()
+                values[f"odo_{name}_xy_{h}_m"] = (
+                    distance * valid
+                ).sum() / count.clamp_min(1)
+                values[f"odo_{name}_yaw_{h}_rad"] = (
+                    angle * valid
+                ).sum() / count.clamp_min(1)
+        return values
 
     def metadata(self, joint=False):
         return {"schema": SCHEMA, "gain": self.runtime.gain, "joint": joint}
@@ -93,6 +131,7 @@ class OdomSupervisor:
             reference = target[:, k:], reset[:, k:]
             _, raw = odom_loss(base[:, k:], *reference)
             _, gru = odom_loss(pred[:, k:], *reference)
+            drift = self._long_drift(base[:, k:], pred[:, k:], *reference)
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(
@@ -102,7 +141,7 @@ class OdomSupervisor:
             raise FloatingPointError("Nonfinite odometry loss")
         self.optimizer.step()
         self.updates += 1
-        values = {"odo_loss": loss.detach(), "odo_grad": norm}
+        values = {"odo_loss": loss.detach(), "odo_grad": norm, **drift}
         for h in HORIZONS:
             values[f"odo_n_{h}"] = raw[f"n_{h}"]
             for name, group in (("base", raw), ("gru", gru)):
@@ -111,7 +150,7 @@ class OdomSupervisor:
         result = dict(
             zip(values, torch.stack(list(values.values())).tolist(), strict=True)
         )
-        for h in HORIZONS:
+        for h in HORIZONS + LONG_HORIZONS:
             if not result[f"odo_n_{h}"]:
                 for name in ("base", "gru"):
                     for key in (f"xy_{h}_m", f"yaw_{h}_rad"):

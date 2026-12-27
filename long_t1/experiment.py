@@ -5,7 +5,7 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-EXPERIMENT_ID = "T1-20261227-11"
+EXPERIMENT_ID = "T1-20261227-12"
 
 
 def _revision(root):
@@ -64,6 +64,9 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "effective_seed": train["seed"] + start,
         "scene": toy.get("scene", {}).get("name", "curriculum"),
         "staged": staged,
+        "course_profile": schedule.get("profile", "default"),
+        "random_shapes": toy.get("scene", {}).get("random_shapes", False),
+        "course_limits": _select(schedule, "brake_limit full_limit brake_settle_rate full_settle_rate"),
         "stage": getattr(curriculum, "stage_name", stage),
         "level": getattr(curriculum, "level", schedule.get("start_level", 0) if stage == "toys" else None),
         "toy_count": getattr(curriculum, "toy_count", None),

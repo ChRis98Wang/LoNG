@@ -52,6 +52,10 @@ class OdomRuntime:
 
 def attach_odom(odom, checkpoint, *, gain=None, create=False):
     """Load independently from the policy. Legacy snapshots stay analytic."""
+    if checkpoint is None:
+        if not create or gain not in (None, 0.0):
+            raise ValueError("An untrained GRU must start at gain zero")
+        checkpoint = {"config": {}}
     meta = checkpoint["config"].get("gru_odom")
     saved = checkpoint.get("gru_odom")
     if (meta is None) != (saved is None):

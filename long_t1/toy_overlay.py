@@ -12,16 +12,30 @@ WHITE, MUTED, CYAN = "#e9f6ff", "#99b8cb", "#53ead0"
 TOY, HIT, GOAL, LOCK = "#fb9d62", "#ff355c", "#ffd568", "#8fc8ff"
 
 
-def render_course(boxes, goal, pose, feet, *, touching=(), locks=None, size=(800, 190)):
+def render_course(
+    boxes,
+    goal,
+    pose,
+    feet,
+    *,
+    touching=(),
+    locks=None,
+    size=(800, 190),
+    parts_per_toy=1,
+):
     """Draw a course and a magnified foot view with identical axis orientation.
 
     All coordinates are in the same lane frame (metres, radians). Toy IDs in
-    touching are zero-based after removing padding. Display labels start at 1.
+    touching are zero-based after removing padding and grouping neighbouring
+    parts into logical toys. Display labels start at 1.
     Unknown foot points and locks are omitted, never replaced by the origin.
     """
     boxes = np.asarray(boxes, dtype=float).reshape(-1, 5)
     boxes = boxes[np.isfinite(boxes).all(1) & (boxes[:, 2:] > 0).all(1)]
-    hits = set(touching).intersection(range(len(boxes)))
+    if parts_per_toy not in (1, 2) or len(boxes) % parts_per_toy:
+        raise ValueError("Expected complete toy footprints")
+    toys = boxes.reshape(-1, parts_per_toy, 5)
+    hits = set(touching).intersection(range(len(toys)))
     goal = np.asarray(goal, dtype=float).ravel()
     pose = np.asarray(pose, dtype=float).ravel()
     points = (
@@ -51,7 +65,7 @@ def render_course(boxes, goal, pose, feet, *, touching=(), locks=None, size=(800
         )
 
     label(10, 15, "SIM TRUTH", CYAN, 13, bold=True)
-    label(111, 15, f"TOYS  {len(boxes)}", TOY, 13, bold=True)
+    label(111, 15, f"TOYS  {len(toys)}", TOY, 13, bold=True)
     label(206, 15, f"TOUCH  {len(hits)}", HIT if hits else MUTED, 13, bold=True)
     label(w - 10, 15, "+X right   /   +Y up", MUTED, 12, "rm")
     # Keep a fixed frame for the default T1 lane. Expand only for custom layouts.
@@ -120,19 +134,36 @@ def render_course(boxes, goal, pose, feet, *, touching=(), locks=None, size=(800
             d.ellipse((gx - 2, gy - 2, gx + 2, gy + 2), fill=GOAL)
             if not zoom:
                 label(gx, gy, "GOAL", GOAL, 11, "mm", True)
-        for i, (x, y, hx, hy, _) in enumerate(boxes):
-            a, b = pixel(x - hx, y + hy)
-            u, v = pixel(x + hx, y - hy)
-            if u < 0 or a >= width or v < 0 or b >= height:
-                continue
+        for i, parts in enumerate(toys):
             contact = i in hits
-            d.rectangle((a, b, u, v), HIT if contact else TOY)
-            if contact:
-                d.rectangle((a - 2, b - 2, u + 2, v + 2), outline=WHITE, width=2)
-            if not zoom and (len(boxes) <= 12 or contact):
+            visible = []
+            for x, y, hx, hy, _ in parts:
+                a, b = pixel(x - hx, y + hy)
+                u, v = pixel(x + hx, y - hy)
+                if u < 0 or a >= width or v < 0 or b >= height:
+                    continue
+                d.rectangle((a, b, u, v), HIT if contact else TOY)
+                if contact:
+                    d.rectangle((a - 2, b - 2, u + 2, v + 2), outline=WHITE, width=2)
+                visible.append((a, b, u, v))
+            if not visible:
+                continue
+            if not zoom and (len(toys) <= 12 or contact):
+                a, b, u, _ = min(visible, key=lambda rect: rect[1])
                 label((a + u) // 2, b - 8, str(i + 1), WHITE, 11, "mm", True)
-            elif zoom and u - a >= 9 * len(str(i + 1)) and v - b >= 13:
-                label((a + u) // 2, (b + v) // 2, str(i + 1), WHITE, 11, "mm", True)
+            elif zoom:
+                for a, b, u, v in visible:
+                    if u - a >= 9 * len(str(i + 1)) and v - b >= 13:
+                        label(
+                            (a + u) // 2,
+                            (b + v) // 2,
+                            str(i + 1),
+                            WHITE,
+                            11,
+                            "mm",
+                            True,
+                        )
+                        break
         if valid_pose:
             x, y, theta = pose[:3]
             c, s = math.cos(theta), math.sin(theta)

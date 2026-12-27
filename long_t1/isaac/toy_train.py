@@ -156,10 +156,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--odom-gain", type=float, help="Override fitted residual gain [0,1].")
     parser.add_argument("--spatial-ttl-s", type=float,
                         help="Spatial terrain memory lifetime on a new run or transfer. Default 6 s.")
+    parser.add_argument("--fresh-course", action="store_true",
+                        help="Train from scratch in an empty directory with bounded parking stages.")
     parser.add_argument("--toy-transfer", action="store_true",
                         help="Start L0 from an empty-stage checkpoint in a new output directory.")
     parser.add_argument("--rear-clean-min", type=float,
-                        help="With --toy-transfer, require zero toy collisions and this rear clean 2 cm fraction for the qualified promotion counter.")
+                        help="With --fresh-course or --toy-transfer, require zero toy collisions and this rear clean 2 cm fraction for the qualified promotion counter.")
     parser.add_argument("--scene", type=str)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
@@ -177,8 +179,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
 
-    if args.rear_clean_min is not None and not args.toy_transfer:
-        parser.error("Use --rear-clean-min only on the initial --toy-transfer command")
+    if args.fresh_course:
+        if args.resume or args.toy_transfer or args.scene or args.start_stage or not args.out:
+            parser.error("--fresh-course requires --out and starts at walk without a checkpoint or scene override")
+        if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+            parser.error("--fresh-course requires a new or empty output directory")
+        if args.odom_gain not in (None, 0.0) or (args.odom_gain is not None and not args.train_odom):
+            parser.error("A fresh GRU starts in shadow mode with --train-odom and gain 0")
+    if args.rear_clean_min is not None and not (args.toy_transfer or args.fresh_course):
+        parser.error("Use --rear-clean-min with --fresh-course or --toy-transfer")
     if args.toy_transfer:
         if not args.resume or not args.out or args.out.resolve()==args.resume.resolve().parent:
             parser.error("--toy-transfer requires --resume and a separate --out")
@@ -212,7 +221,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         raw_settings = load_settings(args.config)
         cfg = build_long_cfg_from_toy_yaml(raw_settings)
-    if args.train_odom is not None or args.odom_gain is not None:
+    if not args.fresh_course and (args.train_odom is not None or args.odom_gain is not None):
         if not ckpt or not ckpt.get("gru_odom") or "gru_odom" not in cfg:
             parser.error("Load a fitted train_odom checkpoint first.")
         if args.train_odom is not None:
@@ -223,6 +232,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             cfg["gru_odom"]["gain"] = args.odom_gain
     configure_placement(cfg, args.foothold_method, ckpt is not None)
     configure_control(cfg, args.foothold_control, ckpt is not None)
+    if args.fresh_course:
+        from .course_progress import fresh_course
+        from ..odom_runtime import SCHEMA as ODOM_SCHEMA
+        fresh_course(cfg, args.rear_clean_min)
+        if args.train_odom:
+            cfg["gru_odom"] = {"schema": ODOM_SCHEMA, "joint": True, "gain": 0.0}
     if args.spatial_ttl_s is not None:
         from .course_progress import set_memory_ttl
         if args.resume and not args.toy_transfer:
@@ -267,11 +282,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         if "toy" in cfg:
             cfg["toy"]["scene"]["layout_seed"] = args.layout_seed
     if args.smoke:
+        if args.fresh_course:
+            # Exercise random physical lanes and geometry labels, never use this output for training.
+            cfg["toy"]["curriculum"]["start_stage"] = "toys"
+            cfg["fresh_smoke"] = True
         train["num_envs"] = min(int(train.get("num_envs", 16)), 16)
-        train["steps"] = min(int(train.get("steps", 16)), 16)
+        train["steps"] = 64 if args.fresh_course else min(int(train.get("steps", 16)), 16)
         train["iterations"] = min(int(train.get("iterations", 3)), 3)
         train["minibatches"] = min(int(train.get("minibatches", 2)), 2)
 
+    if args.fresh_course and args.train_odom and train["num_envs"] < 2:
+        parser.error("GRU supervision needs at least one training and one held-out environment")
     start = int(ckpt["iteration"]) if ckpt is not None else 0
     device = str(train["device"])
     seed = int(train["seed"]) + start

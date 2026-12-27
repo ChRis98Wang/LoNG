@@ -18,10 +18,17 @@ from .toy_overlay import render_course
 
 
 class ContactAudit:
-    def __init__(self, m, boxes, goal, device):
+    def __init__(self, m, boxes, goal, device, *, parts_per_toy=1):
         self.boxes = boxes
         self.goal = goal
-        self.toy = {m.geom(f"toy_{i}").id: i for i in range(len(boxes))}
+        if parts_per_toy not in (1, 2) or len(boxes) % parts_per_toy:
+            raise ValueError("Expected complete toy footprints")
+        self.parts_per_toy = parts_per_toy
+        self.toy_count = len(boxes) // parts_per_toy
+        # The solver and ToF retain all parts. Both parts report one toy ID.
+        self.toy = {
+            m.geom(f"toy_{i}").id: i // parts_per_toy for i in range(len(boxes))
+        }
         self.foot = {m.geom(f"foot_{leg}").id: i for i, leg in enumerate(LEGS)}
         self.sites = [m.site(f"sole_{leg}").id for leg in LEGS]
         self.floor = m.geom("floor").id
@@ -95,7 +102,7 @@ class ContactAudit:
         t = self.tracker
         choice = self.trace.choice
         result = {
-            "toy_count": len(self.boxes),
+            "toy_count": self.toy_count,
             "toy_events_mj": self.events,
             "peak_toy_normal_n": round(self.peak, 2),
             "contacted_toy_ids": sorted(i + 1 for i in self.all_hits),
@@ -136,6 +143,7 @@ class ContactAudit:
             pose,
             d.site_xpos[self.sites],
             touching=self.touched,
+            parts_per_toy=self.parts_per_toy,
             locks=targets,
             size=size,
         )

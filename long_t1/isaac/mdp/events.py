@@ -14,10 +14,6 @@ def reset_robot(env, env_ids):
     else:
         level = state.scenes.index(state.scene_name)
     state.levels[ids] = level
-    state.origin[ids] = env.scene.env_origins[ids] + state.offsets[level]
-    state.boxes = state._courses[state.levels]
-    if state.scene_name == "flat":
-        state.boxes = state.boxes[:, :0]
 
     data = robot.data
     if not state.auto_reset and len(ids) == env.num_envs:
@@ -29,6 +25,16 @@ def reset_robot(env, env_ids):
         state.rng.manual_seed(seed)
         state.camera.rng.manual_seed(seed + 1)
 
+    if getattr(state, "layouts", None) is not None:
+        if not state.auto_reset and len(ids) == env.num_envs:
+            state.layouts.variants.fill_(-1)
+        state.layouts.place(ids, level, state.rng, state.origin, env.scene.env_origins,
+                            state.offsets, state.boxes, state._courses)
+    else:
+        state.origin[ids] = env.scene.env_origins[ids] + state.offsets[level]
+        state.boxes = state._courses[state.levels]
+        if state.scene_name == "flat":
+            state.boxes = state.boxes[:, :0]
     q = data.default_joint_pos.torch[ids].clone()
     v = data.default_joint_vel.torch[ids].clone()
     if state.experimental:

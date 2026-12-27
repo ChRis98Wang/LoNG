@@ -36,6 +36,9 @@ def episode_records(state, ids):
     threshold = getattr(state, "rear_clean_min", None)
     if threshold is not None:
         fields += (state.placement.rear[ids, 0], state.placement.rear[ids, -1])
+    layouts = getattr(state, "layouts", None)
+    if layouts is not None:
+        fields += (layouts.variants[ids], layouts.shift[ids, 0], layouts.shift[ids, 1])
     summary = torch.stack(
         (
             ids,
@@ -70,6 +73,11 @@ def episode_records(state, ids):
                 "warmup": state.warmup,
             }
         )
+        if layouts is not None:
+            variant, dx, dy = toy[-3:]
+            toy = toy[:-3]
+            if variant >= 0:
+                rows[-1].update(layout_variant=int(variant), layout_dx_m=dx, layout_dy_m=dy)
         settled, clean = False, False
         if toy:
             events, force, reached, clean, settled, drift, *counts = toy
@@ -77,7 +85,8 @@ def episode_records(state, ids):
                 from ..course_progress import precision_pass
                 moving, hits = counts[-2:]
                 counts = counts[:-2]
-                rows[-1]["precision_qualified"] = precision_pass(ok and clean, moving, hits, threshold)
+                if scene_stage(name) == "toys":
+                    rows[-1]["precision_qualified"] = precision_pass(ok and clean, moving, hits, threshold)
             if counts:
                 rows[-1].update(zip(TRACK_KEYS, counts, strict=True))
             rows[-1]["odom_error_m"] = drift
@@ -101,7 +110,7 @@ def episode_records(state, ids):
             if scene_stage(name) == "walk":
                 state.curriculum.record(bool(rows[-1]["reached"] and not bad), not bad)
             else:
-                qualified = rows[-1].get("precision_qualified", clean) if scene_stage(name)=="toys" else clean
+                qualified = rows[-1].get("precision_qualified", clean)
                 state.record(name, bool(ok), bool(settled), bool(qualified))
     if getattr(state, "toy_audit", None) is not None:
         for row, detail in zip(rows, state.toy_audit.records(state, ids), strict=True):

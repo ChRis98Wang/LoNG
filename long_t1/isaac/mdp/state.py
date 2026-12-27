@@ -75,6 +75,7 @@ class T1State:
         self.placement = None
         self.placement_trace = None
         self.hazard_target = self.risk and settings["ppo"].get("risk_field", 0.25) > 0
+        self.layouts = None
         offsets, boxes = self.courses(settings)
         if "placement" in settings or self.pff:
             import os
@@ -163,6 +164,7 @@ class T1State:
         if self.hold_ticks < 1:
             raise ValueError("hold_s must be at least one policy step")
         self.levels, self.hold, self.limit = torch.zeros(3, n, dtype=torch.long, device=device)
+        self.geometry_rows = self.levels if self.layouts is None else self.layouts.rows
         self.arrived, self.captured = torch.zeros(2, n, dtype=torch.bool, device=device)
         self._actions = torch.zeros(n, 12, device=device)
         self.prev = torch.zeros_like(self._actions)
@@ -177,7 +179,7 @@ class T1State:
         # The observation manager probes all terms for their shapes before
         # the first reset. Never take an exposure during this dry run.
         self.limit.fill_(1)
-        self.boxes = self._courses[self.levels]
+        self.boxes = self._courses[self.geometry_rows]
         self._obs = self._observe(advance=False)
 
     def _read_tof(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -329,6 +331,11 @@ class T1State:
                     torch.stack(self.camera.memory.query(body, self.camera._now, candidates), -1)
                     if advance else torch.zeros_like(candidates)
                 )
+            # Bootstrap does not require targets from an unsupervised selector.
+            self.placement.precision = self.rear_clean_min is not None and not empty_stage
+            label_pos, label_feet = pos, feet
+            if self.layouts is not None and not empty_stage:
+                label_pos, label_feet = self.layouts.label_inputs(pos, feet)
             if empty_stage:
                 # Analytic empty-plane labels skip the landing, swing and
                 # support-path gathers. No sync/readback on the control path.
@@ -342,11 +349,11 @@ class T1State:
                     extra["placement_labels"] = labels
             elif self.pff:
                 labels, extra["pff_labels"] = self.labeler.both(
-                    self.levels, pos, yaw, feet, candidates, noisy[:, :2]
+                    self.geometry_rows, label_pos, yaw, label_feet, candidates, noisy[:, :2]
                 )
-                extra["pff_valid"] = self.has_toys[self.levels, None].float()
+                extra["pff_valid"] = self.has_toys[self.geometry_rows, None].float()
             else:
-                labels = self.labeler(self.levels, pos, yaw, feet, candidates)
+                labels = self.labeler(self.geometry_rows, label_pos, yaw, label_feet, candidates)
                 extra["placement_labels"] = labels
             # On an empty plane every offset is safe. The unique minimum
             # displacement is the centre. Retain the same reward and traces.
@@ -377,7 +384,9 @@ class T1State:
         )
 
     def lookup(self, xy):
-        return self.index.height(self.levels, xy)
+        if self.layouts is not None:
+            xy = self.layouts.query_xy(xy)
+        return self.index.height(self.geometry_rows, xy)
 
     def transition(self):
         """Advance contact phase, camera and goal dwell once per policy tick."""

@@ -4,6 +4,7 @@ import math
 
 import torch
 
+from ..layout_bank import EpisodeLayouts, physical_courses
 from ..task import DT
 from ..toy_world import (
     ALL_TOY_SCENES,
@@ -12,10 +13,9 @@ from ..toy_world import (
     TOY_SCENES,
     course_key,
     scene_stage,
-    toy_courses,
 )
 from .state import T1State
-from .toy_curriculums import StagedToyCurriculum, ToyCurriculum
+from .toy_curriculums import FreshToyCurriculum, StagedToyCurriculum, ToyCurriculum
 from .toy_dr import tier_for_toy_count
 
 
@@ -40,7 +40,11 @@ class T1ToyState(T1State):
             "demote_threshold": c["demote_rate_threshold"],
         }
         if staged or empty:
-            self.curriculum = StagedToyCurriculum(
+            cls = StagedToyCurriculum
+            if c.get("profile") == "fresh12" and not fixed:
+                cls = FreshToyCurriculum
+                params.update(brake_limit=c["brake_limit"], full_limit=c["full_limit"])
+            self.curriculum = cls(
                 **params,
                 start_stage=scene_stage(self.scene_name) if fixed else c.get("start_stage", "walk"),
                 stage_window_episodes=int(c.get("stage_window_episodes", 512)),
@@ -58,7 +62,13 @@ class T1ToyState(T1State):
             ],
             device=self.device,
         )
-        y, boxes, count = toy_courses(course_key(self.scene_name, staged), cfg.layout_seed)
+        key = course_key(self.scene_name, staged)
+        scene = settings["toy"].get("scene", {})
+        randomized = scene.get("random_shapes", False)
+        variant = scene.get("layout_variant", -1)
+        if randomized:
+            self.layouts = EpisodeLayouts(self.num_envs, self.device, key, variant)
+        y, boxes, count = physical_courses(key, cfg.layout_seed, random_shapes=randomized, variant=variant)
         offsets = torch.zeros(count, 3)
         offsets[:, 1] = torch.from_numpy(y)
         return offsets, torch.from_numpy(boxes)

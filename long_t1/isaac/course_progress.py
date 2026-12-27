@@ -16,11 +16,49 @@ def set_memory_ttl(cfg, seconds):
     cfg["spatial_ttl_s"] = seconds
 
 
+def fresh_course(cfg, rear_clean_min=None):
+    """Select the fresh training schedule without consuming any checkpoint."""
+    toy = cfg["toy"]
+    schedule = toy["curriculum"]
+    if not schedule.get("staged") or toy["scene"]["name"] != "curriculum":
+        raise ValueError("Expected the staged toy curriculum")
+    if "gru_odom" in cfg or "toy_transfer" in cfg or "rear_clean_min" in schedule:
+        raise ValueError("Fresh training requires a clean configuration")
+    if rear_clean_min is not None:
+        if not math.isfinite(rear_clean_min) or not 0 < rear_clean_min <= 1:
+            raise ValueError("Expected --rear-clean-min in (0,1]")
+        if (
+            cfg.get("foothold_control") not in ("locked", "spatial")
+            or "placement" not in cfg
+        ):
+            raise ValueError("Rear precision requires locked or spatial control")
+        schedule["rear_clean_min"] = rear_clean_min
+    toy["scene"].update(random_shapes=True, layout_variant=-1)
+    schedule.update(
+        profile="fresh12",
+        start_stage="walk",
+        start_level=0,
+        stage_window_episodes=512,
+        consecutive_windows_promote=2,
+        walk_reach_rate=0.75,
+        walk_max_failure_rate=0.10,
+        brake_settle_rate=0.40,
+        full_settle_rate=0.50,
+        brake_limit=16384,
+        full_limit=32768,
+        strict_zero_collision=True,
+    )
+    # Strict eligibility without increasing terminal reward tenfold on empty ground.
+    toy["reward"]["zero_collision_bonus"] = toy["reward"]["light_touch_bonus"]
+
+
 def transfer_to_toys(checkpoint, rear_clean_min=None):
     """Keep actor, GRU, optimizer moments and iteration, start new promotion windows."""
     cfg = checkpoint["config"]
     schedule = cfg["toy"]["curriculum"]
     current = checkpoint["curriculum"]
+    if schedule.get("profile") == "fresh12":
+        raise ValueError("Fresh runs cannot be used for --toy-transfer")
     if not schedule.get("staged") or "stage_window_episodes" not in current:
         raise ValueError("Expected a staged toy checkpoint")
     if (
@@ -84,6 +122,13 @@ def precision_pass(qualified, moving, clean_hits, threshold):
 def progress(c, fixed):
     if fixed:
         return {"curriculum_fixed": 1}
+    stage_counts = {}
+    if hasattr(c, "stage_episodes"):
+        stage_counts = {
+            "curriculum_stage_episodes": c.stage_episodes,
+            "curriculum_stage_limit": c.stage_limit,
+            "curriculum_forced_total": c.forced_total,
+        }
     total = c._window_total
     if c.stage_name == "toys":
         from .mdp.toy_dr import tier_for_toy_count
@@ -103,6 +148,7 @@ def progress(c, fixed):
                 c.brake_settle_rate if c.stage_name == "brake" else c.full_settle_rate
             )
     return {
+        **stage_counts,
         "curriculum_fixed": 0,
         "curriculum_window_total": total,
         "curriculum_window_size": size,

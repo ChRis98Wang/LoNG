@@ -13,7 +13,8 @@ from isaaclab.utils import configclass
 from pxr import Usd, UsdGeom
 
 from .camera import _MESH_PATH
-from .toy_world import MAX_TOY_BOXES, ToyFieldSpec, toy_courses
+from .layout_bank import physical_courses
+from .toy_world import MAX_TOY_BOXES, ToyFieldSpec
 
 
 @configclass
@@ -21,6 +22,8 @@ class ToyRayMeshCfg(sim_utils.SpawnerCfg):
     scene_name: str = MISSING
     layout_seed: int = MISSING
     max_boxes: int = MAX_TOY_BOXES
+    random_shapes: bool = False
+    variant: int = -1
 
 
 def spawn_toy_ray_mesh(
@@ -31,7 +34,7 @@ def spawn_toy_ray_mesh(
 ) -> Usd.Prim:
     """Merge floor + all active toy AABBs across cloned env origins into /World/ToFMesh."""
     spec = ToyFieldSpec()
-    offsets, boxes, count = toy_courses(cfg.scene_name, cfg.layout_seed, spec=spec, max_boxes=cfg.max_boxes)
+    offsets, boxes, count = physical_courses(cfg.scene_name, cfg.layout_seed, random_shapes=cfg.random_shapes, variant=cfg.variant)
 
     sim = sim_utils.SimulationContext.instance()
     plan = sim.get_clone_plan()
@@ -67,7 +70,7 @@ def spawn_toy_ray_mesh(
     return mesh.GetPrim()
 
 
-def toy_ray_mesh_cfg(scene_name: str, layout_seed: int, max_boxes: int = MAX_TOY_BOXES) -> AssetBaseCfg:
+def toy_ray_mesh_cfg(scene_name: str, layout_seed: int, max_boxes: int = MAX_TOY_BOXES, *, random_shapes=False, variant=-1) -> AssetBaseCfg:
     return AssetBaseCfg(
         prim_path=_MESH_PATH,
         cloning_contexts=(),
@@ -77,5 +80,7 @@ def toy_ray_mesh_cfg(scene_name: str, layout_seed: int, max_boxes: int = MAX_TOY
             scene_name=scene_name,
             layout_seed=layout_seed,
             max_boxes=max_boxes,
+            random_shapes=random_shapes,
+            variant=variant,
         ),
     )

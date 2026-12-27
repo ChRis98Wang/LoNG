@@ -46,6 +46,8 @@ def evaluate(
     dr_mode="full",
     odom_gain=None,
     spatial_ttl_s=None,
+    layout_variant=None,
+    random_shapes=None,
     **overrides,
 ):
     if episodes < 1 or scene not in SCENES + EVAL_SCENES:
@@ -66,6 +68,13 @@ def evaluate(
         if dr_mode not in ("full", "checkpoint", "clean"):
             raise ValueError("Choose full, checkpoint or clean DR")
         cfg["isaac"]["evaluation_dr"] = dr_mode
+        if layout_variant is not None:
+            if layout_variant < 0 or random_shapes is False:
+                raise ValueError("Pinned variants need random shapes and a nonnegative ID")
+            random_shapes = True
+        if random_shapes is not None:
+            cfg["toy"]["scene"]["random_shapes"] = random_shapes
+        cfg["toy"]["scene"]["layout_variant"] = -1 if layout_variant is None else layout_variant
         if scene not in EVAL_SCENES:
             raise ValueError("Use a toy scene such as toy_l0_4 or toy_l11_96")
         cfg["toy"]["scene"].update(name=scene, layout_seed=seed if layout_seed is None else layout_seed)
@@ -144,6 +153,8 @@ def evaluate(
     if "toy" in cfg:
         summary["toy_count"] = results[0].get("toy_count")
         summary["layout_seed"] = cfg["isaac"]["layout_seed"]
+        summary["random_shapes"] = cfg["toy"]["scene"].get("random_shapes", False)
+        summary["layout_variant"] = layout_variant
         if cfg.get("foothold_control") == "spatial":
             summary["spatial_ttl_s"] = cfg.get("spatial_ttl_s", 6.0)
         if "precision_qualified" in summary:
@@ -179,6 +190,8 @@ def main(argv=None):
     p.add_argument("--episodes", type=int, default=8)
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
+    p.add_argument("--random-shapes", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--layout-variant", type=int, help="Pin an unshifted random layout")
     p.add_argument("--spatial-ttl-s", type=float, help="Spatial memory lifetime override for this evaluation only")
     p.add_argument(
         "--dr-mode",

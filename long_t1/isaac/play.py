@@ -79,7 +79,22 @@ def parse(argv=None):
         type=float,
         help="Spatial memory lifetime override for this replay only",
     )
+    p.add_argument(
+        "--random-shapes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use compound toy layouts. Default follows the training configuration.",
+    )
+    p.add_argument(
+        "--layout-variant",
+        type=int,
+        help="Reproduce an unshifted random shape layout on either backend",
+    )
     a = p.parse_args(argv)
+    if a.layout_variant is not None:
+        if a.layout_variant < 0 or a.random_shapes is False:
+            p.error("--layout-variant needs random shapes and a nonnegative integer")
+        a.random_shapes = True
     if a.backend == "mujoco":
         if a.dr_mode not in (None, "clean"):
             p.error("MuJoCo only supports --dr-mode clean")
@@ -444,7 +459,14 @@ def main(argv=None):
             flush=True,
         )
     layout = a.seed if a.layout_seed is None else a.layout_seed
-    cfg["toy"]["scene"].update(name=a.scene, layout_seed=layout)
+    scene = cfg["toy"]["scene"]
+    if a.random_shapes is not None:
+        scene["random_shapes"] = a.random_shapes
+    scene.update(
+        name=a.scene,
+        layout_seed=layout,
+        layout_variant=-1 if a.layout_variant is None else a.layout_variant,
+    )
     cfg["isaac"].update(layout_seed=layout, warmup=False, evaluation_dr=a.dr_mode)
     cfg["train"].update(device=a.device, num_envs=1)
     setup(a.device, 1, a.seed)

@@ -142,6 +142,43 @@ class StagedToyCurriculum(ToyCurriculum):
         return self.level
 
 
+@dataclass
+class FreshToyCurriculum(StagedToyCurriculum):
+    """Keep the walking gate, bound empty parking practice, never skip a toy level."""
+
+    brake_limit: int = 16384
+    full_limit: int = 32768
+    stage_episodes: int = field(default=0, init=False)
+    forced_total: int = field(default=0, init=False)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if min(self.brake_limit, self.full_limit) < self.stage_window_episodes:
+            raise ValueError("Parking budgets must allow at least one full window")
+
+    @property
+    def stage_limit(self):
+        if self.stage_name == "brake":
+            return self.brake_limit
+        if self.stage_name == "full":
+            return self.full_limit
+        return 0
+
+    def record(self, reached: bool, light_touch_ok: bool) -> int:
+        before = self.level
+        self.stage_episodes += 1
+        super().record(reached, light_touch_ok)
+        # A normal promotion on the final episode always takes precedence.
+        if self.level == before and self.stage_limit and self.stage_episodes >= self.stage_limit:
+            self.level = before + 1 if self.stage_name == "brake" else 0
+            self._promote_streak = self._demote_streak = 0
+            self._window_total = self._window_reached = self._window_light_touch = 0
+            self.forced_total += 1
+        if self.level != before:
+            self.stage_episodes = 0
+        return self.level
+
+
 def toy_terrain_level(env, env_ids):
     from .curriculums import terrain_level
 
