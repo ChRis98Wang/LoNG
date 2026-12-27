@@ -46,7 +46,7 @@ def _pose_row(sample):
 class ContactAudit:
     """Keep a short pose ring, one first-hit latch and the current physics window."""
 
-    def __init__(self, state, *, pairs=None):
+    def __init__(self, state, *, pairs=None, require_pairs=False):
         self.names = tuple(state._contact_sensor.sensor_names)
         self.nonfeet = [i for i, name in enumerate(self.names) if name not in FEET]
         self.base = self.names.index("BASELINK")
@@ -60,7 +60,7 @@ class ContactAudit:
         self.first = torch.zeros(n, _FIRST, device=state.device)
         self.slot = 0
         self.pairs = pairs
-        if pairs is None and os.environ.get("LONG_CONTACT_PAIRS") == "1":
+        if pairs is None and (require_pairs or os.environ.get("LONG_CONTACT_PAIRS") == "1"):
             from .contact_pairs import build_pair_trace
 
             self.pairs = build_pair_trace(state)
@@ -133,6 +133,8 @@ class ContactAudit:
         )
         if self.partners is not None:
             forces = torch.cat((forces, self.partners[ids, ..., None]), -1)
+            if hasattr(self.pairs, "source_history"):
+                forces = torch.cat((forces, self.pairs.source_history()[ids, ..., None]), -1)
         return torch.cat(
             (
                 ids[:, None],
@@ -238,6 +240,20 @@ class ContactAudit:
                     raw[3:6],
                     pair,
                 )
+                if rule in ("base_residual", "hard_residual") and len(raw) > 10:
+                    source = int(raw[10])
+                    path = self.pairs.describe(source, env) if source >= 0 else None
+                    if path:
+                        event["robot_shape_path"] = path
+                    elif source == -2:
+                        event["multiple_robot_shapes"] = True
+                if rule == "hard_residual" and self.names[body].endswith("_KNEE_Link"):
+                    foot = self.names[body].replace("_KNEE_Link", "_FOOT_Link")
+                    if foot in self.names:
+                        # Same control tick, not necessarily the same toy or substep.
+                        foot_force = data[:, self.names.index(foot), 6]
+                        event["same_leg_foot_peak_n"] = float(foot_force.max())
+                        event["same_leg_foot_contact"] = bool(foot_force.max() > self.toy_n)
                 # The floor rule only tests the latest sample. Peak covers the
                 # same link and force channel in the entire terminal tick.
                 peak_h = len(values) - 1 - int(values[::-1].argmax())

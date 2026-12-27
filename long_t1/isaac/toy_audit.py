@@ -43,8 +43,13 @@ _PEAKS = ("net_peak_n", "floor_peak_n", "residual_peak_n", "audit_peak_x_m", "lo
 class ToyAudit:
     """Keep reduced statistics on device. Read only completed rows before reset."""
 
-    def __init__(self, n, device, state=None):
-        self.contacts = ContactAudit(state) if state is not None else None
+    def __init__(self, n, device, state=None, *, knee_ab=False):
+        self.contacts = ContactAudit(state, require_pairs=knee_ab) if state is not None else None
+        self.knee = None
+        if knee_ab:
+            from .knee_trial import KneeTrial
+
+            self.knee = KneeTrial(state, self.contacts)
 
         def zeros(*shape):
             return torch.zeros(n, *shape, device=device)
@@ -71,6 +76,8 @@ class ToyAudit:
             value[ids] = 0
         if self.contacts is not None:
             self.contacts.reset(ids)
+        if self.knee is not None:
+            self.knee.reset(ids)
         self.min_gap[ids] = torch.inf
         self.closest[ids, _SAMPLE.index("distance_m")] = torch.inf
 
@@ -81,6 +88,8 @@ class ToyAudit:
         ticks = s.episode_length_buf
         if self.contacts is not None:
             self.contacts.observe(ticks, net, floor, impact, load)
+        if self.knee is not None:
+            self.knee.observe(s, load)
         yaw_rate = s.angular[:, 2].abs()
         sample = torch.stack(
             (
@@ -181,6 +190,8 @@ class ToyAudit:
         packed = packed[ids]
         if self.contacts is not None:
             packed = torch.cat((packed, self.contacts.pack(ids)), 1)
+        if self.knee is not None:
+            self.knee.finish(s, ids)
         for values in packed.cpu().numpy():
             it = iter(values[:width].tolist())
             x, y, yaw, limit = (next(it) for _ in range(4))
@@ -215,4 +226,6 @@ class ToyAudit:
             if self.contacts is not None:
                 causes = row["failure_causes"]
                 row.update(self.contacts.details(values[width:], bool(causes), "nonfoot_contact" in causes))
+                if self.knee is not None:
+                    row.update(self.knee.rows[int(values[width])])
             yield row

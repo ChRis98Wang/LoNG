@@ -49,6 +49,8 @@ def evaluate(
     layout_variant=None,
     random_shapes=None,
     episode_report=None,
+    knee_ab=False,
+    expected_iteration=None,
     **overrides,
 ):
     if episodes < 1 or scene not in SCENES + EVAL_SCENES:
@@ -57,6 +59,10 @@ def evaluate(
         raise ValueError("expected a .json result file")
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
+    if expected_iteration is not None and data["iteration"] != expected_iteration:
+        raise ValueError(f"Expected iteration {expected_iteration}, loaded {data['iteration']} from {checkpoint}")
+    if knee_ab and (scene not in TOY_SCENES or not cfg.get("toy", {}).get("curriculum", {}).get("staged")):
+        raise ValueError("Knee A/B requires a staged toy checkpoint and a fixed toy level")
     upgrade_tof(cfg)
     from .course_progress import set_memory_ttl
     set_memory_ttl(cfg, spatial_ttl_s)
@@ -66,6 +72,7 @@ def evaluate(
         raise ValueError("Use --odom-gain in [0,1] with a fitted T1 toy checkpoint")
     cfg["train"].update(device=device, num_envs=episodes)
     if "toy" in cfg:
+        cfg["isaac"]["knee_ab"] = bool(knee_ab)
         if dr_mode not in ("full", "checkpoint", "clean"):
             raise ValueError("Choose full, checkpoint or clean DR")
         cfg["isaac"]["evaluation_dr"] = dr_mode
@@ -165,6 +172,10 @@ def evaluate(
             summary["rear_clean_min"] = cfg["toy"]["curriculum"]["rear_clean_min"]
     if "evaluation_odom_gain" in cfg["isaac"]:
         summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
+    if knee_ab:
+        if not all("knee_recovery" in row for row in results):
+            raise RuntimeError("Knee A/B was requested but did not run")
+        summary["knee_releases"] = sum(row["knee_recovery"] is not None for row in results)
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)

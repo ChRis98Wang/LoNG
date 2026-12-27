@@ -19,8 +19,17 @@ def _advance(history: wp.array2d(dtype=wp.int32)):
 
 
 @wp.func
+def _unique(row: int, shape: int, history: wp.array2d(dtype=wp.int32)):
+    # Multiple contact points on one shape remain unambiguous.
+    prev = wp.atomic_cas(history, 0, row, -1, shape)
+    if prev >= 0 and prev != shape:
+        wp.atomic_exch(history, 0, row, -2)
+
+
+@wp.func
 def _store(
     body: int,
+    source: int,
     partner: int,
     rows: wp.array(dtype=wp.int32),
     floors: wp.array(dtype=wp.int32),
@@ -29,11 +38,9 @@ def _store(
     if body >= 0:
         row = rows[body]
         if row >= 0 and partner != floors[row]:
-            # Multiple points on one shape still identify a unique partner.
-            # Two different shapes are ambiguous, regardless of thread order.
-            prev = wp.atomic_cas(history, 0, row, -1, partner)
-            if prev >= 0 and prev != partner:
-                wp.atomic_exch(history, 0, row, -2)
+            _unique(row, partner, history)
+            # A rear knee link includes both a shank and an axle housing.
+            _unique(row + floors.shape[0], source, history)
 
 
 @wp.kernel(enable_backward=False)
@@ -57,8 +64,8 @@ def _partners(
     # Ignore inactive manifold points and purely tangential contributions.
     if wp.dot(wp.spatial_top(force[i]), normal[i]) == 0.0:
         return
-    _store(bodies[a], b, rows, floors, history)
-    _store(bodies[b], a, rows, floors, history)
+    _store(bodies[a], a, b, rows, floors, history)
+    _store(bodies[b], b, a, rows, floors, history)
 
 
 class _PairTrace:
@@ -94,8 +101,8 @@ class _PairTrace:
         device = backend.device
         rows = np.full(model.body_count, -1, dtype=np.int32)
         rows[indices] = np.arange(n * m, dtype=np.int32)
-        storage = wp.full((h, n * m), -1, dtype=wp.int32, device=device)
-        self._ids = wp.to_torch(storage).view(h, n, m).transpose(0, 1)
+        storage = wp.full((h, 2 * n * m), -1, dtype=wp.int32, device=device)
+        self._ids, self._sources = wp.to_torch(storage).view(h, 2, n, m).transpose(0, 2).unbind(1)
         inputs = [
             contacts.rigid_contact_count,
             contacts.rigid_contact_shape0,
@@ -111,7 +118,7 @@ class _PairTrace:
 
         def sample():
             # Fixed launch sizes, no host reads or clock increments inside CUDA capture.
-            wp.launch(_advance, dim=n * m, inputs=[storage], device=device)
+            wp.launch(_advance, dim=2 * n * m, inputs=[storage], device=device)
             wp.launch(_partners, dim=capacity, inputs=inputs, device=device)
 
         self._manager = manager
@@ -125,6 +132,20 @@ class _PairTrace:
         All slots are overwritten each full control tick, including after a reset.
         """
         return self._ids
+
+    def toy_owners(self):
+        """Index by Newton shape ID. Never admit contacts belonging to another clone."""
+        import re
+
+        import torch
+
+        toy = re.compile(r"^/World/envs/env_(\d+)/Obstacle_\d+_\d+/")
+        owners = [int(m[1]) if (m := toy.match(path)) else -1 for path in self._labels]
+        return torch.tensor(owners, dtype=torch.int32, device=self._ids.device)
+
+    def source_history(self):
+        """Robot shape at the same substep as history(), excluding floor contacts."""
+        return self._sources
 
     def describe(self, shape_id, env_id):
         """Return the unique partner's full Newton prim path in the requested clone."""

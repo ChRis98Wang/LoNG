@@ -38,6 +38,7 @@ class T1State:
 
     scenes = SCENES
     mixed = False
+    knee_trial = None
 
     def courses(self, settings):
         self.scene_name = settings["task"]["scene"]
@@ -161,7 +162,10 @@ class T1State:
         if "toy" in settings:
             from ..toy_audit import ToyAudit
 
-            self.toy_audit = ToyAudit(n, device, self)
+            self.toy_audit = ToyAudit(
+                n, device, self, knee_ab=settings["isaac"].get("knee_ab", False)
+            )
+            self.knee_trial = self.toy_audit.knee
         self.hold_ticks = round(self.task["hold_s"] / DT)
         if self.hold_ticks < 1:
             raise ValueError("hold_s must be at least one policy step")
@@ -421,13 +425,15 @@ class T1State:
             net = contact.net_normal_forces_w_history.torch
             floor = contact.normal_force_matrix_w_history.torch.sum(3)
             residual = net - floor
+            impact = residual.norm(dim=-1)
             if self.staged:
                 self.bad = nonfoot_failure(
                     floor, residual, self.others, self.base_link,
                     self.signals.cfg.get("light_touch_max_peak_n", 60.0),
                 )
+                if self.knee_trial is not None:
+                    self.bad = self.knee_trial.filter_failure(self, floor, impact)
                 self.failed |= self.bad
-            impact = residual.norm(dim=-1)
             if self.mixed:
                 # Body/floor termination above still applies to all rows. Only
                 # a toy lane can produce an actual toy hit. Keep the navigation

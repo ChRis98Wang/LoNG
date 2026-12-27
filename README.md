@@ -1,5 +1,23 @@
 # LoNG · QYRO T1 四足自主导航
 
+## V18 · 检查整条腿的碰撞风险与撞后恢复
+
+先运行 `python scripts/check_knee_geometry.py`。该脚本在 CPU 上复现足端标签与整腿碰撞的差别，扫描后轮候选，并测量初始落足支路的关节目标能产生多大的足端位移。无需存档。
+
+在 Isaac Lab 3.1 环境运行以下独立评估。将两个变量指向保留的原始存档，指定一张空闲 GPU。每个任务只加载一次权重，沿同一条轨迹记录原判定 A 和继续仿真的 B。只在终端输出，训练进程与存档保持原状。
+
+```bash
+probe_knee_recovery() {
+  CUDA_VISIBLE_DEVICES=0 python scripts/audit_toy.py --probe 64 --knee-ab \
+    --device cuda:0 --scene toy_l0_4 --layout-seed 2026 --seed 3029 \
+    --dr-mode checkpoint --odom-gain 0 --expect-iteration "$1" "$2"
+}
+probe_knee_recovery 2710 "${SWING_PT:?请设置 Swing 存档路径}"
+probe_knee_recovery 2510 "${CLEARANCE_PT:?请设置 Clearance 存档路径}"
+```
+
+`--expect-iteration` 在启动仿真前检查存档内轮次。只有滚动更新的 `latest.pt` 时，去掉此参数及其轮次值即可进行新一轮配对，以实际加载的轮次为准。旧日志无法重建旧权重。去掉 `--knee-ab` 保留 V17 严格终止。详见[实验条件、证据与局限](docs/ExperimentLog.md#knee18)。
+
 ## V17 · 先用现有存档定位非足接触
 
 在更新后的 `feat/long-spatial-gru-odometry` 工作目录使用 Isaac Lab 3.1。选一张空闲卡，以下以本机可用的 GPU 6 为例。每条命令独立评估一个存档，仅读取权重，结果打印到终端。诊断会直接读取 Newton 的接触对象，不修改训练进程或存档。

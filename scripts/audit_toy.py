@@ -392,6 +392,26 @@ def report(rows, metrics=()):
             )
 
 
+def knee_report(rows):
+    from scripts.knee_report import compare
+
+    # Reuse immutable scene / command fields only. No outcome from the longer
+    # B trajectory belongs to the earlier strict stop.
+    original = []
+    for row in rows:
+        if "knee_recovery" not in row:
+            raise ValueError("Missing knee trial telemetry")
+        cutoff = row.get("knee_baseline")
+        if (cutoff is None) != (row["knee_recovery"] is None):
+            raise ValueError("Missing or stale shadow cutoff")
+        if cutoff is None:
+            original.append(row)
+        else:
+            keys = ("env", "goal", "iteration", "scene", "layout_variant", "layout_dx_m", "layout_dy_m")
+            original.append({**{k: row[k] for k in keys if k in row}, **cutoff})
+    return compare(original, rows)
+
+
 def probe(checkpoint, args):
     """Run an independent, deterministic-actor evaluation. No training logs or output files."""
     root = str(Path(__file__).resolve().parents[1])
@@ -402,19 +422,26 @@ def probe(checkpoint, args):
     def show(rows):
         if rows:
             print(f"存档轮次 {rows[0]['iteration']}  评估种子 {args.seed}")
+        if args.knee_ab:
+            return knee_report(rows)
         report(rows)
 
+    gain = "采用存档主增益" if args.odom_gain is None else f"指定 GRU 增益 {args.odom_gain:g}"
     old = os.environ.get("LONG_CONTACT_PAIRS")
     try:
         os.environ["LONG_CONTACT_PAIRS"] = "1"
         print(f"独立评估  {checkpoint}  {args.scene}  {args.probe} 局  "
-              f"布局种子 {args.layout_seed}  DR {args.dr_mode}  采用存档主增益")
+              f"布局种子 {args.layout_seed}  DR {args.dr_mode}  {gain}")
         summary = evaluate(
             checkpoint, scene=args.scene, episodes=args.probe, device=args.device,
             seed=args.seed, layout_seed=args.layout_seed, dr_mode=args.dr_mode,
-            episode_report=show,
+            episode_report=show, knee_ab=args.knee_ab,
+            expected_iteration=args.expect_iteration, odom_gain=args.odom_gain,
         )
-        print("评估汇总", json.dumps(summary, ensure_ascii=False, allow_nan=False))
+        if args.knee_ab:
+            print("B 实际 GRU 增益", summary.get("odom_gain", "无 GRU"), "  放行局数", summary["knee_releases"])
+        else:
+            print("评估汇总", json.dumps(summary, ensure_ascii=False, allow_nan=False))
     finally:
         if old is None:
             os.environ.pop("LONG_CONTACT_PAIRS", None)
@@ -436,7 +463,12 @@ def main():
     p.add_argument("--dr-mode", choices=("checkpoint", "clean", "full"), default="checkpoint")
     p.add_argument("--layout-seed", type=int, default=2026)
     p.add_argument("--seed", type=int, default=3029)
+    p.add_argument("--knee-ab", action="store_true", help="Pair V17 strict stop with upright knee recovery in one --probe")
+    p.add_argument("--expect-iteration", type=int, help="Reject a changed checkpoint before launching Isaac Lab")
+    p.add_argument("--odom-gain", type=float, help="Override stored GRU gain for this --probe only")
     args = p.parse_args()
+    if args.probe is None and (args.knee_ab or args.expect_iteration is not None or args.odom_gain is not None):
+        p.error("--knee-ab, --expect-iteration and --odom-gain require --probe")
     if args.probe is not None:
         if args.probe < 1 or len(args.runs) != 1 or args.runs[0].suffix != ".pt":
             p.error("--probe requires a positive count and one .pt checkpoint")
