@@ -151,6 +151,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--foothold-control", choices=("free", "locked", "spatial"),
                         help="E/F: per-tick baseline, swing lock, or odometric map plus swing lock.")
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--train-odom", action=argparse.BooleanOptionalAction, default=None,
+                        help="Continue separate supervised updates on the same PPO trajectories.")
+    parser.add_argument("--odom-gain", type=float, help="Override fitted residual gain [0,1].")
     parser.add_argument("--scene", type=str)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
@@ -191,6 +194,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         raw_settings = load_settings(args.config)
         cfg = build_long_cfg_from_toy_yaml(raw_settings)
+    if args.train_odom is not None or args.odom_gain is not None:
+        if not ckpt or not ckpt.get("gru_odom") or "gru_odom" not in cfg:
+            parser.error("Load a fitted train_odom checkpoint first.")
+        if args.train_odom is not None:
+            cfg["gru_odom"]["joint"] = args.train_odom
+        if args.odom_gain is not None:
+            if not 0 <= args.odom_gain <= 1:
+                parser.error("Expected --odom-gain in [0,1]")
+            cfg["gru_odom"]["gain"] = args.odom_gain
     configure_placement(cfg, args.foothold_method, ckpt is not None)
     configure_control(cfg, args.foothold_control, ckpt is not None)
     if ("placement" in cfg or "pff" in cfg) and args.risk_weight is not None:

@@ -44,6 +44,7 @@ def evaluate(
     output=None,
     layout_seed=None,
     dr_mode="full",
+    odom_gain=None,
     **overrides,
 ):
     if episodes < 1 or scene not in SCENES + EVAL_SCENES:
@@ -55,6 +56,8 @@ def evaluate(
     upgrade_tof(cfg)
     if cfg.get("backend") != "isaaclab":
         raise ValueError("expected an Isaac Lab checkpoint")
+    if odom_gain is not None and ("toy" not in cfg or "gru_odom" not in cfg or not 0 <= odom_gain <= 1):
+        raise ValueError("Use --odom-gain in [0,1] with a fitted T1 toy checkpoint")
     cfg["train"].update(device=device, num_envs=episodes)
     if "toy" in cfg:
         if dr_mode not in ("full", "checkpoint", "clean"):
@@ -73,12 +76,18 @@ def evaluate(
     iteration = data["iteration"]
     # Release training-only optimizer moments and duplicate model tensors before
     # constructing the simulator and the static geometry maps.
+    odom_data = {"config": cfg, "gru_odom": data.get("gru_odom")}
     del data
     rows = {}
     launcher = launch_toy if "toy" in cfg else launch
     with launcher(cfg, seed) as env:
         if "toy" in cfg:
-            camera = env.command_manager.get_term("goal").state.camera
+            from ..odom_runtime import attach_odom
+            task = env.command_manager.get_term("goal").state
+            runtime = attach_odom(task.odom, odom_data, gain=odom_gain)
+            if runtime is not None:
+                cfg["isaac"]["evaluation_odom_gain"] = runtime.gain
+            camera = task.camera
             # The first reset samples DR once for the whole evaluation episode.
             camera.total_steps = evaluation_ticks(cfg, iteration, dr_mode)
             cfg["isaac"]["evaluation_camera_ticks"] = camera.total_steps
@@ -128,6 +137,8 @@ def evaluate(
         from .placement_summary import aggregate
 
         summary.update(aggregate(results))
+    if "evaluation_odom_gain" in cfg["isaac"]:
+        summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
     if output:
         path = Path(output)
         path.parent.mkdir(exist_ok=True, parents=True)
@@ -166,6 +177,7 @@ def main(argv=None):
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--scene", choices=SCENES + EVAL_SCENES, default="flat")
     p.add_argument("--output", type=Path)
+    p.add_argument("--odom-gain", type=float, help="Evaluate a fitted GRU at a different gain without changing its checkpoint.")
     add_phase_args(p)
     print(json.dumps(evaluate(**vars(p.parse_args(argv))), allow_nan=False, indent=2))
 

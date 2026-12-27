@@ -136,6 +136,8 @@ class T1State:
                 raise ValueError("Sensor-only T1 requires open-loop phase and optical-Z ToF")
             self.index = HeightIndex(boxes, device)
             self.odom = LegOdometry(n, self.home, settings["camera"])
+            self.odom_supervisor = None
+            self.play_navigation = None
             self.camera = HeadToF(settings, n, device, self.corrupt)
             reward = settings.get("toy_special", {})
             if self.risk:
@@ -272,6 +274,10 @@ class T1State:
             if self.pff:
                 before = self.odom.snapshot()
             noisy, actor_goal, body, camera = self.odom.measure(sensors, clock.stance, command, ids)
+            if self.odom_supervisor is not None:
+                self.odom_supervisor.observe(pos, yaw, ids)
+            if self.play_navigation is not None:
+                actor_goal = self.play_navigation.goal(self.odom, command, actor_goal, pos, ids)
             if self.locked:
                 extra["odom_pose"] = self.odom.snapshot()
             if self.pff:

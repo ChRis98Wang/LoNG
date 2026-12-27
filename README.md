@@ -1,5 +1,9 @@
 # LoNG · QYRO T1 四足自主导航
 
+> **T1-20261227-09 · Play 与 GRU 里程计**　[回放、UWB 米制 XY、训练和接管对照](docs/PlayOdometry.md) · [本次实验记录](docs/ExperimentLog.md#t1-20261227-09--传感器回放和残差里程计)
+>
+> `python -m long_t1.isaac.play --checkpoint /path/to/latest.pt --uwb sim --no-window --video play.mp4`。默认仅显示 UWB。旧策略保持解析里程计。
+
 > **T1-20261226-08 · 落足、PFF15 与可选空间锁点**　[单卡测速与续训](docs/Performance08.md) · [空间锁点与后足实验](docs/SpatialLock.md) · [实验记录](docs/ExperimentLog.md)
 
 > **T1-20261226-02 · 分阶段训练**  

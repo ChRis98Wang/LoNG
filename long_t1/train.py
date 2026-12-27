@@ -216,6 +216,17 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             env.env.command_manager.get_term("goal").state.camera.total_steps = cfg.get("camera_ticks",start*steps)
         else:
             env.curriculum = Curriculum(**saved)
+    supervisor = None
+    odom_saved = ckpt.get("gru_odom") if ckpt else None
+    if "gru_odom" in cfg or odom_saved is not None:
+        from .odom_runtime import attach_odom
+        from .odom_supervision import OdomSupervisor
+
+        task = env.env.command_manager.get_term("goal").state
+        runtime = attach_odom(task.odom, ckpt)
+        if cfg["gru_odom"].get("joint"):
+            supervisor = OdomSupervisor(runtime, odom_saved)
+            task.odom_supervisor = supervisor
     if "toy" in cfg:
         cfg["toy_outcome_schema"] = "settled-v1"
     out.mkdir(exist_ok=True, parents=True)
@@ -240,6 +251,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
         policy_snapshot = {}
+        if supervisor is not None:
+            supervisor.begin()
         with profile_rollout(it, device) as timings:
             batch, state, obs, records = collect(
                 env, model, state, obs, steps, device, policy_snapshot=policy_snapshot
@@ -253,11 +266,20 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         if getattr(env.curriculum, "stage_name", None) in ("walk", "brake", "full"):
             policy_snapshot["geometry_weight"] = 0.0
         metrics = update(model, optimizer, *batch, cfg=ppo, **policy_snapshot)
+        if supervisor is not None:
+            # Graph is disjoint: train only from sensor sequences and local SE(2) labels.
+            if torch.device(device).type == "cuda":
+                torch.cuda.synchronize(device)
+            after_ppo = time.perf_counter()
+            metrics.update(supervisor.update())
         if "toy" in cfg:
             metrics["geometry_weight"] = policy_snapshot.get("geometry_weight", 1.0)
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t2 = time.perf_counter()
+        if supervisor is not None:
+            # Retain the aggregate update_s for throughput and historical logs.
+            metrics.update(ppo_s=round(after_ppo-t1, 5), odo_update_s=round(t2-after_ppo, 5))
         if timings is not None:
             metrics.update(timings.metrics())
         metrics.update(collect_samples_per_s=round(n*steps/(t1-t0),1),
@@ -313,7 +335,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         if it % train["save_every"] == 0 or it == end:
             if "toy" in cfg:
                 cfg["camera_ticks"] = env.env.command_manager.get_term("goal").state.camera.total_steps
-            save(latest, cfg, it, model, optimizer, env.curriculum)
+            save(latest, cfg, it, model, optimizer, env.curriculum,
+                 gru_odom=supervisor.checkpoint() if supervisor is not None else odom_saved)
         del batch, policy_snapshot
 
 

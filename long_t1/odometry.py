@@ -60,6 +60,7 @@ class LegOdometry:
     """Short-range no-slip estimate. The command is relative to the starting heading."""
 
     def __init__(self, n, home, camera):
+        self.corrector = None
         self.home = home
         self.pose = home.new_zeros(n, 3)
         self.rpy = home.new_zeros(n, 3)
@@ -79,6 +80,8 @@ class LegOdometry:
         self.rpy[ids] = 0
         self.speed[ids] = 0
         self.ready[ids] = False
+        if self.corrector is not None:
+            self.corrector.reset(ids)
 
     def snapshot(self):
         """Estimated lane pose [x, y, yaw] before the current sample, never simulator truth."""
@@ -125,9 +128,18 @@ class LegOdometry:
         chosen = slice(None) if ids is None else ids
         self.speed[chosen] = speed[chosen]
         self.last[chosen] = feet[chosen]
+        displacement = torch.bmm(rot, speed.unsqueeze(-1)).squeeze(-1) * DT
+        # A reset observation must never advance a surviving row's GRU a second time.
+        if self.corrector is not None and ids is None:
+            correction = self.corrector.correct(inputs, stance, self.rpy[:, 2], displacement,
+                                                active * yaw_rate * DT, active)
+            if correction is not None:
+                dxy, dyaw = correction
+                displacement[:, :2] += dxy
+                angle[:, 2] += dyaw
         self.rpy[chosen] = angle[chosen]
         self.ready[chosen] = True
-        self.pose += torch.bmm(rot, speed.unsqueeze(-1)).squeeze(-1) * DT
+        self.pose += displacement
         body, camera = self.frames()
         xy = ((command[:, :2] - self.pose[:, :2])[:, None] @ body[:, :2, :2]).squeeze(1)
         goal = goal_features(xy, command[:, 2] - self.rpy[:, 2])

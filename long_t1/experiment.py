@@ -5,7 +5,7 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-EXPERIMENT_ID = "T1-20261226-08"
+EXPERIMENT_ID = "T1-20261227-09"
 
 
 def _revision(root):
@@ -48,6 +48,7 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
         "method": method,
+        "gru_odom": cfg.get("gru_odom"),
         "foothold_control": cfg.get("foothold_control", "free"),
         "config_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
         "settings_file": f"settings_{start:07d}.json",

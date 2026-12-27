@@ -24,7 +24,10 @@ class Shadow:
         cfg = checkpoint["config"]
         model = make_model(cfg, device)
         model.load_state_dict(checkpoint["model"])
-        return cls(cfg, model, goal)
+        from .odom_runtime import attach_odom
+        instance = cls(cfg, model, goal)
+        attach_odom(instance.odom, checkpoint)
+        return instance
 
     def __init__(self, cfg, model, goal):
         if (

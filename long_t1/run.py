@@ -112,10 +112,15 @@ def on_device(obs, device):
     return {k: t.to(device) for k, t in obs.items()}
 
 
-def save(path, cfg, iteration, model, optimizer, curriculum):
+def save(path, cfg, iteration, model, optimizer, curriculum, *, gru_odom=None):
     temp = path.with_suffix(".tmp")
-    torch.save({"config": cfg, "iteration": iteration, "model": model.state_dict(),
-                    "optimizer": optimizer.state_dict(), "curriculum": asdict(curriculum)}, temp)
+    data = {"config": cfg, "iteration": iteration, "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(), "curriculum": asdict(curriculum)}
+    if ("gru_odom" in cfg) != (gru_odom is not None):
+        raise ValueError("Refusing to save an incomplete GRU checkpoint")
+    if gru_odom is not None:
+        data["gru_odom"] = gru_odom
+    torch.save(data, temp)
     os.replace(temp, path)
 
 

@@ -88,6 +88,8 @@ class HeadToF(TensorToF):
         self.jitter = torch.eye(3, device=device).repeat(n, 1, 1)
         self.total_steps = 0
         self.pending = []
+        # Opt in only for the one-lane player. No raw image copies in training.
+        self.play_depth = None
         self._rand = lambda *shape: torch.rand(shape, device=self.device, generator=self.rng)
         self.sensor._chunk = 128 if self.device.type == "cuda" else 16
 
@@ -100,6 +102,8 @@ class HeadToF(TensorToF):
         if len(ids) == self.n:
             self._has_unreset = False
         self.actor.reset(ids)
+        if self.play_depth is not None:
+            self.play_depth.reset()
         if self.memory is not None:
             self.memory.reset(ids, now=self._now)
         self.critic.reset(ids)
@@ -217,6 +221,8 @@ class HeadToF(TensorToF):
                 # The current view and a future delayed write use identical
                 # odometric cell indices. Cache only the pending packet's pair.
                 view = self.memory.crop_address(body)
+            if self.play_depth is not None:
+                self.play_depth.capture(self._tick, depth)
             self.pending.append((self._tick, grid, body, view, valid))
         else:
             clean = self.critic.observe(truth, self._now)[0]
