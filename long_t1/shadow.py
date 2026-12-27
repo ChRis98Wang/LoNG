@@ -78,6 +78,12 @@ class Shadow:
         self.started = self.time = self.capture = self.moving = self.obs = None
         self.fault = False
 
+    def _navigation_goal(self, goal):
+        return goal
+
+    def _act(self):
+        return self.model.act(self.obs, self.state)
+
     @torch.no_grad()
     def step(self, now, gyro, gravity, q, dq, wheel, *, depth_z=None, exposure=None) -> torch.Tensor | None:
         """Return a diagnostic prediction in radians, never a hardware command.
@@ -140,6 +146,7 @@ class Shadow:
             raise ValueError("Insufficient head ToF coverage in the policy grid")
         grid = self.camera.recall(body, now, grid, timing)
         phase = old if self.moving is None else self.clock.step(self.moving)
+        goal = self._navigation_goal(goal)
         self.obs = {"proprio": proprio, "goal": goal, "phase": phase.features, "grid": grid, "timing": timing}
         self.moving = (goal[:, 2].expm1() > self.cfg["task"]["pos_tol_m"]) | (
             torch.atan2(goal[:, 4], goal[:, 3]).abs() > self.cfg["task"]["yaw_tol_rad"]
@@ -151,7 +158,7 @@ class Shadow:
             if self.camera.memory is not None:
                 candidates = self.model.placement.grid(proprio, goal)
                 self.obs["foothold_map"] = torch.stack(self.camera.memory.query(body, now, candidates), -1)
-        action, self.state = self.model.act(self.obs, self.state)
+        action, self.state = self._act()
         self.last = action.clamp(-1, 1)
         target = self.home + self.scale * self.last
         lift = self.cfg["robot"]["lift_bias_m"]

@@ -1,3 +1,27 @@
+# T1-20261227-10 · MuJoCo 与 Isaac Lab 双后端
+
+[独立技术报告，下载 HTML 后用浏览器打开](LoNG_T1_Play_Report.html)
+
+从仓库根目录运行，CK 指向固定的 T1 toy 检查点。MuJoCo 路径可以单独在 CPU 机器上运行，无需安装 Isaac Lab。
+
+```bash
+python -m pip install -e '.[play]'
+export CK=/path/to/latest.pt
+
+# MuJoCo 原生三维窗口，另一个窗口显示 ToF、UWB、Actor 地图和预测
+python -m long_t1.isaac.play --backend mujoco --checkpoint "$CK" --scene toy_l0_4 --uwb sim
+
+# Linux 无桌面，需 EGL 和带 libx264 的 ffmpeg
+MUJOCO_GL=egl python -m long_t1.isaac.play --backend mujoco --checkpoint "$CK" --scene toy_l0_4 --uwb sim --no-window --video mj-play.mp4
+
+# 训练端同源的 Isaac Lab Manager
+python -m long_t1.isaac.play --backend isaaclab --checkpoint "$CK" --scene toy_l0_4 --uwb sim
+```
+
+MuJoCo 内使用 T1 XML，自由基座、12 个位置伺服和两个被动后轮。按检查点物理频率步进，要求为 200 Hz 整数倍。四次插值构成一个 50 Hz 控制步。策略读本体和按头部标定计算的 288×190 光轴深度，几何射线只与地面和固定玩具盒求交，三维展示相机不进入策略。使用原生窗口时可转动视角，Q 退出和空格暂停在传感器窗口操作。Linux 无桌面只录制时不需要 OpenCV 窗口。
+
+该后端使用 clean 模式，复用布局生成器但单独抽取目标，随机数流与 Isaac Lab 不同。跌倒诊断采用基座高度小于 0.16 m 或机体上轴与世界上轴内积小于 0.45，也可到达场景时间上限。终端打印时长、结束原因及终点距离。正式奖励、到达和连续站稳统计仍请用 Isaac Lab evaluate。以下第 1 节介绍默认 Isaac Lab 模式。
+
 # T1-20261227-09 · 从回放判断里程计能否接管
 
 基于 [Clearance Spatial / Locked](https://github.com/ChRis98Wang/LoNG/commit/d88c21fa2cba2aab5d430e8df48ead8a6129e6bf)。沿用 Isaac Lab Manager、Newton MJWarp 和原策略。建议先在同一轨迹上看 0.5–2 秒相对位姿漂移，再看单独改变里程计后，后足误差和导航成功率怎样变化。UWB 另做对照，避免它把局部漂移遮住。

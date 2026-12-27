@@ -31,15 +31,14 @@ from .toy_world import ALL_TOY_SCENES, TOY_COUNTS
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
-    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--backend", choices=("isaaclab", "mujoco"), default="isaaclab")
+    p.add_argument("--device")
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
     p.add_argument(
         "--scene", choices=EVAL_SCENES, help="Defaults to the checkpoint lane"
     )
-    p.add_argument(
-        "--dr-mode", choices=("clean", "checkpoint", "full"), default="checkpoint"
-    )
+    p.add_argument("--dr-mode", choices=("clean", "checkpoint", "full"))
     p.add_argument("--episodes", type=int, default=1)
     p.add_argument(
         "--odom-gain",
@@ -76,6 +75,14 @@ def parse(argv=None):
         help="Preview speed. Recorded time stays physical.",
     )
     a = p.parse_args(argv)
+    if a.backend == "mujoco":
+        if a.dr_mode not in (None, "clean"):
+            p.error("MuJoCo only supports --dr-mode clean")
+        a.dr_mode = "clean"
+        a.device = a.device or "cpu"
+    else:
+        a.device = a.device or "cuda:0"
+        a.dr_mode = a.dr_mode or "checkpoint"
     if a.episodes < 1 or not math.isfinite(a.speed) or a.speed <= 0:
         p.error("Positive episodes and speed required")
     if a.no_window and not a.video:
@@ -141,6 +148,7 @@ def output(a):
     """Write each presented frame once. Pausing does not duplicate video frames."""
     cv = writer = None
     name = "LoNG T1 | Play"
+    hud_only = a.backend == "mujoco" and not a.video
     if not a.no_window:
         if sys.platform.startswith("linux") and not (
             os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")
@@ -149,7 +157,7 @@ def output(a):
         import cv2 as cv
 
         cv.namedWindow(name, cv.WINDOW_NORMAL)
-        cv.resizeWindow(name, 1440, 675)
+        cv.resizeWindow(name, 1440, 900 if hud_only else 675)
     try:
         if a.video:
             if not shutil.which("ffmpeg"):
@@ -190,7 +198,10 @@ def output(a):
             )
 
         def show(image):
-            if image.size != (1920, 900) or image.mode != "RGB":
+            if (
+                image.size != ((1440, 900) if hud_only else (1920, 900))
+                or image.mode != "RGB"
+            ):
                 raise ValueError("Invalid RGB frame")
             if writer:
                 writer.stdin.write(image.tobytes())
@@ -203,7 +214,7 @@ def output(a):
                 cv.putText(
                     frame,
                     "PAUSED",
-                    (1650, 46),
+                    (image.width - 240, 46),
                     cv.FONT_HERSHEY_SIMPLEX,
                     0.8,
                     (70, 200, 255),
@@ -236,10 +247,9 @@ def _numpy(tensor):
     return tensor.detach().cpu().numpy() if tensor is not None else None
 
 
-def render(
+def panel(
     task, obs, tap, nav, prediction, method, episode, scene, supervised, controls
 ):
-    from ..play_scene import compose_scene
     from ..play_view import render_frame
 
     kind, scores, selected = prediction
@@ -278,6 +288,18 @@ def render(
         status=status,
         controls=controls,
     )
+    return img
+
+
+def render(
+    task, obs, tap, nav, prediction, method, episode, scene, supervised, controls
+):
+    from ..play_scene import compose_scene
+
+    img = panel(
+        task, obs, tap, nav, prediction, method, episode, scene, supervised, controls
+    )
+    goal = _numpy(task.goals[0])
     # Truth is only used to draw the side panel, after the policy decision.
     robot = task._robot
     body = robot.data.body_link_pose_w.torch[0].clone()
@@ -390,6 +412,12 @@ def main(argv=None):
         f"Scene {a.scene} | UWB {a.uwb} gain {a.uwb_gain} | geometry supervision {supervised}",
         flush=True,
     )
+    if a.backend == "mujoco":
+        from ..mujoco_play import simulate
+
+        with output(a) as show:
+            simulate(model, data, a, nav, show, supervised)
+        return
     with launch_toy(cfg, a.seed) as env, output(a) as show:
         play(env, model, data, a, nav, show, supervised)
 
