@@ -77,6 +77,22 @@ def test_current_stage_and_gate_are_visible_on_cards_and_clipboard():
     assert "本阶段结算上限（0 表示不限）\t16384\t0" in result["tsv"]
 
 
+def test_joint_gru_card_shows_all_horizons_and_leaves_legacy_ppo_alone():
+    metrics = {"odo_updates": 4, "odo_gain": 0}
+    for h in board.ODO_HORIZONS:
+        metrics[f"odo_base_xy_{h}_m"] = h / 1000
+        metrics[f"odo_gru_xy_{h}_m"] = h / 5000
+        metrics[f"odo_n_{h}"] = 700 - h
+    joint, legacy = render(metrics, {})["cards"]
+    for h in board.ODO_HORIZONS:
+        assert (
+            f"<tr><td>{h / 50:g} s</td><td>{h / 1000:.4f}</td>"
+            f"<td>{h / 5000:.4f}</td><td>{700 - h}</td></tr>"
+        ) in joint
+    assert "KL 早停率" in joint and "增益 0（旁路）" in joint
+    assert 'class="odo"' not in legacy
+
+
 def test_frozen_gru_shows_actual_scene_without_policy_gates_or_warnings():
     result = render(
         {
@@ -102,6 +118,7 @@ def test_frozen_gru_shows_actual_scene_without_policy_gates_or_warnings():
     card = result["cards"][0]
     assert "GRU 采样 · L0 · 4 个玩具" in result["tags"]
     assert "增益 0（旁路）" in card and "11,820" in card
+    assert "<tr><td>8 s</td><td>—</td><td>—</td><td>0</td></tr>" in card
     for view in (card, result["summary"], result["tsv"]):
         assert "L0 · 4 个玩具" in view and "固定采样，不参与晋级" in view
         assert (

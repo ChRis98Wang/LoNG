@@ -23,6 +23,8 @@ class OdomRuntime:
         self.hidden = model.initial_state(n)
         self.gain = gain
         self.last_features = None
+        # Only the joint trainer may defer recurrence to its supervised replay.
+        self.defer_shadow = False
 
     @property
     def gain(self):
@@ -42,6 +44,8 @@ class OdomRuntime:
         analytic = rotate_xy(displacement[:, :2], -previous_yaw)
         features = torch.cat((sensors, stance, analytic, dyaw[:, None]), -1).detach()
         self.last_features = features
+        if self.defer_shadow and self.gain == 0:
+            return None
         change, hidden = self.model.step(features, self.hidden)
         self.hidden = hidden.masked_fill(~active[None, :, None], 0)
         if self.gain == 0:

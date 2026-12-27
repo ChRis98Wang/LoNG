@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from scripts import train_fresh12 as launcher
 
@@ -49,7 +50,7 @@ def test_preview_both_hosts(tmp_path, capsys, processes):
             assert "--toy-transfer" not in cmd
             assert (
                 Path(arg(cmd, "--out"))
-                == launcher.ROOT / "runs" / "fresh12" / host / name
+                == launcher.ROOT / "runs" / "fresh13" / host / name
             )
             for key, value in {
                 "device": "cuda:0",
@@ -70,7 +71,8 @@ def test_preview_both_hosts(tmp_path, capsys, processes):
                 assert arg(cmd, "--foothold-method") == (
                     "clearance" if locked else name
                 )
-            assert ("--train-odom" in cmd) == (name == "spatial")
+            assert cmd.count("--train-odom") == 1 and "--no-train-odom" not in cmd
+            assert arg(cmd, "--odom-gain") == "0"
             assert ("--spatial-ttl-s" in cmd) == (name == "spatial")
             if name == "spatial":
                 assert arg(cmd, "--spatial-ttl-s") == "8"
@@ -119,6 +121,7 @@ def test_background_jobs_and_smoke_isolation(tmp_path, processes, capsys, monkey
         call = spawn.call_args_list[i]
         cmd, kw = call.args[0], call.kwargs
         assert "--smoke" in cmd and arg(cmd, "--num-envs") == "128"
+        assert cmd.count("--train-odom") == 1 and arg(cmd, "--odom-gain") == "0"
         assert kw["cwd"] == launcher.ROOT and kw["start_new_session"]
         assert kw["env"]["CUDA_VISIBLE_DEVICES"] == gpu
         assert kw["stderr"] == subprocess.STDOUT
@@ -189,7 +192,7 @@ def test_launch_smoke_waits_for_missing_metrics(processes, tmp_path):
 
 def test_verify_fresh_smoke(tmp_path):
     path = tmp_path / "metrics.jsonl"
-    job = launcher.Job(["--train-odom"], tmp_path / "smoke.log", "0", tmp_path)
+    job = launcher.Job(["--fresh-course"], tmp_path / "smoke.log", "0", tmp_path)
     rows = [
         {
             "iteration": i,
@@ -200,6 +203,7 @@ def test_verify_fresh_smoke(tmp_path):
             "geometry_loss_coefficient": 0.5,
             "odo_updates": i // 2,
             "odo_gain": 0,
+            **({"odo_loss": 0.3, "odo_grad": 1.1} if i == 2 else {}),
         }
         for i in range(1, 4)
     ]
@@ -209,9 +213,23 @@ def test_verify_fresh_smoke(tmp_path):
         return launcher.verify_smoke(job)
 
     assert not write(rows)
-    (tmp_path / "latest.pt").write_bytes(b"test")
+    path_ckpt = tmp_path / "latest.pt"
+    path_ckpt.write_bytes(b"test")
+    assert not write(rows)
+    ckpt = {
+        "iteration": 3,
+        "config": {"gru_odom": {"joint": True, "gain": 0.0}},
+        "gru_odom": {
+            "model": {"weight": torch.ones(3)},
+            "optimizer": {"state": {1: {}}},
+            "updates": 1,
+        },
+    }
+    torch.save(ckpt, path_ckpt)
     assert write(rows)
     assert not write(rows[:2])
+    assert not write([rows[0], dict(rows[1], odo_grad=float("nan")), rows[2]])
+    assert not write([dict(rows[0], odo_gain=1), *rows[1:]])
     for bad in (
         {"stage": "walk"},
         {"toy_count": 0},
@@ -222,3 +240,14 @@ def test_verify_fresh_smoke(tmp_path):
         {"odo_updates": 0},
     ):
         assert not write(rows[:-1] + [dict(rows[-1], **bad)])
+    for bad in (
+        {"optimizer": {"state": {}}},
+        {"model": {"weight": torch.tensor(float("nan"))}},
+        {"updates": 0},
+        {"model": {}},
+    ):
+        torch.save(dict(ckpt, gru_odom=dict(ckpt["gru_odom"], **bad)), path_ckpt)
+        assert not write(rows)
+    del ckpt["gru_odom"]
+    torch.save(ckpt, path_ckpt)
+    assert not write(rows)

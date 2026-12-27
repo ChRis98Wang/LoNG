@@ -6,7 +6,9 @@ alone to serve the read-only dashboard or --launch to start training.
 
 import argparse
 import json
+import math
 import os
+import pickle
 import shlex
 import subprocess
 import sys
@@ -20,9 +22,9 @@ JOBS = {
         (
             "0",
             "spatial",
-            "Clearance-Spatial + GRU",
+            "Clearance-Spatial",
             (
-                "--foothold-method clearance --foothold-control spatial --train-odom "
+                "--foothold-method clearance --foothold-control spatial "
                 "--spatial-ttl-s 8 --rear-clean-min 0.20"
             ),
         ),
@@ -59,6 +61,9 @@ def plan(args):
         "-m",
         "long_t1.isaac.toy_train",
         "--fresh-course",
+        "--train-odom",
+        "--odom-gain",
+        "0",
         "--device",
         "cuda:0",
         "--num-envs",
@@ -97,7 +102,9 @@ def plan(args):
 
 
 def verify_smoke(job):
-    """Only pass after three real L0 updates and a final checkpoint."""
+    """Require joint training and a readable GRU checkpoint on every GPU."""
+    import torch
+
     out = job.output
     try:
         metrics = (out / "metrics.jsonl").read_text(encoding="utf-8")
@@ -110,15 +117,40 @@ def verify_smoke(job):
             and r["random_shapes"]
             and r["accepted_samples"] > 0
             and r["geometry_loss_coefficient"] > 0
+            and r["odo_gain"] == 0
             for r in rows
         ):
             return False
-        if "--train-odom" in job.command and not (
-            rows[-1]["odo_updates"] >= 1 and rows[-1]["odo_gain"] == 0
-        ):
+        # Each pair of 64-step rollouts supplies one 128-step GRU update.
+        if [r["odo_updates"] for r in rows] != [0, 1, 1]:
             return False
-        return (out / "latest.pt").stat().st_size > 0
-    except (OSError, ValueError, TypeError, KeyError):
+        if not all(math.isfinite(rows[1][key]) for key in ("odo_loss", "odo_grad")):
+            return False
+        ckpt = torch.load(out / "latest.pt", map_location="cpu", weights_only=True)
+        meta = ckpt["config"]["gru_odom"]
+        saved = ckpt["gru_odom"]
+        return bool(
+            ckpt["iteration"] == rows[-1]["iteration"]
+            and meta["joint"]
+            and meta["gain"] == 0
+            and saved["updates"] == rows[-1]["odo_updates"]
+            and saved["optimizer"]["state"]
+            and saved["model"]
+            and all(
+                torch.is_tensor(v) and torch.isfinite(v).all()
+                for v in saved["model"].values()
+            )
+        )
+    except (
+        OSError,
+        RuntimeError,
+        EOFError,
+        pickle.UnpicklingError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+    ):
         return False
 
 
@@ -179,8 +211,8 @@ def main(argv=None):
     p.add_argument(
         "--root",
         type=Path,
-        default=ROOT / "runs" / "fresh12",
-        help="Common output root, default <repository>/runs/fresh12",
+        default=ROOT / "runs" / "fresh13",
+        help="Common output root, default <repository>/runs/fresh13",
     )
     p.add_argument(
         "--smoke",

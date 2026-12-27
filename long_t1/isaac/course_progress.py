@@ -17,7 +17,9 @@ def set_memory_ttl(cfg, seconds):
 
 
 def fresh_course(cfg, rear_clean_min=None):
-    """Select the fresh training schedule without consuming any checkpoint."""
+    """Train a new policy and its own zero-gain residual odometer."""
+    from ..odom_runtime import SCHEMA as ODOM_SCHEMA
+
     toy = cfg["toy"]
     schedule = toy["curriculum"]
     if not schedule.get("staged") or toy["scene"]["name"] != "curriculum":
@@ -33,6 +35,7 @@ def fresh_course(cfg, rear_clean_min=None):
         ):
             raise ValueError("Rear precision requires locked or spatial control")
         schedule["rear_clean_min"] = rear_clean_min
+    cfg["gru_odom"] = {"schema": ODOM_SCHEMA, "joint": True, "gain": 0.0}
     toy["scene"].update(random_shapes=True, layout_variant=-1)
     schedule.update(
         profile="fresh12",

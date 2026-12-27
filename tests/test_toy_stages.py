@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 import torch
+
 from long_t1.isaac.toy_world import (
     ALL_TOY_SCENES,
     BOOTSTRAP_SCENES,
@@ -32,6 +33,8 @@ def terms(monkeypatch):
     monkeypatch.setitem(sys.modules, package, mdp)
     monkeypatch.setitem(sys.modules, state.__name__, state)
     try:
+        # Course telemetry imports this tier table by its canonical path at L0.
+        monkeypatch.setitem(sys.modules, "long_t1.isaac.mdp.toy_dr", import_module(package + ".toy_dr"))
         yield SimpleNamespace(
             State=import_module(package + ".toy_state").T1ToyState,
             records=import_module(package + ".curriculums").episode_records,
@@ -232,13 +235,20 @@ def test_fresh_curriculum_parking_budget_not_a_pass(terms):
     assert "brake_limit" not in asdict(make(terms).curriculum)
 
 
-def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "variant", ["risk", "probability", "clearance", "swing", "locked", "spatial"]
+)
+@pytest.mark.parametrize("smoke", [False, True], ids=["walk", "toy-smoke"])
+def test_fresh_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch, variant, smoke):
     """Real sensor integrator, GRU and PPO. Replace only the Isaac Lab plant."""
     import json
     from contextlib import contextmanager
 
     from long_t1.isaac import toy_train
+    from long_t1.odom_runtime import attach_odom
     from long_t1.odometry import LegOdometry
+
+    locked = variant in ("locked", "spatial")
 
     class TestPlant:
         def __init__(self, cfg):
@@ -255,7 +265,8 @@ def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
             )
             t.courses(cfg)
             assert (
-                t.curriculum.stage_name == "walk" and t.curriculum.full_limit == 32768
+                t.curriculum.stage_name == ("toys" if smoke else "walk")
+                and t.curriculum.full_limit == 32768
             )
             assert t.layouts.counts[0] == 8
             t.placement_trace = None
@@ -273,25 +284,34 @@ def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
             target = torch.tensor([[3.27, 0.0, 0.0]]).expand(2, 3)
             p, g, *_ = odom.measure(data, torch.ones(2, 4), target, ids)
             self.task.odom_supervisor.observe(self.pos, torch.zeros(2), ids)
-            return {
-                "policy": {
-                    "proprio": p,
-                    "goal": g,
-                    "phase": torch.tensor([[-1.0, 0.0] * 4]).expand(2, 8),
-                    "timing": torch.zeros(2, 2),
-                    "grid": torch.zeros(2, 2, 40, 30),
-                    "foothold_map": torch.zeros(2, 4, 25, 2),
-                    "odom_pose": odom.snapshot(),
-                },
-                "critic": {
-                    "contact": torch.zeros(2, 4),
-                    "wide": torch.zeros(2, 1, 32, 32),
-                    "remaining": torch.ones(2, 1),
-                    "feet": torch.zeros(2, 4, 36),
-                    "terrain": torch.zeros(2, 1, 40, 30),
-                    "placement_labels": torch.zeros(2, 4, 25, 2),
-                },
+            policy = {
+                "proprio": p,
+                "goal": g,
+                "phase": torch.tensor([[-1.0, 0.0] * 4]).expand(2, 8),
+                "timing": torch.zeros(2, 2),
+                "grid": torch.zeros(2, 2, 40, 30),
             }
+            critic = {
+                "clean_proprio": p,
+                "clean_goal": g,
+                "clean_grid": policy["grid"],
+                "contact": torch.zeros(2, 4),
+                "wide": torch.zeros(2, 1, 32, 32),
+                "remaining": torch.ones(2, 1),
+                "feet": torch.zeros(2, 4, 36),
+                "terrain": torch.zeros(2, 1, 40, 30),
+            }
+            if locked:
+                policy["odom_pose"] = odom.snapshot()
+            if variant == "spatial":
+                policy["foothold_map"] = torch.zeros(2, 4, 25, 2)
+            if variant == "risk":
+                critic["hazard"] = torch.zeros_like(critic["terrain"])
+            else:
+                labels = torch.zeros(2, 4, 25, 3 if variant == "swing" else 2)
+                labels[..., 1] = 0.08
+                critic["placement_labels"] = labels
+            return {"policy": policy, "critic": critic}
 
         def reset(self):
             ids = torch.arange(2)
@@ -299,7 +319,9 @@ def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
             return self.observe(ids), {}
 
         def step(self, action):
-            self.pos[:, 0] += 0.001
+            # Opposite motion in the held-out row distinguishes its error and
+            # would reverse the learned correction if it leaked into the loss.
+            self.pos[:, 0] += torch.tensor([0.001, -0.003])
             done = torch.zeros(2, dtype=torch.bool)
             return (
                 self.observe(),
@@ -324,21 +346,12 @@ def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
     monkeypatch.setattr(toy_train.toy_register, "launch_toy", launch)
     args = [
         "--fresh-course",
-        "--foothold-method",
-        "clearance",
-        "--foothold-control",
-        "spatial",
-        "--spatial-ttl-s",
-        "8",
-        "--train-odom",
-        "--rear-clean-min",
-        "0.2",
         "--device",
         "cpu",
         "--out",
         str(tmp_path),
         "--iterations",
-        "2",
+        "3" if smoke else "2",
         "--num-envs",
         "2",
         "--epochs",
@@ -346,8 +359,17 @@ def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
         "--minibatches",
         "1",
     ]
+    if smoke:
+        args += ["--smoke", "--train-odom", "--odom-gain", "0"]
+    if variant != "risk":
+        args += ["--foothold-method", "clearance" if locked else variant]
+    if locked:
+        args += ["--foothold-control", variant, "--rear-clean-min", "0.2"]
+    if variant == "spatial":
+        args += ["--spatial-ttl-s", "8"]
     for extra in [
         ["--resume", "nonexistent.pt"],
+        ["--no-train-odom"],
         ["--odom-gain", "1"],
         ["--start-stage", "toys"],
     ]:
@@ -357,11 +379,26 @@ def test_fresh_spatial_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         toy_train.main(args)
     ck = torch.load(tmp_path / "latest.pt", map_location="cpu", weights_only=True)
-    assert ck["iteration"] == 2 and ck["gru_odom"]["updates"] == 1
+    assert ck["iteration"] == (3 if smoke else 2) and ck["gru_odom"]["updates"] == 1
     assert ck["config"]["gru_odom"]["gain"] == 0 and ck["optimizer"]["state"]
+    assert ck["config"]["gru_odom"]["joint"] and ck["gru_odom"]["optimizer"]["state"]
+    odom = LegOdometry(2, torch.zeros(12), ck["config"]["camera"])
+    runtime = attach_odom(odom, ck)
+    assert runtime.gain == 0 and runtime.model.head[-1].bias[0] > 0
+    torch.testing.assert_close(runtime.model.state_dict(), ck["gru_odom"]["model"])
     rows = [
         json.loads(line)
         for line in (tmp_path / "metrics.jsonl").read_text().splitlines()
     ]
-    assert rows[-1]["geometry_loss_coefficient"] == 0 and rows[-1]["odo_updates"] == 1
-    assert rows[-1]["random_shapes"] and rows[-1]["toy_count"] == 0
+    assert rows[-1]["random_shapes"] and rows[-1]["toy_count"] == (4 if smoke else 0)
+    if smoke:
+        from scripts.train_fresh12 import Job, verify_smoke
+
+        assert verify_smoke(Job(args, tmp_path / "worker.log", "0", tmp_path))
+    else:
+        assert rows[-1]["geometry_loss_coefficient"] == 0
+        assert [r["odo_updates"] for r in rows] == [0, 1]
+    assert all(r["odo_gain"] == 0 for r in rows)
+    assert rows[1]["odo_holdout_envs"] == 1 and rows[1]["odo_n_100"] == 29
+    assert rows[1]["odo_base_xy_100_m"] == pytest.approx(0.30, abs=1e-6)
+    assert rows[1]["odo_gru_xy_100_m"] == rows[1]["odo_base_xy_100_m"]

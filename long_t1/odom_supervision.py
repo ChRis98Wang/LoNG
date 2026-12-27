@@ -120,7 +120,14 @@ class OdomSupervisor:
             return {"odo_buffer_steps": len(self.samples)}
         x, target, reset = (torch.stack(col) for col in zip(*self.samples, strict=True))
         self.samples.clear()
-        residual, _ = self.runtime.model(x, self.start, reset)
+        residual, hidden = self.runtime.model(x, self.start, reset)
+        if self.runtime.defer_shadow and self.runtime.gain == 0:
+            # The recurrent replay already ran the full sensor sequence. Carry
+            # its pre-update state across chunks, including resets after the
+            # final sample. No gradients cross an optimizer step.
+            self.runtime.hidden = hidden.detach().masked_fill(
+                self.first[None, :, None], 0
+            )
         self.start = None
         base = x[..., -3:]
         pred = base + residual

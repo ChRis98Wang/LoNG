@@ -226,6 +226,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         runtime = attach_odom(task.odom, ckpt, create=ckpt is None)
         if cfg["gru_odom"].get("joint"):
             supervisor = OdomSupervisor(runtime, odom_saved)
+            # At gain zero the policy needs only analytic increments. Let the
+            # supervisor run the GRU once per sequence instead of twice.
+            runtime.defer_shadow = runtime.gain == 0
             task.odom_supervisor = supervisor
     if "toy" in cfg:
         cfg["toy_outcome_schema"] = "settled-v1"

@@ -1,13 +1,15 @@
 # LoNG · QYRO T1 四足自主导航
 
-## T1-20261227-12 · 六路从零训练
+## T1-20261227-13 · 六路从零训练策略和 GRU 里程计
 
 在两台机器各自的 Isaac Lab 3.1 环境中，从本分支仓库根目录执行。先确认指定卡空闲。脚本不会停止旧进程，也不会读取旧存档。
 
 | 机器 | GPU 与任务 |
 |---|---|
-| 4004 | 0 Spatial + GRU，2 Risk |
+| 4004 | 0 Spatial，2 Risk |
 | 2101 | 1 Probability，3 Clearance，4 Swing，5 Locked |
+
+六路都使用同一套随机玩具课程。每路用本机 PPO 采集的数据独立训练一个 GRU，拥有独立优化器，随本路策略写入 `latest.pt`。每 2 轮合并 128 步做一次监督更新，默认 256 个环境全部参与 PPO，其中 32 个仅用于 GRU 的验证，不参与 GRU 梯度计算。GRU 的仿真位姿仅用作监督标签。训练全程 `odo_gain=0`，导航使用解析里程计，GRU 仅参与监督和对照。不会自动开启修正。
 
 每台机器单独设置 `HOST_ID`。仅执行第一条 Python 命令可预览任务。短测会等待本机各路完成随机 L0 的 3 轮更新，验收通过才执行最后一行正式启动命令。
 
@@ -18,9 +20,11 @@ python scripts/train_fresh12.py "$HOST_ID" --launch --smoke &&
 python scripts/train_fresh12.py "$HOST_ID" --launch --monitor --port 16011
 ```
 
-短测默认每卡 16 个环境，写入 `runs/fresh12/smoke/<机器>/`。正式训练每卡 256 环境 × 64 步，50,000 轮，从空场行走开始。短测权重不参与正式训练。日志位于 `runs/fresh12/<机器>/<任务>.log`，指标与存档在同名子目录中。PID 只代表后台进程已创建，请核对首轮 `metrics.jsonl`。如需重跑，给相应命令指定新目录 `--root runs/fresh12b`。显存紧张可在正式命令追加 `--num-envs 128`。
+沿用 `scripts/train_fresh12.py` 入口，输出改到独立的 `runs/fresh13`。短测逐路检查 `odo_updates` 为 0、1、1，第二轮损失和梯度有限，并重读最后的 GRU 权重和优化器。若任一路未通过，当前机器上的正式训练不会由上述命令启动。
 
-每台机器的监控器监听本机 `127.0.0.1:16011`，远程查看可用 SSH 端口转发。仅重开监控器用 `python scripts/train_fresh12.py "$HOST_ID" --monitor --port 16011`。查看当前阶段、玩具数、晋级窗口、停车练习上限和 GRU 留出误差。复制摘要时也包含课程。参见[实验记录](docs/ExperimentLog.md)。
+短测默认每卡 16 个环境，写入 `runs/fresh13/smoke/<机器>/`。正式训练每卡 256 环境 × 64 步，50,000 轮，从空场行走开始。短测权重不参与正式训练。日志位于 `runs/fresh13/<机器>/<任务>.log`，指标与存档在同名子目录中。PID 只代表后台进程已创建，请核对首轮 `metrics.jsonl`。如需重跑，给相应命令指定新目录 `--root runs/fresh13b`。显存紧张可在正式命令追加 `--num-envs 128`。
+
+每台机器的监控器监听本机 `127.0.0.1:16011`，远程查看可用 SSH 端口转发。仅重开监控器用 `python scripts/train_fresh12.py "$HOST_ID" --monitor --port 16011`。查看当前阶段、玩具数、晋级窗口、停车练习上限和 0.5、1、2、4、6、8 秒 GRU 与解析里程计留出误差。复制摘要时也包含课程。参见[实验记录](docs/ExperimentLog.md)。
 
 ## 历史实验
 
