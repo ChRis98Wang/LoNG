@@ -161,7 +161,7 @@ class T1State:
         if "toy" in settings:
             from ..toy_audit import ToyAudit
 
-            self.toy_audit = ToyAudit(n, device)
+            self.toy_audit = ToyAudit(n, device, self)
         self.hold_ticks = round(self.task["hold_s"] / DT)
         if self.hold_ticks < 1:
             raise ValueError("hold_s must be at least one policy step")
@@ -268,6 +268,10 @@ class T1State:
             -1,
         )
         self.pos, self.foot_pos = pos, feet
+        if self.toy_audit is not None:
+            self.toy_audit.contacts.pose(
+                self.episode_length_buf, pos, quat, self.height, vel, self.angular[:, 2], reset_ids
+            )
         extra = {}
         clock = self.clock.observe()
         if self.experimental:
@@ -455,7 +459,7 @@ class T1State:
             self.failed |= self.settled & mask & ~self.signals.clean
             self.success = self.settled & ~self.failed
             if self.toy_audit is not None:
-                self.toy_audit.observe(self, actor_goal, previous_hold, pose, net, floor, load)
+                self.toy_audit.observe(self, actor_goal, previous_hold, pose, net, floor, load, impact)
         error = ((self.force > 5).float() - self.phase.stance).abs().mean(-1)
         self.stats[:, :3] += torch.stack((self.slip.mean(-1), error, self.tilt), -1)
         self.stats[:, 3] = torch.maximum(self.stats[:, 3], self.force.amax(-1))

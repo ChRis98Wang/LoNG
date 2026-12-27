@@ -1,5 +1,20 @@
 # LoNG · QYRO T1 四足自主导航
 
+## V17 · 先用现有存档定位非足接触
+
+在更新后的 `feat/long-spatial-gru-odometry` 工作目录使用 Isaac Lab 3.1。选一张空闲卡，以下以本机可用的 GPU 6 为例。每条命令独立评估一个存档，仅读取权重，结果打印到终端。诊断会直接读取 Newton 的接触对象，不修改训练进程或存档。
+
+```bash
+for task in swing clearance; do
+  CUDA_VISIBLE_DEVICES=6 python scripts/audit_toy.py --probe 64 --device cuda:0 \
+    --scene toy_l0_4 --layout-seed 2026 "runs/mixed14/2101/$task/latest.pt"
+done
+```
+
+先比较非足接触的**规则、刚体、触发对象、力和前一帧倾角**，再看越界方向及越界前有无玩具接触。将场景换成 `toy_empty_full` 可做空场对照。同一方法若要跨场景比较，选定同一轮存档，避免运行中的 `latest.pt` 发生变化。
+
+已有训练日志可用 `python scripts/audit_toy.py --stage toys --recent-episodes 2048 runs/mixed14/2101/clearance`。旧日志只能统计已经写入的标签。V17 训练默认记录姿态和受力，直接跟踪接触对象需要在启动训练前设置 `LONG_CONTACT_PAIRS=1`。详见[实验记录与判读](docs/ExperimentLog.md#contact17)。
+
 ## Play V16 · Isaac Lab 3.1 原生回放
 
 在训练环境中运行。默认打开一个 Newton GL 窗口，显示原厂 T1 Mesh 和右上角的灰度主 ToF。把路径换成要看的权重。

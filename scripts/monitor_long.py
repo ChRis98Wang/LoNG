@@ -25,6 +25,14 @@ EPISODE = {
     "success_rate",
     "failure_rate",
     "timeout_rate",
+    "nonfoot_rate",
+    "nonfoot_floor_rate",
+    "nonfoot_base_rate",
+    "nonfoot_hard_rate",
+    "lane_exit_rate",
+    "tilt_failure_rate",
+    "low_base_rate",
+    "toy_hit_rate",
     "reached",
     "settled",
     "light_touch_ok",
@@ -40,7 +48,7 @@ EPISODE = {
     "odom_error_m",
     "peak_sampled_n",
 }
-PEAK = {"toy_peak_n", "peak_cuda_mib", "peak_reserved_mib"}
+PEAK = {"toy_peak_n", "nonfoot_peak_n", "peak_cuda_mib", "peak_reserved_mib"}
 MIX_SNAPSHOTS = {
     "mixed_course", "mix_walk", "mix_stop", "mix_toy",
     "active_walk", "active_stop", "active_toy", "collision_scale",
@@ -198,6 +206,15 @@ def course_fields(raw, params=None):
     stage = raw.get("stage")
     level = raw.get("level")
     scene = raw.get("scene", params.get("_toy_scene"))
+    # Some merged logs retain group counters but omit the mode flag. A toy
+    # level alone is never evidence that empty lanes are running in parallel.
+    mixed = raw.get("mixed_course")
+    if mixed is None and scene not in FIXED_SCENES:
+        mixed = params.get("_toy_mixed") or all(
+            key in raw for key in ("walk_episodes", "stop_episodes", "toy_episodes")
+        ) or ("mix_toy" in raw and "active_toy" in raw)
+    if stage is None and mixed == 1:
+        stage = "toys"
     if stage is None:
         if scene in FIXED_SCENES:
             level = FIXED_SCENES.index(scene)
@@ -218,7 +235,7 @@ def course_fields(raw, params=None):
     if stage != "toys":
         return {"stage": stage, "toy_count": 0}
     values = {"stage": stage}
-    if raw.get("mixed_course") == 1:
+    if mixed == 1:
         values["mixed_course"] = 1
     for key, value in (("level", level), ("toy_count", raw.get("toy_count"))):
         if type(value) in (float, int) and 0 <= value < 10000 and int(value) == value:
@@ -241,7 +258,7 @@ def latest_course(path):
         try:
             raw = json.loads(line)
             if isinstance(raw.get("iteration"), (int, float)) and math.isfinite(raw["iteration"]):
-                if "stage" in raw:
+                if "stage" in raw and (raw["stage"] != "toys" or "mixed_course" in raw):
                     return course_fields(raw)
                 configs = log_settings(path)
                 start = max((i for i in configs if i < raw["iteration"]), default=None)
@@ -291,6 +308,9 @@ def settings(directory):
             scene = toy.get("scene", {}).get("name")
             params["_toy_scene"] = scene
             params["_toy_staged"] = toy.get("curriculum", {}).get("staged") is True
+            params["_toy_mixed"] = (
+                scene == "curriculum" and toy.get("curriculum", {}).get("profile") == "mixed14"
+            )
             if scene in FIXED_SCENES or scene == "curriculum":
                 params["curriculum_fixed"] = int(scene in FIXED_SCENES)
             starts[start] = (params, start + int(train.get("iterations", 0)))

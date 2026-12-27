@@ -48,6 +48,7 @@ def evaluate(
     spatial_ttl_s=None,
     layout_variant=None,
     random_shapes=None,
+    episode_report=None,
     **overrides,
 ):
     if episodes < 1 or scene not in SCENES + EVAL_SCENES:
@@ -151,6 +152,9 @@ def evaluate(
 
         summary.update(aggregate(results))
     if "toy" in cfg:
+        from .contact_audit import contact_metrics
+
+        summary.update(contact_metrics(results))
         summary["toy_count"] = results[0].get("toy_count")
         summary["layout_seed"] = cfg["isaac"]["layout_seed"]
         summary["random_shapes"] = cfg["toy"]["scene"].get("random_shapes", False)
@@ -181,6 +185,8 @@ def evaluate(
                 "episodes": results,
             },
         )
+    if episode_report is not None:
+        episode_report([dict(iteration=iteration, **r) for r in results])
     return summary
 
 

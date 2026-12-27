@@ -596,6 +596,19 @@
       odo_control_episodes: "当前闭环对照组结算局数",
       odo_probe_episodes: "当前闭环试验组结算局数",
     };
+    const contactLabels = {
+      nonfoot_rate: "非足接触终止率",
+      nonfoot_floor_rate: "非足触地终止率",
+      nonfoot_base_rate: "机身残差超限率",
+      nonfoot_hard_rate: "非足残差超限率",
+      nonfoot_peak_n: "非足触发峰值 · N",
+      lane_exit_rate: "跑出赛道率",
+      tilt_failure_rate: "倾斜终止率",
+      low_base_rate: "机身过低终止率",
+      toy_hit_rate: "曾碰玩具的回合比例",
+    };
+    const hasContacts = (s) => Object.keys(contactLabels).some((k) => Number.isFinite(s[k]));
+    const contactGuide = "终止标签可重叠，比例按有记录的结算回合加权。残差为总法向力减去地面法向力。玩具碰撞按局内发生过碰撞计。";
     const labels = {
       iteration: "最新轮次",
       level: "课程等级",
@@ -683,6 +696,7 @@
       precision_qualified: "逐局精准达标率",
       failure_rate: "失败率",
       timeout_rate: "超时率",
+      ...contactLabels,
       toy_events: "碰撞次数 / 局",
       toy_peak_n: "玩具碰撞最大力 · N",
       slip_m_s: "打滑 · m/s",
@@ -750,6 +764,8 @@
       整轮用时: ["previous_iter_wall_s", "collect_s", "update_s"],
       采样分析: ["profile_collect_ms", "profile_env_ms", "profile_tof_ms", "profile_terrain_ms", "profile_policy_ms", "profile_reset_ms", "profile_bootstrap_ms"],
       玩具与落足: ["toy_events", "toy_peak_n", "phase_mae", "slip_m_s"],
+      终止原因: ["failure_rate", "nonfoot_rate", "lane_exit_rate", "tilt_failure_rate", "low_base_rate", "toy_hit_rate"],
+      非足接触: ["nonfoot_rate", "nonfoot_floor_rate", "nonfoot_base_rate", "nonfoot_hard_rate", "nonfoot_peak_n"],
       玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
       混合课程: ["mix_toy", "active_toy", "active_walk", "active_stop", "toy_episodes", "collision_scale"],
       分组表现: ["walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate"],
@@ -779,7 +795,10 @@
       ["toys", "玩具课程"],
     ]);
     const toyCounts = [4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96];
-    const isMix = (s) => s.mixed_course === 1;
+    const isMix = (s) => s.mixed_course === 1 || (s.mixed_course == null && (
+      (Number.isFinite(s.mix_toy) && Number.isFinite(s.active_toy)) ||
+      ["walk_episodes", "stop_episodes", "toy_episodes"].every((k) => Number.isFinite(s[k]))
+    ));
     const mixGuide = "空场行走、空场停车、随机玩具并行训练。仅当前等级的玩具回合计入晋级窗口。";
     const stagedGuide = "空场行走 → 短程停车 → 全程停车 → L0 · 4 个玩具 → … → L11 · 96 个玩具";
     const odoOnly = (s) => s.odo_only === 1;
@@ -938,6 +957,7 @@
       ),
     );
     for (const key of [
+      ...Object.keys(contactLabels).filter((k) => k.endsWith("_rate")),
       "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
       "walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate",
       "curriculum_primary", "curriculum_qualified", "curriculum_primary_min", "curriculum_qualified_min",
@@ -963,7 +983,7 @@
       return num(v, Math.abs(v) < 0.1 ? 4 : 2);
     }
     const displayStage = (s) => isMix(s) ? "混合课程" : fmt("stage", s.stage);
-    const visibleLabel = (k, s) => isMix(s) || !(k in mixLabels);
+    const visibleLabel = (k, s) => (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels));
     const date = () => new Date().toLocaleString("zh-CN", { hour12: false });
     let index = { runs: [], gpus: {} },
       runs = [],
@@ -1117,6 +1137,8 @@
         );
       if (s.rear_clean_min > 0)
         mini.push(["precision_qualified", "逐局精准达标率"]);
+      if (hasContacts(s))
+        mini.push(["nonfoot_rate", "非足接触终止"], ["lane_exit_rate", "跑出赛道"], ["toy_hit_rate", "曾碰玩具"]);
       if (Number.isFinite(s.selected_tracked))
         mini.push(
           ["placement_moving_touchdowns", "运动中落地数"],
@@ -1190,6 +1212,9 @@
         '<div class="mini">' +
         mini.map(([k, t]) => "<div><small>" + t + "</small><b>" + f(k) + "</b></div>").join("") +
         "</div>" +
+        (hasContacts(s) ? '<small>非足接触可重叠 · 触地 ' + f("nonfoot_floor_rate") +
+          "　机身残差超限 " + f("nonfoot_base_rate") + "　非足残差超限 " + f("nonfoot_hard_rate") +
+          "　触发峰值 " + f("nonfoot_peak_n") + " N</small>" : "") +
         (odoOnly(s) ? "" : '<div class="dim" style="margin-top:12px">首批 KL ' +
         f("first_kl") +
         "　已采纳 " +
@@ -1393,7 +1418,8 @@
         "每 5 秒刷新 · " +
         index.active_seconds +
         " 秒内写入视为活跃 · 续训、阶段切换或采样与优化配置变化会切分训练段。自适应学习率变化不切段。缺失值用 — 表示。回合指标按结算数加权，阶段、等级、玩具数和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。" +
-        (runs.some((r) => isMix(r.summary)) ? "混合课程分组表现按各组结算数加权，目标与实际环境占比均取末轮。混合课程中的常规回合指标仅统计玩具组。" : "");
+        (runs.some((r) => isMix(r.summary)) ? "混合课程分组表现按各组结算数加权，目标与实际环境占比均取末轮。混合课程中的常规回合指标仅统计玩具组。" : "") +
+        (runs.some((r) => hasContacts(r.summary)) ? contactGuide : "");
       setCopyEnabled(runs.some((r) => r.summary.rows));
     }
     const get = async (url) => {
@@ -1481,6 +1507,9 @@
         ["主指标含义", (r) => gateNames(r.summary)[0]],
         ["合格指标含义", (r) => gateNames(r.summary)[1]],
         ["玩具合格条件", (r) => qualification(r.summary)],
+        ...(data.some((r) => hasContacts(r.summary)) ? [
+          ["接触与终止统计口径", (r) => hasContacts(r.summary) ? contactGuide : ""],
+        ] : []),
         ...Object.entries(allLabels).filter(([key]) => data.some((r) =>
           visibleLabel(key, r.summary) && (!onlyOdo || key in r.summary))).map(([key, label]) => [
           label,
@@ -1497,6 +1526,7 @@
         "LoNG · T1 训练进度与效果　" + date(),
         "回合比例按结算数加权，里程计平移误差按有效验证片段数加权。" +
           (data.every((r) => odoOnly(r.summary)) ? "" : "落足指标按对应落地数加权，PFF Brier 仅统计有效样本，KL 触发值只统计有记录的拒绝批次。"),
+        ...(data.some((r) => hasContacts(r.summary)) ? [contactGuide] : []),
       ];
       for (const r of data) {
         const s = r.summary;

@@ -379,6 +379,10 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 values = [r[key] for r in records if key in r]
                 if values:
                     metrics[key]=sum(values)/len(values)
+            if "toy" in cfg:
+                from .isaac.contact_audit import contact_metrics
+
+                metrics.update(contact_metrics(records))
             if any("toy_peak_n" in r for r in records):
                 metrics["toy_peak_n"]=max(r.get("toy_peak_n",0) for r in records)
             if "placement" in cfg or "pff" in cfg:

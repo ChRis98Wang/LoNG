@@ -1,11 +1,12 @@
 """One append-only experiment record per toy training launch or resume."""
 import hashlib
 import json
+import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-EXPERIMENT_ID = "T1-20261227-14"
+EXPERIMENT_ID = "T1-20261227-17"
 
 
 def _revision(root):
@@ -64,6 +65,7 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "effective_seed": train["seed"] + start,
         "scene": toy.get("scene", {}).get("name", "curriculum"),
         "staged": staged,
+        "contact_pair_trace": os.environ.get("LONG_CONTACT_PAIRS") == "1",
         "course_profile": schedule.get("profile", "default"),
         "random_shapes": toy.get("scene", {}).get("random_shapes", False),
         "course_limits": _select(schedule, "brake_limit full_limit brake_settle_rate full_settle_rate"),

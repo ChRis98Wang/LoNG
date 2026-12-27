@@ -2,6 +2,7 @@
 
 import torch
 
+from .contact_audit import ContactAudit
 from .task import DT
 
 # Within each group fields can overlap: e.g. excessive speed AND yaw rate.
@@ -42,7 +43,9 @@ _PEAKS = ("net_peak_n", "floor_peak_n", "residual_peak_n", "audit_peak_x_m", "lo
 class ToyAudit:
     """Keep reduced statistics on device. Read only completed rows before reset."""
 
-    def __init__(self, n, device):
+    def __init__(self, n, device, state=None):
+        self.contacts = ContactAudit(state) if state is not None else None
+
         def zeros(*shape):
             return torch.zeros(n, *shape, device=device)
 
@@ -66,14 +69,18 @@ class ToyAudit:
             self.failure,
         ):
             value[ids] = 0
+        if self.contacts is not None:
+            self.contacts.reset(ids)
         self.min_gap[ids] = torch.inf
         self.closest[ids, _SAMPLE.index("distance_m")] = torch.inf
 
     @torch.no_grad()
-    def observe(self, s, actor_goal, previous_hold, pose, net, floor, load):
+    def observe(self, s, actor_goal, previous_hold, pose, net, floor, load, impact=None):
         # 'actor_goal' and moving are from the action that produced this state.
         # Entry uses the actual latched signal, excluding terminal failed passes.
         ticks = s.episode_length_buf
+        if self.contacts is not None:
+            self.contacts.observe(ticks, net, floor, impact, load)
         yaw_rate = s.angular[:, 2].abs()
         sample = torch.stack(
             (
@@ -170,8 +177,12 @@ class ToyAudit:
             ),
             1,
         )
-        for values in packed[ids].tolist():
-            it = iter(values)
+        width = packed.shape[1]
+        packed = packed[ids]
+        if self.contacts is not None:
+            packed = torch.cat((packed, self.contacts.pack(ids)), 1)
+        for values in packed.cpu().numpy():
+            it = iter(values[:width].tolist())
             x, y, yaw, limit = (next(it) for _ in range(4))
             gap = next(it)
             row = {
@@ -201,4 +212,7 @@ class ToyAudit:
             row["blocked_ticks_after_entry"] = {name: int(next(it)) for name in BLOCKERS}
             row["hold_break_causes"] = {name: int(next(it)) for name in BLOCKERS}
             row["failure_causes"] = [name for name in FAILURES if next(it)]
+            if self.contacts is not None:
+                causes = row["failure_causes"]
+                row.update(self.contacts.details(values[width:], bool(causes), "nonfoot_contact" in causes))
             yield row

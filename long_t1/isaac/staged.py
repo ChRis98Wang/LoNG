@@ -3,6 +3,9 @@ import math
 
 from .task import DT
 
+FLOOR_HIT_N = 5.0
+BASE_HIT_N = 5.0
+
 
 def staged(cfg):
     return cfg.get("toy", {}).get("curriculum", {}).get("staged", False)
@@ -47,8 +50,8 @@ def nonfoot_failure(floor, residual, others, base_link, peak_limit):
     The floor filter and residual are [env, substep, link, xyz]. A light shank
     brush has a contact cost even when the task allows the episode to continue.
     """
-    floor_hit = (floor[:, 0, others].norm(dim=-1) > 5.0).any(-1)
-    body_hit = residual[:, :, base_link].norm(dim=-1).amax(1) > 5.0
+    floor_hit = (floor[:, 0, others].norm(dim=-1) > FLOOR_HIT_N).any(-1)
+    body_hit = residual[:, :, base_link].norm(dim=-1).amax(1) > BASE_HIT_N
     hard_hit = residual[:, :, others].norm(dim=-1).amax((1, 2)) > peak_limit
     return floor_hit | body_hit | hard_hit
 

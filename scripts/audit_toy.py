@@ -3,9 +3,11 @@
 import argparse
 import json
 import math
-from collections import Counter
+import os
+import sys
+from collections import Counter, defaultdict
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, median
 
 
 def newest(path):
@@ -28,7 +30,15 @@ def newest(path):
             yield json.loads(pending)
 
 
+def episode_stage(row):
+    """Recover stage for older rows saved before explicit stage labels."""
+    scene = row.get("scene", "")
+    return row.get("stage") or (scene.removeprefix("toy_empty_") if scene.startswith("toy_empty_") else "toys")
+
+
 def window(folder, samples, end=None):
+    if samples < 1:
+        raise ValueError("samples must be positive")
     metrics, total = [], 0
     for row in newest(folder / "metrics.jsonl"):
         i = row["iteration"]
@@ -54,8 +64,19 @@ def window(folder, samples, end=None):
             if row["iteration"] <= last:
                 episodes.append(row)
     counts = Counter(row["iteration"] for row in episodes)
-    if any(counts[m["iteration"]] != m["episodes"] for m in metrics):
-        raise ValueError("episode counts do not match metrics; check partial or duplicated iterations")
+    # Mixed training writes every lane to episodes.jsonl. Only toy lanes
+    # contribute to the standard episode rates and metrics["episodes"].
+    mixed = [m for m in metrics if m.get("mixed_course") == 1]
+    for m in metrics:
+        expected = m.get("all_episodes") if m.get("mixed_course") == 1 else m["episodes"]
+        if counts[m["iteration"]] != expected:
+            raise ValueError("episode counts do not match metrics; check partial or duplicated iterations")
+    if mixed:
+        episodes = [r for r in episodes if episode_stage(r) == "toys"]
+        toys = Counter(row["iteration"] for row in episodes)
+        for m in mixed:
+            if toys[m["iteration"]] != m["episodes"] or m.get("toy_episodes", m["episodes"]) != m["episodes"]:
+                raise ValueError("toy episode counts do not match mixed metrics")
     return metrics, episodes
 
 
@@ -71,10 +92,7 @@ def stage_rows(folder, stage, count=1024, end=None):
     for row in newest(folder / "episodes.jsonl"):
         if row["iteration"] > last:
             continue
-        scene = row.get("scene", "")
-        label = row.get("stage") or (scene.removeprefix("toy_empty_")
-                                     if scene.startswith("toy_empty_") else "toys")
-        if label == stage:
+        if episode_stage(row) == stage:
             rows.append(row)
             if len(rows) == count:
                 break
@@ -108,6 +126,107 @@ def totals(rows, key):
     return dict(c)
 
 
+def contact_report(rows):
+    """Compare overlapping terminal labels and sampled poses without imputing older logs."""
+    labelled = [r for r in rows if "failure_causes" in r]
+    nonfoot = [r for r in labelled if "nonfoot_contact" in r["failure_causes"]]
+    lane = [r for r in labelled if "lane_exit" in r["failure_causes"]]
+    if labelled:
+        both = sum("lane_exit" in r["failure_causes"] for r in nonfoot)
+        print(f"终止标签覆盖 {len(labelled)}/{len(rows)} 局  非足接触 {len(nonfoot)}  "
+              f"驶离赛道 {len(lane)}  同时触发 {both}  不含非足接触的越界 {len(lane) - both}")
+        variants = defaultdict(Counter)
+        for r in labelled:
+            if r.get("layout_variant") is not None:
+                counts = variants[r.get("scene"), r["layout_variant"]]
+                counts["episodes"] += 1
+                counts.update(set(r["failure_causes"]))
+        if variants:
+            print("场景与变体  回合 / 非足接触 / 越界（同变体可有不同平移）")
+            for (scene, variant), counts in sorted(variants.items(), key=lambda item: str(item[0])):
+                print(f"  {scene} #{variant}  {counts['episodes']} / {counts['nonfoot_contact']} / {counts['lane_exit']}")
+    if not any("nonfoot_triggers" in r or "first_toy_contact" in r or "failure_pose_trace" in r for r in rows):
+        print("缺少逐刚体触发、首次接触和终止姿态记录。")
+        return
+
+    timed = [r for r in rows if "first_toy_contact" in r]
+    touched = [r for r in timed if r["first_toy_contact"] is not None]
+    delays = [r["duration_s"] - r["first_toy_contact"]["time_s"] for r in touched
+              if r.get("reason") == "failure" and "duration_s" in r]
+    if timed:
+        print(f"玩具接触按非地面残差判定  时间记录覆盖 {len(timed)}/{len(rows)} 局  "
+              f"有接触 {len(touched)}  首次接触均值 s {avg(r['first_toy_contact']['time_s'] for r in touched)}  "
+              f"首次接触至失败均值 s {avg(delays)}（{len(delays)} 局）")
+        lane_timed = [r for r in lane if "first_toy_contact" in r]
+        if lane_timed:
+            print(f"越界前未记录玩具接触 {sum(r['first_toy_contact'] is None for r in lane_timed)}/{len(lane_timed)} 局")
+
+    detailed = [r for r in nonfoot if r.get("nonfoot_triggers")]
+    if nonfoot:
+        print(f"非足触发明细覆盖 {len(detailed)}/{len(nonfoot)} 局。floor 为地面，toy 有直接接触记录，"
+              "nonfloor_residual 仅有残差，对象未确认。")
+    if detailed:
+        rules = Counter()
+        pairs = defaultdict(list)
+        poses = defaultdict(list)
+        for r in detailed:
+            triggers = r["nonfoot_triggers"]
+            rules.update(sorted({event["rule"] for event in triggers}))
+            trace = r.get("failure_pose_trace") or []
+            for event in triggers:
+                key = event["rule"], event["link"], event["object"]
+                pairs[key].append(event)
+                if len(trace) >= 2 and math.isclose(trace[-1]["time_s"] - trace[-2]["time_s"], 0.02):
+                    poses[key].append((trace[-2], trace[-1]))
+        print("各规则涉及局数（可重叠）", dict(rules))
+        print("前 8 组  规则 / 刚体 / 触发对象  触发数  首次触发力中位 / 同刚体通道最大峰值 N  阈值 N  首次触发时间中位 s")
+        for (rule, link, obj), events in sorted(pairs.items(), key=lambda p: (-len(p[1]), p[0]))[:8]:
+            thresholds = sorted({e["threshold_n"] for e in events})
+            print(f"{rule} / {link} / {obj}  {len(events)}  "
+                  f"{median(e['force_n'] for e in events):.2f} / {max(e['peak_n'] for e in events):.2f}  "
+                  f"{'/'.join(f'{n:g}' for n in thresholds)}  {median(e['time_s'] for e in events):.4f}")
+            snapshots = poses[rule, link, obj]
+            if snapshots:
+                print(f"  终止前 20 ms → 终止  {len(snapshots)} 局  倾角中位 ° "
+                      f"{median(a['tilt_deg'] for a, b in snapshots):.1f} → {median(b['tilt_deg'] for a, b in snapshots):.1f}  "
+                      f"高度中位 m {median(a['height_m'] for a, b in snapshots):.3f} → {median(b['height_m'] for a, b in snapshots):.3f}")
+        row, event = max(((r, e) for r in detailed for e in r["nonfoot_triggers"]), key=lambda p: p[1]["peak_n"])
+        path = event.get("partner_path")
+        partner = f"  触发形状 {path}" if path else ""
+        if "peak_object" in event:
+            partner += f"  峰值对象 {event.get('peak_partner_path', event['peak_object'])}"
+        peak_time = event.get("peak_time_s")
+        peak_at = f"  峰值时间 {peak_time:.4f} s" if peak_time is not None else ""
+        print(f"峰值最大样本  轮次 {row.get('iteration', '—')}  环境 {row.get('env', '—')}  变体 {row.get('layout_variant', '—')}  "
+              f"{event['rule']} / {event['link']} / {event['object']}  "
+              f"首次触发 {event['time_s']:.4f} s  物理子步 {event['substep']}  "
+              f"触发力 {event['force_n']:.2f} N  峰值 {event['peak_n']:.2f} N{peak_at}{partner}")
+        trace = row.get("failure_pose_trace") or []
+        if trace and all("roll_deg" in p and "pitch_deg" in p for p in trace):
+            print("该局快照（时间 s / 横滚 ° / 俯仰 ° / 离地高度 m）",
+                  " → ".join(f"{p['time_s']:.3f} / {p['roll_deg']:.1f} / {p['pitch_deg']:.1f} / {p['height_m']:.3f}"
+                             for p in trace))
+
+    for title, group in (("非足接触", nonfoot), ("驶离赛道", lane)):
+        observed = [r for r in group if r.get("failure_pose_trace")]
+        traces = [r["failure_pose_trace"] for r in observed]
+        if not traces:
+            continue
+        end = [trace[-1] for trace in traces]
+        print(f"{title}终止位姿覆盖 {len(end)}/{len(group)} 局  "
+              f"终止 X 均值 m {avg(p['base_x_m'] for p in end)}  "
+              f"最大 X 均值 m {avg(r.get('audit_peak_x_m') for r in observed)}")
+        if group is lane:
+            print(f"越界方向 +Y / -Y  {sum(p['base_y_m'] > 0 for p in end)} / "
+                  f"{sum(p['base_y_m'] < 0 for p in end)}  横向速度绝对值均值 m/s {avg(abs(p['vy_m_s']) for p in end)}")
+        paired = [t for t in traces if len(t) > 1]
+        if paired:
+            print(f"{title}姿态配对 {len(paired)} 局  最早快照至终止平均间隔 s "
+                  f"{avg(t[-1]['time_s'] - t[0]['time_s'] for t in paired)}  各项均值（前 → 终止）")
+            for name, key in (("倾角 °", "tilt_deg"), ("离地高度 m", "height_m")):
+                print(f"{name}  {avg(t[0][key] for t in paired)} → {avg(t[-1][key] for t in paired)}")
+
+
 def check_goal(r):
     goal = (r["goal_x_m"], r["goal_y_m"])
     if "goal" in r and math.dist(r["goal"], (*goal, r["goal_yaw_rad"])) > 1e-5:
@@ -132,6 +251,8 @@ def check_goal(r):
 
 def report(rows, metrics=()):
     if metrics:
+        if any(m.get("mixed_course") == 1 for m in metrics):
+            print("混合课程的样本和耗时覆盖全部环境，下列回合指标仅统计玩具。")
         n = sum(m["samples"] for m in metrics)
         seconds = sum(m["collect_s"] + m["update_s"] for m in metrics)
         stops = [m for m in metrics if m["kl_stop"]]
@@ -162,6 +283,7 @@ def report(rows, metrics=()):
     )
     if not rows:
         return
+    contact_report(rows)
     print("到达 / 航向达标 / 站稳", *(sum(r[k] for r in rows) for k in ("reached", "captured", "settled")))
     print(
         "终局距离 m", avg(r["distance_m"] for r in rows), "碰撞事件/局", avg(r["toy_events"] for r in rows)
@@ -270,6 +392,36 @@ def report(rows, metrics=()):
             )
 
 
+def probe(checkpoint, args):
+    """Run an independent, deterministic-actor evaluation. No training logs or output files."""
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from long_t1.isaac.evaluate import evaluate
+
+    def show(rows):
+        if rows:
+            print(f"存档轮次 {rows[0]['iteration']}  评估种子 {args.seed}")
+        report(rows)
+
+    old = os.environ.get("LONG_CONTACT_PAIRS")
+    try:
+        os.environ["LONG_CONTACT_PAIRS"] = "1"
+        print(f"独立评估  {checkpoint}  {args.scene}  {args.probe} 局  "
+              f"布局种子 {args.layout_seed}  DR {args.dr_mode}  采用存档主增益")
+        summary = evaluate(
+            checkpoint, scene=args.scene, episodes=args.probe, device=args.device,
+            seed=args.seed, layout_seed=args.layout_seed, dr_mode=args.dr_mode,
+            episode_report=show,
+        )
+        print("评估汇总", json.dumps(summary, ensure_ascii=False, allow_nan=False))
+    finally:
+        if old is None:
+            os.environ.pop("LONG_CONTACT_PAIRS", None)
+        else:
+            os.environ["LONG_CONTACT_PAIRS"] = old
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("runs", nargs="+", type=Path, help="toy run directories or evaluation JSON files")
@@ -278,7 +430,19 @@ def main():
     window_args.add_argument("--stage", choices=("walk", "brake", "full", "toys"))
     p.add_argument("--recent-episodes", type=int, help="Last N episodes of --stage (default 1024)")
     p.add_argument("--end", type=int, help="last training iteration, inclusive")
+    window_args.add_argument("--probe", type=int, metavar="N", help="Evaluate one .pt on N Isaac Lab worlds with direct Newton partner IDs")
+    p.add_argument("--scene", default="toy_l0_4", help="Fixed scene for --probe")
+    p.add_argument("--device", default="cuda:0", help="Device for --probe")
+    p.add_argument("--dr-mode", choices=("checkpoint", "clean", "full"), default="checkpoint")
+    p.add_argument("--layout-seed", type=int, default=2026)
+    p.add_argument("--seed", type=int, default=3029)
     args = p.parse_args()
+    if args.probe is not None:
+        if args.probe < 1 or len(args.runs) != 1 or args.runs[0].suffix != ".pt":
+            p.error("--probe requires a positive count and one .pt checkpoint")
+        if args.end is not None or args.recent_episodes is not None:
+            p.error("Log window options do not apply to --probe")
+        return probe(args.runs[0], args)
     if args.recent_episodes is not None and (not args.stage or args.recent_episodes < 1):
         p.error("--recent-episodes requires --stage and a positive count")
     for path in args.runs:
