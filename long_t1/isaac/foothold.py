@@ -70,7 +70,7 @@ class ToySignals:
         rear2 = (radial.square() + axial.square()).masked_fill(empty, torch.inf)
         return torch.cat((front, rear2.amin(-1).sqrt()), dim=-1)
 
-    def update(self, mask, load, feet, boxes, base, goal, reached, failed):
+    def update(self, mask, load, feet, boxes, base, goal, reached, failed, *, link_gap=None):
         cfg = self.cfg
         load = load * mask
         touching = load > cfg.get("collision_force_threshold_n", 0.5)
@@ -86,6 +86,9 @@ class ToySignals:
         # Shape only the approach. Newton's measured forces determine events.
         d = self.clearance(feet, boxes)
         self.foot_clearance = d  # reuse for exposure diagnostics without a second geometry pass
+        if link_gap is not None:
+            # Preserve the historical foot-only audit column.
+            d = torch.minimum(d, link_gap)
         warn = cfg.get("proximity_warn_dist_m", 0.08)
         peak = cfg.get("proximity_peak_dist_m", 0.01)
         self.near = ((warn - d) / max(warn - peak, 1.0e-6)).clamp(0, 1).mean(1) * mask

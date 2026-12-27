@@ -608,6 +608,18 @@
       toy_hit_rate: "曾碰玩具的回合比例",
     };
     const hasContacts = (s) => Object.keys(contactLabels).some((k) => Number.isFinite(s[k]));
+    const legLabels = {
+      leg_attempts: "每腿首次选点尝试数",
+      leg_accepted: "接受的落点命令数",
+      leg_accept_rate: "选点接受率",
+      leg_supervised: "整腿监督样本数",
+      leg_positive: "整腿碰撞阳性数",
+      leg_positive_rate: "整腿实测碰撞率",
+      leg_predicted: "整腿预测碰撞概率均值",
+      leg_event_brier: "整腿碰撞 Brier",
+    };
+    const hasLeg = (s) => s.leg_trial || Object.keys(legLabels).some((k) => Number.isFinite(s[k]));
+    const legGuide = "按每条腿首次锁定计一次尝试，混合课程只统计玩具区。整腿样本数为窗口合计，碰撞率、预测概率和 Brier 按各自有记录的监督样本数加权。";
     const contactGuide = "终止标签可重叠，比例按有记录的结算回合加权。残差为总法向力减去地面法向力。玩具碰撞按局内发生过碰撞计。";
     const labels = {
       iteration: "最新轮次",
@@ -697,6 +709,7 @@
       failure_rate: "失败率",
       timeout_rate: "超时率",
       ...contactLabels,
+      ...legLabels,
       toy_events: "碰撞次数 / 局",
       toy_peak_n: "玩具碰撞最大力 · N",
       slip_m_s: "打滑 · m/s",
@@ -766,6 +779,7 @@
       玩具与落足: ["toy_events", "toy_peak_n", "phase_mae", "slip_m_s"],
       终止原因: ["failure_rate", "nonfoot_rate", "lane_exit_rate", "tilt_failure_rate", "low_base_rate", "toy_hit_rate"],
       非足接触: ["nonfoot_rate", "nonfoot_floor_rate", "nonfoot_base_rate", "nonfoot_hard_rate", "nonfoot_peak_n"],
+      整腿碰撞: Object.keys(legLabels),
       玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
       混合课程: ["mix_toy", "active_toy", "active_walk", "active_stop", "toy_episodes", "collision_scale"],
       分组表现: ["walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate"],
@@ -787,7 +801,7 @@
       stop_kl_p95: "触发早停 KL P95",
       stop_kl_max: "触发早停 KL 最大值",
     };
-    const allLabels = { stage: "训练阶段", ...labels, ...summaryLabels };
+    const allLabels = { stage: "训练阶段", leg_trial: "整腿实验", ...labels, ...summaryLabels };
     const stageLabels = new Map([
       ["walk", "空场行走"],
       ["brake", "短程刹停"],
@@ -958,6 +972,7 @@
     );
     for (const key of [
       ...Object.keys(contactLabels).filter((k) => k.endsWith("_rate")),
+      "leg_accept_rate", "leg_positive_rate", "leg_predicted",
       "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
       "walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate",
       "curriculum_primary", "curriculum_qualified", "curriculum_primary_min", "curriculum_qualified_min",
@@ -972,6 +987,7 @@
         : "—";
     function fmt(k, v) {
       if (k === "stage") return stageLabels.get(v) ?? "—";
+      if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
       if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";
       if (pct.has(k)) return num(v * 100, 1) + "%";
@@ -983,7 +999,8 @@
       return num(v, Math.abs(v) < 0.1 ? 4 : 2);
     }
     const displayStage = (s) => isMix(s) ? "混合课程" : fmt("stage", s.stage);
-    const visibleLabel = (k, s) => (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels));
+    const visibleLabel = (k, s) => (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels))
+      && (hasLeg(s) || !(k === "leg_trial" || k in legLabels));
     const date = () => new Date().toLocaleString("zh-CN", { hour12: false });
     let index = { runs: [], gpus: {} },
       runs = [],
@@ -1139,6 +1156,8 @@
         mini.push(["precision_qualified", "逐局精准达标率"]);
       if (hasContacts(s))
         mini.push(["nonfoot_rate", "非足接触终止"], ["lane_exit_rate", "跑出赛道"], ["toy_hit_rate", "曾碰玩具"]);
+      if (hasLeg(s))
+        mini.push(["leg_trial", "整腿实验"], ...Object.entries(legLabels));
       if (Number.isFinite(s.selected_tracked))
         mini.push(
           ["placement_moving_touchdowns", "运动中落地数"],
@@ -1212,6 +1231,7 @@
         '<div class="mini">' +
         mini.map(([k, t]) => "<div><small>" + t + "</small><b>" + f(k) + "</b></div>").join("") +
         "</div>" +
+        (hasLeg(s) ? "<small>" + legGuide + "</small>" : "") +
         (hasContacts(s) ? '<small>非足接触可重叠 · 触地 ' + f("nonfoot_floor_rate") +
           "　机身残差超限 " + f("nonfoot_base_rate") + "　非足残差超限 " + f("nonfoot_hard_rate") +
           "　触发峰值 " + f("nonfoot_peak_n") + " N</small>" : "") +
@@ -1510,6 +1530,9 @@
         ...(data.some((r) => hasContacts(r.summary)) ? [
           ["接触与终止统计口径", (r) => hasContacts(r.summary) ? contactGuide : ""],
         ] : []),
+        ...(data.some((r) => hasLeg(r.summary)) ? [
+          ["整腿统计口径", (r) => hasLeg(r.summary) ? legGuide : ""],
+        ] : []),
         ...Object.entries(allLabels).filter(([key]) => data.some((r) =>
           visibleLabel(key, r.summary) && (!onlyOdo || key in r.summary))).map(([key, label]) => [
           label,
@@ -1527,6 +1550,7 @@
         "回合比例按结算数加权，里程计平移误差按有效验证片段数加权。" +
           (data.every((r) => odoOnly(r.summary)) ? "" : "落足指标按对应落地数加权，PFF Brier 仅统计有效样本，KL 触发值只统计有记录的拒绝批次。"),
         ...(data.some((r) => hasContacts(r.summary)) ? [contactGuide] : []),
+        ...(data.some((r) => hasLeg(r.summary)) ? [legGuide] : []),
       ];
       for (const r of data) {
         const s = r.summary;

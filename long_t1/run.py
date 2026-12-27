@@ -86,7 +86,14 @@ def make_model(cfg, device):
             raise ValueError("Incompatible placement checkpoint or competing Risk Field")
         if not cfg["phase"]["encode_duty"] and cfg["phase"]["duty"] != 0.6:
             raise ValueError("Non-default duty requires encoded gait phase")
+    trial = cfg.get("leg_trial")
+    if trial is not None:
+        expected = {"precision": "locked", "geometry": "spatial", "field": "spatial"}
+        if (expected.get(trial) != control or not placement or placement["method"] != "clearance"
+                or cfg.get("leg_schema") != "leg19-v1"):
+            raise ValueError("Invalid V19 leg experiment or incompatible checkpoint")
     model = LoNG(
+        leg_trial=trial,
         hidden=train["hidden"], initial_std=train["initial_std"], foothold_control=control,
         use_risk_field="toy" in cfg and placement is None,
         placement_method=placement["method"] if placement is not None else None,

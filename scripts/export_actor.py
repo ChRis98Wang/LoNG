@@ -44,6 +44,8 @@ class Actor(nn.Module):
 def _load(checkpoint):
     ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = ckpt["config"]
+    if cfg.get("leg_trial") == "precision":
+        raise ValueError("The V19 random-command diagnostic is not an autonomous actor")
     if "pff" in cfg:
         raise ValueError("PFF has separate state and inputs. Use scripts.export_pff.")
     if "toy" not in cfg or cfg.get("actor_schema") != "t1-odo-z-v1":

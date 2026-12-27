@@ -269,7 +269,7 @@ class LoNG(nn.Module):
 
     def __init__(self, hidden: int = 512, initial_std: float = 1.0,
                  use_risk_field: bool = False, risk_residual_scale: float = 0.15,
-                 placement_method=None, action_scale=(0.20, 0.28, 0.32), foothold_control="free"):
+                 placement_method=None, action_scale=(0.20, 0.28, 0.32), foothold_control="free", leg_trial=None):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
@@ -293,9 +293,14 @@ class LoNG(nn.Module):
         self.locked = foothold_control != "free"
         self._lock_route = None
         self.placement = None
-        if self.locked:
-            self.placement = LockedPlacementHead(hidden, placement_method, action_scale,
-                                                 spatial=foothold_control == "spatial")
+        if leg_trial in ("geometry", "field"):
+            from .leg_field import LegPlacementHead
+            self.placement = LegPlacementHead(hidden, action_scale, empirical=leg_trial == "field")
+        elif self.locked:
+            self.placement = LockedPlacementHead(
+                hidden, placement_method, action_scale,
+                spatial=foothold_control == "spatial", whole_leg=leg_trial == "precision",
+            )
         elif placement_method is not None:
             self.placement = PlacementHead(hidden, placement_method, action_scale)
         self._seq_placement = None
@@ -348,6 +353,8 @@ class LoNG(nn.Module):
             placement, delta, lock, route, decision, nominal = self.placement.execute(
                 y, obs, state, done, mean, replay=replay
             )
+            if trace is not None and getattr(self.placement, "event", None) is not None:
+                self.placement.collection_logits = placement[0, ..., 50:].detach()
             recurrent = torch.cat((recurrent, lock))
             if trace is not None:
                 trace.propose_lock(obs, decision, nominal)

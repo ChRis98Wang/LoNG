@@ -38,6 +38,8 @@ _CAP = 300
 class PlacementTrace:
     def __init__(self, n, device, *, score_policy=False):
         self.score_policy = score_policy
+        self.freeze_world = False  # V19 only. The actor still uses its own odometry.
+        self._lock_active = self._lock_xy = None
         self.choice = None
         self.n = n
         self.proposal = None
@@ -56,6 +58,9 @@ class PlacementTrace:
 
     def reset(self, ids):
         # Discard unfinished swings too. Do not touch surviving lanes.
+        if self._lock_active is not None:
+            self._lock_active[ids] = False
+            self._lock_xy[ids] = 0
         reset = (self.envs == ids.reshape(1, -1)).any(1, keepdim=True)
         self.count.masked_fill_(reset, 0)
         self.release.masked_fill_(reset[..., None], 0)
@@ -112,7 +117,19 @@ class PlacementTrace:
         proposed = xy + candidate @ rotation
         if self.score_policy:
             # Use simulated pose only to score the outcome, never to change an action.
-            self.choice = LockedChoice(proposed, gate > 0, attempt[0]) if attempt else (proposed, gate > 0)
+            point = proposed
+            if self.freeze_world and attempt:
+                # All environments, even when n=0 sampled traces. Anchor at
+                # acquisition, before odometry can drift ahead of liftoff.
+                active = attempt[0]
+                if self._lock_active is None:
+                    self._lock_active = torch.zeros_like(active)
+                    self._lock_xy = torch.zeros_like(proposed)
+                onset = active & ~self._lock_active
+                self._lock_xy = torch.where(onset[..., None], proposed, self._lock_xy)
+                self._lock_active = active
+                point = self._lock_xy
+            self.choice = LockedChoice(point, gate > 0, attempt[0]) if attempt else (point, gate > 0)
         if not self.n:
             return
         batch = slice(0, self.n)
@@ -142,6 +159,11 @@ class PlacementTrace:
             # A fresh physical release invalidates even a one-tick false release.
             self.lock[..., 0].masked_fill_(first[:n], -1)
             snapshot = torch.cat((tick[..., None], self.onset[..., None], self.commanded), -1)
+            if self.freeze_world:
+                # Keep the current projection in at_release and before_impact
+                # so candidate_shift_m can still expose transport error.
+                col = 2 + _DECISION.index("candidate_x")
+                snapshot[..., col:col + 2] = self.choice.point[:n]
             torch.where(match[:n, :, None], snapshot, self.lock, out=self.lock)
         release = torch.cat(
             (

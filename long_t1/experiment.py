@@ -6,7 +6,7 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-EXPERIMENT_ID = "T1-20261227-18"
+EXPERIMENT_ID = "T1-20261227-19"
 
 
 def _revision(root):
@@ -48,7 +48,8 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "experiment_id": EXPERIMENT_ID if staged else "legacy",
         "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
-        "method": method,
+        "method": ("leg19-" + cfg["leg_trial"]) if cfg.get("leg_trial") else method,
+        "leg_trial": cfg.get("leg_trial"),
         "gru_odom": cfg.get("gru_odom"),
         "toy_transfer": cfg.get("toy_transfer"),
         "spatial_ttl_s": cfg.get("spatial_ttl_s", 6.0) if cfg.get("foothold_control") == "spatial" else None,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.utils.math import matrix_from_quat
@@ -19,7 +21,7 @@ from ..staged import distance_gate, nonfoot_failure, staged
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
 from ..toy_world import TOY_COUNTS
-from ..world import FEET, WHEELS, courses, specification
+from ..world import FEET, LEGS, WHEELS, courses, specification
 
 
 def task_state(env: ManagerBasedRLEnv) -> T1State:
@@ -39,6 +41,7 @@ class T1State:
     scenes = SCENES
     mixed = False
     knee_trial = None
+    leg_trial = None
 
     def courses(self, settings):
         self.scene_name = settings["task"]["scene"]
@@ -67,6 +70,13 @@ class T1State:
         self.device, self.num_envs = env.device, env.num_envs
         cfg = env.cfg
         settings = cfg.settings
+        self.leg_trial = settings.get("leg_trial")
+        if self.leg_trial == "precision":
+            # The command stream has its own RNG, independent of layout and DR.
+            self._command_rng = torch.Generator(device=self.device).manual_seed(cfg.seed + 19001)
+            self._command_grid = torch.tensor([6, 7, 8, 11, 13, 16, 17, 18], device=self.device)
+            self._requested = torch.full((self.num_envs, 4), 12, device=self.device)
+            self._armed = torch.zeros_like(self._requested, dtype=torch.bool)
         self.scene = env.scene
         validate_mount(self.scene.env_prim_paths[0], settings["camera"])
         self.staged = staged(settings)
@@ -95,11 +105,16 @@ class T1State:
                 self.labeler = PFFLabels(boxes, self.device, PhaseConfig(**settings["phase"]))
                 self.has_toys = (boxes[..., 4] > 0).any(1).to(self.device)
             else:
-                self.labeler = PlacementLabels(boxes, self.device, settings["placement"]["method"])
+                self.labeler = PlacementLabels(
+                    boxes, self.device, settings["placement"]["method"],
+                    whole_leg=self.leg_trial in ("geometry", "field"),
+                )
             self.placement = PlacementTracker(self.num_envs, self.device, precision=self.rear_clean_min is not None)
             trace_n = min(self.num_envs, int(os.getenv("LONG_TRACE_ENVS", "2")))
             if trace_n > 0 or self.staged:
                 self.placement_trace = PlacementTrace(max(0, trace_n), self.device, score_policy=self.staged)
+                self.placement_trace.record_outcomes = self.leg_trial == "field"
+                self.placement_trace.freeze_world = bool(self.leg_trial)
         self.offsets = offsets.to(self.device)
         self._courses = boxes.to(self.device)
         self._robot = self.scene["robot"]
@@ -118,6 +133,14 @@ class T1State:
         if "BASELINK" not in sensors or len(self._robot.joint_names) != 14:
             raise RuntimeError(f"Unexpected T1 articulation or contact sensor names {sensors}")
         self.base_link = sensors.index("BASELINK")
+        if self.leg_trial:
+            members = [[i for i, name in enumerate(sensors) if name.startswith(leg + "_")] for leg in LEGS]
+            if any(len(group) != 4 for group in members):
+                raise RuntimeError(f"Expected four sensed links per leg, got {sensors}")
+            self.leg_indices = torch.tensor(members, device=device)
+        if self.leg_trial in ("geometry", "field"):
+            knees, _ = self._robot.find_bodies([leg + "_KNEE_Link" for leg in LEGS], preserve_order=True)
+            self.knee_links = torch.tensor([*knees, *knees[2:]], device=device)
         others = [i for i, name in enumerate(sensors) if name not in FEET]
         self.legs, self.wheels, self.feet, self.soles, self.others = (
             torch.tensor(ids, device=device, dtype=torch.long) for ids in (legs, wheels, feet, soles, others)
@@ -212,6 +235,20 @@ class T1State:
             self._reset_ids = None
         return self._obs[key]
 
+    def _step_command(self, features, reset_ids):
+        """Request one noncentral offset per swing, in the actor's local lattice."""
+        sine, cosine = features.reshape(-1, 4, 2).unbind(-1)
+        phase = (torch.atan2(sine, cosine) / math.tau).remainder(1)
+        window = (phase >= 0.53) & (sine.square() + cosine.square() > 1e-8)
+        if reset_ids is not None:
+            self._armed[reset_ids] = False
+            self._requested[reset_ids] = 12
+        slots = torch.randint(8, window.shape, generator=self._command_rng, device=self.device)
+        self._requested = torch.where(window & ~self._armed, self._command_grid[slots], self._requested)
+        self._armed = window
+        index = self._requested.float()
+        return torch.stack((index, torch.ones_like(index)), -1)
+
     def _observe(self, reset_ids=None, advance=True):
         data = self._robot.data
         root = data.root_link_pose_w.torch
@@ -278,6 +315,8 @@ class T1State:
             )
         extra = {}
         clock = self.clock.observe()
+        if self.leg_trial == "precision" and (reset_ids is not None or not advance):
+            extra["step_request"] = self._step_command(clock.features, reset_ids)
         if self.experimental:
             ids = reset_ids if advance or reset_ids is not None else self.levels[:0]
             sensors, command = clean[:, 3:], self.goals
@@ -342,7 +381,7 @@ class T1State:
                     if advance else torch.zeros_like(candidates)
                 )
             # Bootstrap does not require targets from an unsupervised selector.
-            self.placement.precision = self.rear_clean_min is not None and not empty_stage
+            self.placement.precision = bool(self.leg_trial) or (self.rear_clean_min is not None and not empty_stage)
             label_pos, label_feet = pos, feet
             if self.layouts is not None and not empty_stage:
                 label_pos, label_feet = self.layouts.label_inputs(pos, feet)
@@ -371,7 +410,12 @@ class T1State:
                 self.placement_valid = torch.ones_like(candidates[..., 12, 0], dtype=torch.bool)
                 ref = candidates[..., 12, :]
             else:
-                index, self.placement_valid = self.lattice.reference_index(labels)
+                if self.leg_trial in ("geometry", "field"):
+                    # Never score an obstructed swing as an available reference.
+                    from ...leg_field import geometric_reference
+                    index, self.placement_valid = geometric_reference(self.lattice, labels)
+                else:
+                    index, self.placement_valid = self.lattice.reference_index(labels)
                 ref = candidates.gather(2, index[..., None, None].expand(-1, -1, 1, 2)).squeeze(2)
             dx, dy = ref.unbind(-1)
             self.placement_target = pos[:, None, :2] + torch.stack(
@@ -412,6 +456,8 @@ class T1State:
         self._obs = self._observe()
         self.phase = self.clock.step(self.moving, None if self.experimental else self.force > 5)
         self._obs["phase"] = self.phase.features
+        if self.leg_trial == "precision":
+            self._obs["step_request"] = self._step_command(self.phase.features, None)
         self.near = self.distance <= self.task["pos_tol_m"]
         self.failed = (self.tilt > 0.5) | (self.height < 0.21) | self.outside
         if not self.staged:
@@ -442,16 +488,26 @@ class T1State:
                 impact.masked_fill_(~self.toy_rows[:, None, None], 0.0)
             load = impact.amax((1, 2))
             if self.placement is not None:
+                leg_load = (impact.amax(1)[:, self.leg_indices].amax(-1) if self.leg_trial
+                            else impact[:, :, self.soles].amax(1))
                 self.placement.update(
                     self.foot_pos, self.force, self.placement_target, self.placement_valid,
-                    impact[:, :, self.soles].amax(1), self.moving,
+                    leg_load, self.moving,
                     trace=self.placement_trace, ticks=self.episode_length_buf,
                     choice=self.placement_trace.choice if self.placement_trace is not None else None,
                 )
             if self.signals.cfg.get("terminate_on_toy_contact", False):
                 self.failed |= mask & (load > self.signals.cfg["collision_force_threshold_n"])
+            link_gap = None
+            if self.leg_trial in ("geometry", "field"):
+                pose = self._robot.data.body_link_pose_w.torch[:, self.knee_links]
+                origin = self.origin if self.layouts is None else self.origin + self.layouts.shift
+                link_gap = self.labeler.leg_geometry.link_clearance(
+                    self.geometry_rows, pose[..., :3] - origin[:, None], matrix_from_quat(pose[..., 3:])
+                )
             self.signals.update(
-                mask, load, self.foot_pos, self.active_boxes, self.pos, self.goals, self.near, self.failed
+                mask, load, self.foot_pos, self.active_boxes, self.pos, self.goals, self.near, self.failed,
+                link_gap=link_gap,
             )
         pose = self.near & (self.heading.abs() <= self.task["yaw_tol_rad"]) & ~self.failed
         self.arrived |= self.near

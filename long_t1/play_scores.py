@@ -68,8 +68,13 @@ def act_with_scores(model, obs, state, trace=None):
     if placement is None or head.method not in ("probability", "swing", "clearance"):
         return mean[0], new, "none", None, None
     raw = placement[0, 0]
+    if getattr(head, "event", None) is not None:
+        # Executed-event estimates at current candidates, before safety masks.
+        return mean[0], new, "probability", raw[..., 2 * N_GRID:].sigmoid(), None
     if head.method == "clearance":
-        scores = MAX_GAP * raw.tanh()
+        if getattr(head, "whole_leg", False) and head.local is None:
+            return mean[0], new, "none", None, None  # Command-only diagnostic.
+        scores = MAX_GAP * raw[..., :N_GRID].tanh()
     elif head.method == "swing":
         land, swing = raw.sigmoid().split(N_GRID, -1)
         scores = torch.maximum(land, swing)

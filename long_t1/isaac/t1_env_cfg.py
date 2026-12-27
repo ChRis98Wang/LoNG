@@ -226,6 +226,10 @@ class T1EnvCfg(ManagerBasedRLEnvCfg):
                 control = self.settings.get("foothold_control", "free")
                 if control in ("locked", "spatial"):
                     self.observations.policy.odom_pose = ObsTerm(func=mdp.snapshot, params={"key": "odom_pose"})
+                if self.settings.get("leg_trial") == "precision":
+                    self.observations.policy.step_request = ObsTerm(
+                        func=mdp.snapshot, params={"key": "step_request"}
+                    )
                 if control == "spatial":
                     self.observations.policy.foothold_map = ObsTerm(
                         func=mdp.snapshot, params={"key": "foothold_map"}

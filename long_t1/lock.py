@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from .angles import safe_atan2
 from .isaac.world import specification
+from .leg_servo import leg_correction
 from .odometry import foot_centres, rotation
 from .placement import PlacementHead, swing_gate
 
@@ -32,8 +33,9 @@ def mirror_route(route):
 class LockedPlacementHead(PlacementHead):
     """One proposal per encoded swing, with 50 Hz proprioceptive feedback."""
 
-    def __init__(self, hidden, method, scale, spatial):
+    def __init__(self, hidden, method, scale, spatial, whole_leg=False):
         super().__init__(hidden, method, scale)
+        self.whole_leg = whole_leg
         if method not in ("probability", "clearance") or hidden < LOCK_WIDTH:
             raise ValueError("Swing lock needs probability/clearance and hidden >= 20")
         self.register_buffer(
@@ -46,6 +48,10 @@ class LockedPlacementHead(PlacementHead):
         self.register_buffer(
             "scale", self.home.new_tensor(scale).repeat(4), persistent=False
         )
+        if whole_leg:
+            self.register_buffer(
+                "home_z", foot_centres(self.home)[0, :, 2], persistent=False
+            )
         self.local = None
         if spatial:
             self.local = nn.Sequential(
@@ -65,20 +71,36 @@ class LockedPlacementHead(PlacementHead):
         return raw
 
     @torch.no_grad()
-    def acquire(self, previous, raw, phase, nominal, pose, evidence=None):
+    def acquire(self, previous, raw, phase, nominal, pose, evidence=None, request=None):
         """Freeze one target or refusal, including wrap to early support."""
         sine, cosine = phase.reshape(-1, 4, 2).unbind(-1)
         p = (safe_atan2(sine, cosine) / math.tau).remainder(1.0)
         moving = sine.square() + cosine.square() > 1e-8
         # Pre-arm just before nominal lift (0.60). Do not acquire on wrap.
-        window = moving & (p >= 0.55)
+        window = moving & (p >= (0.53 if self.whole_leg else 0.55))
         keep = (previous[..., 0] > 0) & (window | (moving & (p < 0.15)))
         if self.local is not None:
             # Unknown candidates are ineligible, not clear terrain. Leave
             # raw logits intact for the dense geometric training objective.
             blocked = 20.0 if self.method == "probability" else -20.0
-            raw = raw.masked_fill(evidence[..., 1] <= 0, blocked)
+            unknown = evidence[..., 1] <= 0
+            if self.whole_leg:
+                # Evidence gates the 25 clearance values, never auxiliary channels.
+                raw = torch.cat(
+                    (raw[..., :25].masked_fill(unknown, blocked), raw[..., 25:]), -1
+                )
+            else:
+                raw = raw.masked_fill(unknown, blocked)
         offset, confidence, index = self.select(raw)
+        if self.whole_leg and request is not None:
+            # Optional explicit motion command. A late command cannot retarget
+            # a leg whose current swing already has a target or a refusal.
+            requested, enabled = request.unbind(-1)
+            slot = requested.long().clamp(0, 24)
+            use = (enabled > 0.5) & (requested == slot)
+            index = torch.where(use, slot, index)
+            confidence = torch.where(use, 1.0, confidence)
+            offset = torch.where(use[..., None], self.grid.offsets[slot], offset)
         target = pose[:, None, :2] + _rotate(nominal + offset, pose[:, 2])
         proposal = torch.cat(
             (torch.stack((window.float(), index.float(), confidence), -1), target), -1
@@ -106,6 +128,22 @@ class LockedPlacementHead(PlacementHead):
         # of its nominal command, retaining a smaller measured-error feedback.
         q_nom = self.home + self.scale * base_mean.reshape(-1, 12).clamp(-1, 1)
         nominal = foot_centres(q_nom) @ rot
+        if self.whole_leg:
+            delta, weight = leg_correction(
+                target,
+                measured,
+                nominal,
+                rot,
+                obs["phase"],
+                route[..., 0] * route[..., 2],
+                base_mean.reshape(-1, 12),
+                self.home,
+                self.home_z,
+                self.scale,
+                self.adjust,
+            )
+            decision = torch.cat((route[..., :3], weight[..., None], target), -1)
+            return delta, decision
         feedforward = (target - nominal[..., :2]).clamp(-0.08, 0.08)
         feedback = (target - measured[..., :2]).clamp(-0.08, 0.08)
         weight = swing_gate(obs["phase"])
@@ -124,6 +162,7 @@ class LockedPlacementHead(PlacementHead):
         else:
             nominal = self.grid(obs["proprio"], obs["goal"])[:, :, 12]
             previous = state[-1, :, :LOCK_WIDTH].reshape(-1, 4, 5)
+            request = obs.get("step_request") if self.whole_leg else None
             if torch.jit.is_tracing() or done.shape[0] == 1:
                 route = self.acquire(
                     previous,
@@ -132,6 +171,7 @@ class LockedPlacementHead(PlacementHead):
                     nominal,
                     obs["odom_pose"],
                     obs.get("foothold_map"),
+                    request,
                 )
             else:
                 # Sequential reference for rollout-parity tests without a saved route.
@@ -145,6 +185,7 @@ class LockedPlacementHead(PlacementHead):
                         nominal[j],
                         obs["odom_pose"][j],
                         obs["foothold_map"][j] if self.local else None,
+                        request[j] if request is not None else None,
                     )
                     routes.append(current)
                     previous = current.masked_fill(ended[:, None, None], 0)
@@ -156,7 +197,7 @@ class LockedPlacementHead(PlacementHead):
         padding = state[-1, :, LOCK_WIDTH:]
         packed = torch.cat((last, torch.zeros_like(padding)), -1).unsqueeze(0)
         return (
-            raw.reshape(*done.shape, 4, 25),
+            raw.reshape(*done.shape, 4, -1),
             delta.reshape(*done.shape, 12),
             packed,
             route,

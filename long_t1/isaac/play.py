@@ -564,6 +564,10 @@ def main(argv=None):
             raise
         a.saved_scene = "unknown"
     a.scene = a.scene or a.saved_scene
+    if cfg.get("leg_trial") == "precision" and (
+        a.backend != "isaaclab" or a.scene in EVAL_SCENES[: len(TOY_COUNTS)]
+    ):
+        raise ValueError("V19 precision requires the Isaac Lab empty-scene command generator")
     print(
         f"Checkpoint {a.saved_scene} | Play {a.scene} | Actor #{data['iteration']}",
         flush=True,

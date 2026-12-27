@@ -39,6 +39,10 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scen
     actions, logps, values, rewards, terminal, timeout = [], [], [], [], [], []
     finals, records = [], []
     trace = getattr(env, "placement_trace", None)
+    empirical = getattr(getattr(model, "placement", None), "event", None) is not None
+    if empirical and not getattr(trace, "record_outcomes", False):
+        raise RuntimeError("Field training requires post-action leg contact events")
+    events, predictions = [], []
     for tick in range(steps):
         for key,v in obs.items():
             batch[key][tick].copy_(v)
@@ -59,6 +63,10 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scen
             values.append(out.value)
         with section("env"):
             next_obs, reward, term, trunc, info = env.step(sample)
+        if empirical:
+            events.append(trace.leg_events)
+            predictions.append(model.placement.collection_logits.gather(
+                -1, locks[-1][..., 1:2].long()).squeeze(-1))
         records.extend(info)
         rewards.append(reward)
         terminal.append(term)
@@ -97,6 +105,15 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scen
         batch["pff_routes"] = torch.stack(routes)
     if locks:
         batch["lock_route"] = torch.stack(locks)
+    if empirical:
+        from .isaac.leg_outcomes import label_outcomes
+        active = state0[-1, :, :20].reshape(-1, 4, 5)[..., 0] > 0
+        targets = label_outcomes(batch["lock_route"], active, torch.stack(events),
+                                 torch.stack(terminal) | torch.stack(timeout))
+        if "_toy_mask" in batch:
+            targets.masked_fill_(~batch["_toy_mask"][..., None], -1)
+        batch["_leg_targets"] = targets
+        batch["_leg_logits"] = torch.stack(predictions)
     value = torch.stack(values)
     with section("bootstrap"):
         future = torch.cat((value[1:], model.values(obs, state).unsqueeze(0)))
@@ -329,6 +346,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                                batch[0]["grid"][:, :, 1].mean(), batch[0]["timing"][..., 1].mean(),
                                (batch[5][..., 1] > 0).float().mean()))
         keys = ("reward_stab", "reward_nav", "visible_fraction", "new_frame_fraction", "positive_nav_fraction")
+        if cfg.get("leg_trial"):
+            metrics["leg_trial"] = cfg["leg_trial"]
         if "placement_labels" in batch[0]:
             # Signed clearance is the same geometric reference across the four selectors.
             from .geometry_mask import frame_mean

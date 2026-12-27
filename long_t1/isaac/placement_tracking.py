@@ -67,6 +67,7 @@ class PlacementTracker:
         self._waiting, self._attempted, self._deferred = torch.zeros(
             3, n, 4, device=device, dtype=torch.bool
         )
+        self._paired, self._consumed = torch.zeros(2, n, 4, device=device, dtype=torch.bool)
         self.lock_counts = torch.zeros(n, len(LOCK_KEYS), device=device)
 
     def reset(self, ids):
@@ -92,6 +93,8 @@ class PlacementTracker:
             self._waiting,
             self._attempted,
             self._deferred,
+            self._paired,
+            self._consumed,
             self.lock_counts,
         ):
             value[ids] = 0
@@ -114,6 +117,9 @@ class PlacementTracker:
         impact = self._airborne & ~self._pending & high
         confirmed = self._pending & (force >= 2.0)
         landed = self._airborne & confirmed
+        if getattr(trace, "record_outcomes", False):
+            # Keep terminal forces even if the Manager resets this lane in step().
+            trace.leg_events = torch.stack((first, impact, landed, toy), -1)
 
         # A moving oracle must never retarget an airborne foot. Discard a
         # one-tick release by overwriting its snapshot on the next release.
@@ -146,10 +152,24 @@ class PlacementTracker:
         # first impact, even if the contact later bounces. This is post-action
         # accounting only: force and true pose never reach the controller.
         match = None
+        frozen = getattr(trace, "freeze_world", False)
         if isinstance(choice, LockedChoice):
             eligible = first | (self._waiting & ((self._releasing & low) | in_flight_now))
-            match = eligible & choice.active
-            self._waiting = eligible & ~choice.active
+            available = choice.active
+            if frozen:
+                # A lock can outlive a real touchdown into early support. Do
+                # not reuse it for a second swing, even after a short bounce.
+                # A one-frame false unload alone cannot consume a command.
+                self._consumed = self._consumed & choice.active
+                available = choice.active & ~self._consumed
+            match = eligible & available
+            self._waiting = eligible & ~available
+            if frozen:
+                # A newer lock might already be active at confirmation. Only
+                # consume the lock that actually matched this physical swing.
+                self._paired = (self._paired & choice.active) | match
+                self._consumed |= landed & self._paired
+                self._paired &= ~landed
             self._attempted = (self._attempted & ~first) | match
             self._deferred = (self._deferred & ~first) | (match & ~first)
             self._choice = torch.where(match[..., None], choice.point, self._choice)
@@ -185,9 +205,11 @@ class PlacementTracker:
 
         # No reward inside 2 cm. Ramp to a maximum cost of 0.01 per foot at
         # 10 cm, far below the separate toy collision cost. Units are impulses.
-        miss = ((error - 0.02) / 0.08).clamp(0.0, 1.0).masked_fill(hit, 0.0)
-        self.reward = -0.01 * miss.sum(dim=1)
-        if choice is not None:
+        command_only = frozen and self.precision
+        if choice is None:
+            miss = ((error - 0.02) / 0.08).clamp(0.0, 1.0).masked_fill(hit, 0.0)
+            self.reward = torch.zeros_like(self.reward) if command_only else -0.01 * miss.sum(dim=1)
+        else:
             # Legacy, per-tick selectors are scored at the first unloading.
             # Locked choices were already paired above. Keep oracle counts separate.
             if not isinstance(choice, LockedChoice):
@@ -203,9 +225,9 @@ class PlacementTracker:
             clean_selected = reached & ~swing_collision & ~impact_collision
             metrics = torch.stack((commanded, selected, miss_m, reached, clean_selected), dim=-1)
             self.rear += metrics[:, 2:].sum(1)
-            # Abstention falls back to the reference cost. Smooth tail beyond
-            # 10 cm to distinguish poor execution from a slightly late touchdown.
-            measured = torch.where(selected, miss_m, error)
+            # V19 scores the assigned point only. A missed command can incur
+            # a coverage penalty below, but the centre is not a substitute.
+            measured = miss_m if command_only else torch.where(selected, miss_m, error)
             excess = (measured - 0.02).clamp_min(0)
             self.reward = -0.05 * (excess / (excess + 0.08)).sum(1)
             if self.precision:

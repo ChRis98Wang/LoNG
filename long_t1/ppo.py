@@ -162,6 +162,34 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
     if has_snapshot:
         rollout["policy_std_min"] = old_std.detach().amin()
     # This training-only tensor must never reach the actor or its encoder.
+    if getattr(placement, "whole_leg", False):
+        # Measure real lock onsets, including refusals. Do not count a held
+        # command every tick or report an unmasked proposal as an actual lock.
+        route = obs["lock_route"]
+        active = route[..., 0] > 0
+        prior = state0[-1, :, :20].reshape(-1, 4, 5)[..., 0] > 0
+        onset = active & ~torch.cat((prior[None], active[:-1] & ~done[:-1, :, None]))
+        if "_toy_mask" in obs:
+            onset &= obs["_toy_mask"][..., None]
+        accepted = (onset & (route[..., 2] > 0)).sum().float()
+        attempts = onset.sum().float()
+        rollout.update(leg_attempts=attempts, leg_accepted=accepted,
+                       leg_accept_rate=accepted / attempts.clamp_min(1))
+    targets = None
+    if getattr(placement, "event", None) is not None:
+        # Training-only outcomes, never pass post-action information to the actor.
+        obs = obs.copy()
+        targets = obs.pop("_leg_targets")
+        prob = obs.pop("_leg_logits").sigmoid()
+        valid = targets >= 0
+        count = valid.sum().float()
+        denom = count.clamp_min(1)
+        positive = (targets == 1).sum().float()
+        rollout.update(
+            leg_supervised=count, leg_positive=positive, leg_positive_rate=positive / denom,
+            leg_predicted=(prob * valid).sum() / denom,
+            leg_event_brier=((prob - targets).square() * valid).sum() / denom,
+        )
     geometry = obs.get("_toy_mask")
     if geometry is not None:
         obs = {k: v for k, v in obs.items() if k != "_toy_mask"}
@@ -242,6 +270,12 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 aux, diagnostics = placement.auxiliary_loss(m._seq_placement, batch["placement_labels"], mask=mask)
                 loss = loss + geometry_weight * cfg.placement_weight * aux
                 diagnostics["placement_loss"] = aux.detach()
+                if targets is not None:
+                    target = targets[:, ids]
+                    event = placement.event_loss(m._seq_placement, batch["lock_route"], target)
+                    loss = loss + 0.5 * cfg.placement_weight * event
+                    diagnostics["leg_event_loss"] = event.detach()
+                    diagnostics["leg_loss_count"] = (target >= 0).sum().float()
             if pff:
                 from .isaac.pff_labels import field_loss
 
@@ -299,6 +333,11 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 if key.endswith(("_brier", "_target_mean", "_pred_mean")):
                     conditional.append(key)
                     summary[i] = (pooled[:, i] * valid).sum() / denominator
+    if targets is not None:
+        placement.count_executions(obs["lock_route"], targets)
+        j = len(keys) + list(diagnostics).index("leg_event_loss")
+        mass = pooled[:, j + 1]
+        summary[j] = (pooled[:, j] * mass).sum() / mass.sum().clamp_min(1)
     if toy_counts:
         # Avoid giving minibatches with few or no toy frames equal weight in telemetry.
         counts_toy = torch.stack(toy_counts).to(pooled.dtype)
@@ -310,6 +349,20 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 summary[i] = (pooled[:, i] * weights_toy).sum()
     summary = torch.cat((summary, torch.stack(tuple(rollout.values()))))
     metrics = dict(zip((*keys, *diagnostics, *rollout), summary.tolist(), strict=True))
+    if "leg_attempts" in metrics:
+        if not metrics["leg_attempts"]:
+            metrics.pop("leg_accept_rate")
+        if placement.local is None:
+            # Explicit commands replace the unused clearance classifier.
+            for key in list(metrics):
+                if key.startswith("placement_") and key != "placement_action_grad":
+                    del metrics[key]
+    if targets is not None:
+        if not metrics.pop("leg_loss_count"):
+            metrics.pop("leg_event_loss")
+        if not metrics["leg_supervised"]:
+            for key in ("leg_positive_rate", "leg_predicted", "leg_event_brier"):
+                metrics.pop(key)
     metrics.update(
         optimizer_steps=len(totals), optimizer_steps_planned=cfg.epochs * minibatches,
         epochs=cfg.epochs, minibatches=minibatches, target_kl=cfg.target_kl,

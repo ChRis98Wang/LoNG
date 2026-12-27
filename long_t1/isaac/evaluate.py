@@ -50,6 +50,7 @@ def evaluate(
     random_shapes=None,
     episode_report=None,
     knee_ab=False,
+    disable_event_ranking=False,
     expected_iteration=None,
     **overrides,
 ):
@@ -59,6 +60,8 @@ def evaluate(
         raise ValueError("expected a .json result file")
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
+    if cfg.get("leg_trial") == "precision" and scene not in BOOTSTRAP_SCENES:
+        raise ValueError("Commanded foothold test needs an empty scene such as toy_empty_full")
     if expected_iteration is not None and data["iteration"] != expected_iteration:
         raise ValueError(f"Expected iteration {expected_iteration}, loaded {data['iteration']} from {checkpoint}")
     if knee_ab and (scene not in TOY_SCENES or not cfg.get("toy", {}).get("curriculum", {}).get("staged")):
@@ -93,6 +96,11 @@ def evaluate(
     setup(device, 1, seed)
     model = make_model(cfg, device).eval()
     model.load_state_dict(data["model"])
+    if disable_event_ranking:
+        if cfg.get("leg_trial") != "field":
+            raise ValueError("--disable-event-ranking requires a V19 field checkpoint")
+        # In-memory counterfactual. Preserve the same geometry, policy and layout.
+        model.placement.support.zero_()
     iteration = data["iteration"]
     # Release training-only optimizer moments and duplicate model tensors before
     # constructing the simulator and the static geometry maps.
@@ -172,6 +180,10 @@ def evaluate(
             summary["rear_clean_min"] = cfg["toy"]["curriculum"]["rear_clean_min"]
     if "evaluation_odom_gain" in cfg["isaac"]:
         summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
+    if cfg.get("leg_trial"):
+        summary["leg_trial"] = cfg["leg_trial"]
+        if cfg["leg_trial"] == "field":
+            summary["event_ranking_enabled"] = not disable_event_ranking
     if knee_ab:
         if not all("knee_recovery" in row for row in results):
             raise RuntimeError("Knee A/B was requested but did not run")
@@ -219,6 +231,8 @@ def main(argv=None):
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--scene", choices=SCENES + EVAL_SCENES, default="flat")
     p.add_argument("--output", type=Path)
+    p.add_argument("--disable-event-ranking", action="store_true",
+                   help="V19 field only. Remove empirical reranking for this evaluation.")
     p.add_argument("--odom-gain", type=float, help="Evaluate a fitted GRU at a different gain without changing its checkpoint.")
     add_phase_args(p)
     print(json.dumps(evaluate(**vars(p.parse_args(argv))), allow_nan=False, indent=2))

@@ -151,6 +151,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--foothold-control", choices=("free", "locked", "spatial"),
                         help="E/F: per-tick baseline, swing lock, or odometric map plus swing lock.")
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--leg-trial", choices=("precision","geometry","field"),
+                        help="V19 fresh run: empty commanded footholds, swept geometry, or geometry plus executed outcomes")
     parser.add_argument("--train-odom", action=argparse.BooleanOptionalAction, default=None,
                         help="Supervise GRU odometry on PPO trajectories. Always enabled for --fresh-course.")
     parser.add_argument("--odom-gain", type=float, help="Override fitted residual gain [0,1].")
@@ -180,6 +182,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="Fresh curriculum start only, never rewrites a resumed curriculum.")
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
+    if args.leg_trial:
+        if (args.resume or args.mixed_course or args.toy_transfer or args.foothold_method
+                or args.foothold_control or args.risk_weight is not None or args.steps not in (None,64)
+                or (args.leg_trial == "precision" and args.rear_clean_min is not None)):
+            parser.error("--leg-trial starts fresh, owns the method and uses 64 steps")
+        args.fresh_course = True
+        args.foothold_method = "clearance"
+        args.foothold_control = "locked" if args.leg_trial == "precision" else "spatial"
 
     if args.mixed_course:
         if not args.resume or not args.out or args.out.resolve() == args.resume.resolve().parent:
@@ -258,6 +268,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.fresh_course:
         from .course_progress import fresh_course
         fresh_course(cfg, args.rear_clean_min)
+        if args.leg_trial:
+            cfg.update(leg_trial=args.leg_trial, leg_schema="leg19-v1")
+            cfg["train"]["steps"] = 64
+            if args.leg_trial == "precision":
+                cfg["toy"]["scene"]["name"] = "toy_empty_full"
+                cfg["toy"]["curriculum"]["start_stage"] = "full"
+            else:
+                # Reuse V14's slots and GRU handover, without importing a policy.
+                mixed = True
+                cfg["toy"]["curriculum"].update(profile="mixed14", start_stage="toys", start_level=0)
     if args.spatial_ttl_s is not None:
         from .course_progress import set_memory_ttl
         if args.resume and not args.toy_transfer:
@@ -304,7 +324,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.smoke:
         if args.fresh_course:
             # Exercise random physical lanes and geometry labels, never use this output for training.
-            cfg["toy"]["curriculum"]["start_stage"] = "toys"
+            if args.leg_trial != "precision":
+                cfg["toy"]["curriculum"]["start_stage"] = "toys"
             cfg["fresh_smoke"] = True
         train["num_envs"] = min(int(train.get("num_envs", 16)), 16)
         train["steps"] = 64 if args.fresh_course or mixed else min(int(train.get("steps", 16)), 16)

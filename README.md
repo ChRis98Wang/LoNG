@@ -1,5 +1,51 @@
 # LoNG · QYRO T1 四足自主导航
 
+## V19 · 从零训练落足执行与整腿避碰
+
+保留 V17 的严格接触终止。先验证空场指定落足能不能执行，再用两个相同课程的策略比较几何监督和实际碰撞反馈。命令使用 Isaac Lab 3.1 Manager、Newton MJWarp、头部主 ToF 288×190、GRU 联合监督。三组均从零初始化，输出目录必须是新的或空的。
+
+| 实验 | 训练问题 | 第一项检查 |
+|---|---|---|
+| `precision` | 只在空场，每腿每次摆动随机给一个非中心目标 | 同一条命令的 `selected_coverage`、`selected_error_mm`、`selected_hit_rate_2cm` |
+| `geometry` | 主 ToF 记忆能否让整条腿避开玩具 | 有效观测比例、选点接受率、后脚无碰命中率与每局碰撞 |
+| `field` | 在几何可行的候选中，历史执行结果能否进一步降低碰撞 | `leg_supervised`、`leg_positive`、`leg_event_brier`，同一存档开关经验风险重排 |
+
+在仓库根目录、已配置 Isaac Lab 的终端执行。每条训练命令占用一张卡，0 是示例物理卡号。在不同终端选空闲卡运行。先开 Precision 和 Geometry，Field 可并行用第三张空闲卡。默认先用 256 环境确认资源，再按实测吞吐和显存调节。
+
+```bash
+run_leg19() {
+  CUDA_VISIBLE_DEVICES="$1" python -u -m long_t1.isaac.toy_train \
+    --leg-trial "$2" --out "runs/leg19/$2" --device cuda:0 \
+    --num-envs 256 --steps 64 --epochs 3 --minibatches 4 --lr 2e-5 \
+    --seed 2026 --layout-seed 2026 --iterations 50000
+}
+run_leg19 0 precision
+# run_leg19 1 geometry
+# run_leg19 2 field
+```
+
+Geometry 和 Field 从第一轮就有 L0 四玩具环境，初始比例 10%，随后按轮次增至 85%。玩具等级按玩具回合表现单独推进。空场行走、停车不会贡献经验碰撞标签。Precision 全程空场，只用来验证执行，不能作为自主避障 Actor 导出。三组均不需要额外的 GRU 预训练存档。
+
+```bash
+python scripts/check_knee_geometry.py --leg19
+python -m long_t1.isaac.evaluate --checkpoint runs/leg19/precision/latest.pt \
+  --scene toy_empty_full --episodes 64 --device cuda:0 --odom-gain 0
+
+# 先选一个固定存档。训练中不要在两次评估之间重新读取滚动更新的 latest.pt。
+field_ckpt=runs/leg19/field/latest.pt
+snapshot=$(mktemp --suffix=.pt)
+cp "$field_ckpt" "$snapshot"
+eval_leg19() {
+  python -m long_t1.isaac.evaluate --checkpoint "$snapshot" \
+    --scene toy_l0_4 --episodes 64 --seed 3029 --layout-seed 2026 \
+    --random-shapes --dr-mode checkpoint --odom-gain 0 --device cuda:0 "$@"
+}
+eval_leg19
+eval_leg19 --disable-event-ranking
+```
+
+监控器继续使用原入口和复制导出。混合课程的首次锁定、接受命令和已配对监督样本是三个不同的数。只看最终成功率无法定位脚边无观测、选点被拒或触地未确认。详见[实验记录、指标口径与短测](docs/ExperimentLog.md#leg19)。
+
 ## V18 · 检查整条腿的碰撞风险与撞后恢复
 
 先运行 `python scripts/check_knee_geometry.py`。该脚本在 CPU 上复现足端标签与整腿碰撞的差别，扫描后轮候选，并测量初始落足支路的关节目标能产生多大的足端位移。无需存档。

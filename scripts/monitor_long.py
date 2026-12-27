@@ -91,6 +91,7 @@ LAST = {
     "optimizer_steps_planned",
 }
 SUM = {
+    "leg_attempts", "leg_accepted", "leg_supervised", "leg_positive",
     "all_episodes", "walk_episodes", "stop_episodes", "toy_episodes",
     "samples", "episodes", "selected_tracked", "placement_moving_touchdowns",
     "rear_moving_touchdowns", "rear_selected_tracked", "rear_selected_hits_2cm",
@@ -99,6 +100,11 @@ SUM = {
     *(f"odo_n_{h}" for h in ODO_HORIZONS),
 }
 WEIGHTED = {
+    # One observed result per selected leg command, independent of PPO reuse.
+    "leg_event_brier": "leg_supervised",
+    "leg_predicted": "leg_supervised",
+    "leg_positive_rate": "leg_supervised",
+    "leg_accept_rate": "leg_attempts",
     # The three tasks run concurrently. Their episode lengths and therefore
     # their numbers of completed episodes in one rollout differ.
     "walk_reach_rate": "walk_episodes",
@@ -304,6 +310,7 @@ def settings(directory):
             params["target_kl"] = config.get("ppo", {}).get("target_kl")
             params["adaptive_kl"] = train.get("adaptive_kl", False)
             params["spatial_ttl_s"] = config.get("spatial_ttl_s")
+            params["leg_trial"] = config.get("leg_trial")
             toy = config.get("toy", {})
             scene = toy.get("scene", {}).get("name")
             params["_toy_scene"] = scene
@@ -327,6 +334,8 @@ def enrich(row, params):
     if params.get("odo_only") and row.get("num_envs", 0) > 0 and row.get("steps", 0) > 0:
         row.setdefault("samples", row["num_envs"] * row["steps"])
     for metric, count in (
+        ("leg_positive_rate", "leg_positive"),
+        ("leg_accept_rate", "leg_accepted"),
         ("rear_selected_coverage", "rear_selected_tracked"),
         ("rear_selected_hit_rate_2cm", "rear_selected_hits_2cm"),
         ("rear_selected_clean_hit_rate_2cm", "rear_selected_clean_hits_2cm"),
@@ -369,6 +378,7 @@ class Log:
         self.target = None
         self.segments = []
         self.stages = []
+        self.leg_trial = None
 
     def read(self):
         st = self.path.stat()
@@ -423,10 +433,12 @@ class Log:
                     while self.segments and self.segments[-1][0] >= pos:
                         self.segments.pop()
                 run_start = starts[j - 1] if j else None
+                trial = raw.get("leg_trial", params.get("leg_trial"))
+                self.leg_trial = trial if trial in ("precision", "geometry", "field") else None
                 # The controller changes LR per rollout. These are not restarts.
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
-                    run_start, stage, row.get("level") if row.get("curriculum_fixed") else None,
+                    run_start, stage, self.leg_trial, row.get("level") if row.get("curriculum_fixed") else None,
                     *(None if adaptive and k == "lr" else row.get(k) for k in CONFIG_KEYS),
                 )
                 self.stages.append(stage)
@@ -528,6 +540,8 @@ class Log:
         summary = self.aggregate(start, end, COLUMNS | DERIVED)
         if self.stages[-1]:
             summary["stage"] = self.stages[-1]
+        if self.leg_trial:
+            summary["leg_trial"] = self.leg_trial
         summary.update(
             begin=int(self.iters[start]),
             rows=end - start,

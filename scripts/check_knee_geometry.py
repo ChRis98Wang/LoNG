@@ -5,6 +5,7 @@ impact force, or empirical failure rate is involved. The home pose has its
 feet on z=0. Only the robot and the actual L0 toy parts are in the XML scene.
 """
 
+import argparse
 import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -28,7 +29,7 @@ CASES = (
 )
 
 
-def check_pose(leg, variant, xy):
+def check_pose(leg, variant, xy, *, whole_leg=False):
     parts = fixed_parts("toy_l0_4", 2026, variant)
     parts = parts[parts[:, 4] > 0]
     root = ET.parse(ASSET.with_suffix(".xml")).getroot()
@@ -54,12 +55,25 @@ def check_pose(leg, variant, xy):
     base = torch.tensor(data.qpos[:3], dtype=torch.float32)[None]
     candidates = (feet[..., :2] - base[:, None, :2]).unsqueeze(2)
     boxes = torch.from_numpy(parts)[None]
-    labels = PlacementLabels(boxes, "cpu", "swing")
+    labels = PlacementLabels(boxes, "cpu", "swing", whole_leg=whole_leg)
     idx = LEGS.index(leg)
     probability, gap, swing = labels(
         torch.zeros(1, dtype=torch.long), base, torch.zeros(1), feet, candidates
     )[0, idx, 0].tolist()
     reward_gap = ToySignals(1, "cpu", {}).clearance(feet, boxes)[0, idx].item()
+
+    if whole_leg:
+        bodies = [data.body(f"{leg}_KNEE_Link") for leg in (*LEGS, *LEGS[2:])]
+        xyz = torch.tensor(np.stack([b.xpos for b in bodies]), dtype=torch.float32)[
+            None
+        ]
+        rot = torch.tensor(
+            np.stack([b.xmat for b in bodies]), dtype=torch.float32
+        ).reshape(1, 6, 3, 3)
+        gap_links = labels.leg_geometry.link_clearance(
+            torch.zeros(1, dtype=torch.long), xyz, rot
+        )
+        reward_gap = min(reward_gap, gap_links[0, idx].item())
 
     # Collapse multiple contact points on the same shape pair by deepest overlap.
     contacts = {}
@@ -74,19 +88,19 @@ def check_pose(leg, variant, xy):
 
 
 @torch.no_grad()
-def scan_rear():
+def scan_rear(*, whole_leg=False, x_mm=None):
     """Scan rigid home-pose envelopes, without claiming the XY shifts are reachable."""
     from long_t1.placement import Lattice
 
     parts = torch.tensor(
         np.stack([fixed_parts("toy_l0_4", 2026, i)[:8] for i in range(8)])
     )
-    labels = PlacementLabels(parts, "cpu", "clearance")
+    labels = PlacementLabels(parts, "cpu", "clearance", whole_leg=whole_leg)
     lattice = Lattice()
     # Moving the base by -dy is equivalent to shifting the whole layout by dy.
     variant, x, dy = torch.meshgrid(
         torch.arange(8),
-        torch.arange(600, 2701, 10),
+        torch.arange(600, 2701, 10) if x_mm is None else x_mm,
         torch.arange(-40, 41, 10),
         indexing="ij",
     )
@@ -95,9 +109,24 @@ def scan_rear():
     candidates = (lattice.neutral[:, None, :] + lattice.offsets).expand(
         len(base), -1, -1, -1
     )
-    # Clearance only queries XY. The swing trajectory is not used in this scan.
+    # The comparison changes only endpoint supervision. Even when the V19
+    # model returns path risk, use the same V18 selection rule and verifier.
     xy = base[:, None, :2] + lattice.neutral
-    fields = labels(index, base, torch.zeros(len(base)), xy, candidates)[:, 2:]
+    yaw = torch.zeros(len(base))
+    if whole_leg:
+        height = torch.tensor([0.022, 0.022, 0.070, 0.070])
+        feet = torch.cat((xy, height[None, :, None].expand(len(base), -1, -1)), -1)
+        # Bound temporary storage when evaluating all 15,192 poses on CPU.
+        fields = torch.cat(
+            [
+                labels(index[sl], base[sl], yaw[sl], feet[sl], candidates[sl])[
+                    :, 2:, :, :2
+                ]
+                for sl in (slice(i, i + 256) for i in range(0, len(base), 256))
+            ]
+        )
+    else:
+        fields = labels(index, base, yaw, xy, candidates)[:, 2:]
     prob, gap = fields.unbind(-1)
     # Same score as PlacementHead.select, with the geometric label substituted
     # for the network's prediction. Never count argmin fallback as a valid choice.
@@ -120,6 +149,7 @@ def scan_rear():
     missed = valid & blocked.gather(-1, choice).squeeze(-1)
     alternative = (safe & ~blocked).any(-1)
     return {
+        "opportunities": valid.numel(),
         "accepted": int(valid.sum()),
         "axle_overlap": int(missed.sum()),
         "other_candidate": int((missed & alternative).sum()),
@@ -152,7 +182,14 @@ def home_gain():
     return shifts
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--leg19",
+        action="store_true",
+        help="Compare the V18 footprint baseline with V19 leg envelopes on the same grid",
+    )
+    args = parser.parse_args(argv)
     torch.set_num_threads(1)
     print(
         "T1 静态几何检查 · L0 四玩具 · 布局种子 2026 · home 姿态 · 以当前足心 XY 为候选"
@@ -165,6 +202,11 @@ def main():
         )
         for (name, part), depth in contacts.items():
             print(f"  MuJoCo 形状 {name}  玩具部件 {part}  最大几何重叠 {depth:.2f} mm")
+        if args.leg19:
+            p, gap, swing, reward, _ = check_pose(leg, variant, xy, whole_leg=True)
+            print(
+                f"  V19 整腿  端点风险 {p:.3f}  净空 {gap:+.2f} mm  路径风险 {swing:.3f}  奖励净空 {reward:.2f} mm"
+            )
     print("两例均为人为选取的姿态，仅检查几何覆盖，不能估算冲击力或训练失败率。")
     stats = scan_rear()
     print(
@@ -172,6 +214,17 @@ def main():
         f"合格后轮候选 {stats['accepted']}  轮轴壳相交 {stats['axle_overlap']}  "
         f"其中另有几何可选点 {stats['other_candidate']}（未检查动力学可达性）"
     )
+    if args.leg19:
+        leg = scan_rear(whole_leg=True)
+        print("同网格后轮选点 · 8 个布局 × 211 个前进位置 × 9 个横向平移 × 2 个后轮")
+        print("固定零航向、原选点评分和独立轮轴圆柱相交判据，仅更换端点标签。")
+        for name, row in (("V18 足轮", stats), ("V19 整腿", leg)):
+            print(
+                f"{name}  合格 {row['accepted']}/{row['opportunities']}  "
+                f"其中轮轴壳相交 {row['axle_overlap']}  "
+                f"RL / RR 各自（合格，相交） {row['per_leg']}"
+            )
+        print("以上为静态几何计数，未测试动态避障或实际落足。")
     for label, shifts in zip(("向前", "横向"), home_gain(), strict=True):
         print(
             f"初始策略支路独立测试  {label}选择 60 mm  关节目标 FK 水平位移 mm（FL FR RL RR）",

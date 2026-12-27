@@ -83,16 +83,27 @@ class PlacementLabels:
     metres, clipped to +/-80 mm. Inside overlapping obstacles the minimum
     per-box distance measures the deepest individual penetration. For swing,
     channel 2 also accounts for collisions on a nominal lifted trajectory.
+    With whole_leg=True use the V19 three-channel yaw-aligned leg envelope
+    including front shanks, rear axle housings and shanks. Its probability
+    models uniform normal error and its path channel includes the endpoint.
     These are geometric proxies, not observed contact forces or future events.
     """
 
-    def __init__(self, boxes: Tensor, device, method: str):
+    def __init__(self, boxes: Tensor, device, method: str, *, whole_leg=False):
         if method not in {"probability", "clearance", "direct", "swing"}:
             raise ValueError(f"Unknown placement method {method!r}")
         if boxes.device.type != "cpu" or boxes.ndim != 3 or boxes.size(-1) != 5:
             raise ValueError("Expected CPU lane boxes [levels, toys, 5]")
         lanes = boxes.detach().numpy().astype(np.float64)
         lanes = [lane[lane[:, 4] > 0] for lane in lanes]
+        self.leg_geometry = None
+        if whole_leg:
+            from .leg_geometry import LegGeometry
+
+            self.leg_geometry = LegGeometry(lanes, device)
+            # Match the existing three-channel empty-lane fast path.
+            self.ceilings = self.leg_geometry.fields
+            return
         # Lane-local bounds keep storage independent of world spacing and env count.
         # The outside border is guaranteed to have zero occupancy and maximum gap.
         pad = _WHEEL_RADIUS + _LIMIT + _JITTER + 2 * _STEP
@@ -147,6 +158,8 @@ class PlacementLabels:
     @torch.no_grad()
     def __call__(self, levels: Tensor, pos: Tensor, yaw: Tensor, feet: Tensor, candidates: Tensor) -> Tensor:
         """Map horizontal body-frame candidates [N,4,K,2] into lane coordinates."""
+        if self.leg_geometry is not None:
+            return self.leg_geometry(levels, pos, yaw, feet, candidates)
         origin = self.origins[levels]
         base = (2 * levels.int()[:, None, None] + self.kinds) * (self.nx * self.ny)
         u, v = candidates.float().unbind(-1)
