@@ -274,6 +274,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             metrics.update(supervisor.update())
         if "toy" in cfg:
             metrics["geometry_weight"] = policy_snapshot.get("geometry_weight", 1.0)
+            coeff = ppo.placement_weight if "placement" in cfg or "pff" in cfg else ppo.risk_field
+            metrics["geometry_loss_coefficient"] = metrics["geometry_weight"] * coeff
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
         t2 = time.perf_counter()
@@ -296,6 +298,17 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                                batch[0]["grid"][:, :, 1].mean(), batch[0]["timing"][..., 1].mean(),
                                (batch[5][..., 1] > 0).float().mean()))
         keys = ("reward_stab", "reward_nav", "visible_fraction", "new_frame_fraction", "positive_nav_fraction")
+        if "placement_labels" in batch[0]:
+            # Signed clearance is the same geometric reference across the four selectors.
+            overlap = (batch[0]["placement_labels"][..., 1] <= 0).float().mean()
+            summary = torch.cat((summary, overlap.reshape(1)))
+            keys += ("candidate_overlap_fraction",)
+        if "foothold_map" in batch[0]:
+            # Fraction of leg-ticks with ANY evidence in their 5x5 lattices.
+            # Not a confidence threshold or a locked-choice acceptance rate.
+            from .isaac.course_progress import supported_leg_ticks
+            summary = torch.cat((summary, supported_leg_ticks(batch[0]["foothold_map"])))
+            keys += ("front_evidence_fraction", "rear_evidence_fraction")
         metrics.update(zip(keys, summary.tolist(), strict=True))
         if cfg.get("foothold_control") == "spatial":
             # The second channel includes remembered evidence in this mode.
@@ -315,12 +328,17 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         if hasattr(env.curriculum, "stage_name"):
             metrics["stage"] = env.curriculum.stage_name
             metrics["toy_count"] = env.curriculum.toy_count
+            if "toy" in cfg:
+                from .isaac.course_progress import progress
+                metrics.update(progress(env.curriculum, cfg["toy"]["scene"]["name"] != "curriculum"))
+                metrics["rear_clean_min"] = cfg["toy"]["curriculum"].get("rear_clean_min")
+                metrics["strict_zero_collision"] = cfg["toy"]["curriculum"].get("strict_zero_collision", False)
         if records:
             for reason in ("success", "failure", "timeout"):
                 metrics[reason + "_rate"] = sum(r["reason"] == reason for r in records)/len(records)
             for key in ("slip_m_s", "phase_mae", "distance_m", "peak_sampled_n"):
                 metrics[key] = sum(r[key] for r in records)/len(records)
-            for key in ("toy_events","reached","settled","light_touch_ok","zero_collision","odom_error_m"):
+            for key in ("toy_events","reached","settled","light_touch_ok","zero_collision","odom_error_m","precision_qualified"):
                 values = [r[key] for r in records if key in r]
                 if values:
                     metrics[key]=sum(values)/len(values)

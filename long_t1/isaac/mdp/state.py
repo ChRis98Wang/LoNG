@@ -71,6 +71,7 @@ class T1State:
         self.risk = "toy" in settings
         self.pff = "pff" in settings
         self.locked = settings.get("foothold_control") in ("locked", "spatial")
+        self.rear_clean_min = settings.get("toy", {}).get("curriculum", {}).get("rear_clean_min")
         self.placement = None
         self.placement_trace = None
         self.hazard_target = self.risk and settings["ppo"].get("risk_field", 0.25) > 0
@@ -91,7 +92,7 @@ class T1State:
                 self.has_toys = (boxes[..., 4] > 0).any(1).to(self.device)
             else:
                 self.labeler = PlacementLabels(boxes, self.device, settings["placement"]["method"])
-            self.placement = PlacementTracker(self.num_envs, self.device)
+            self.placement = PlacementTracker(self.num_envs, self.device, precision=self.rear_clean_min is not None)
             trace_n = min(self.num_envs, int(os.getenv("LONG_TRACE_ENVS", "2")))
             if trace_n > 0 or self.staged:
                 self.placement_trace = PlacementTrace(max(0, trace_n), self.device, score_policy=self.staged)

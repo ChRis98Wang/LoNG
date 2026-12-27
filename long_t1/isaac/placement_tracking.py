@@ -47,7 +47,8 @@ class PlacementTracker:
     feet without valid targets. The two windows can both have a collision.
     """
 
-    def __init__(self, n, device):
+    def __init__(self, n, device, *, precision=False):
+        self.precision = precision
         self._supported, self._releasing, self._airborne, self._pending = torch.zeros(
             4, n, 4, device=device, dtype=torch.bool
         )
@@ -207,4 +208,9 @@ class PlacementTracker:
             measured = torch.where(selected, miss_m, error)
             excess = (measured - 0.02).clamp_min(0)
             self.reward = -0.05 * (excess / (excess + 0.08)).sum(1)
+            if self.precision:
+                # An accepted but inaccurate landing or skipping a feasible placement
+                # incurs a bounded cost. Never pay for extra steps or an unsafe point.
+                missing = tracked & ~selected
+                self.reward -= 0.02 * ((selected & ~clean_selected) | missing).sum(1)
         return self.reward

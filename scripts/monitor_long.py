@@ -25,6 +25,7 @@ EPISODE = {
     "reached",
     "settled",
     "light_touch_ok",
+    "precision_qualified",
     "zero_collision",
     "toy_events",
     "slip_m_s",
@@ -40,6 +41,19 @@ PEAK = {"toy_peak_n", "peak_cuda_mib", "peak_reserved_mib"}
 LAST = {
     "level",
     "toy_count",
+    "geometry_weight",
+    "geometry_loss_coefficient",
+    "rear_clean_min",
+    "strict_zero_collision",
+    "curriculum_window_total",
+    "curriculum_window_size",
+    "curriculum_streak",
+    "curriculum_required",
+    "curriculum_primary",
+    "curriculum_qualified",
+    "curriculum_primary_min",
+    "curriculum_qualified_min",
+    "curriculum_fixed",
     "lr",
     "num_envs",
     "steps",
@@ -48,11 +62,24 @@ LAST = {
     "target_kl",
     "optimizer_steps_planned",
 }
-SUM = {"samples", "episodes", "selected_tracked", "placement_moving_touchdowns"}
+SUM = {
+    "samples", "episodes", "selected_tracked", "placement_moving_touchdowns",
+    "rear_moving_touchdowns", "rear_selected_tracked", "rear_selected_hits_2cm",
+    "rear_selected_clean_hits_2cm", "lock_at_release", "lock_deferred",
+    "lock_refused", "lock_missed",
+}
 WEIGHTED = {
     "selected_hit_rate_2cm": "selected_tracked",
     "selected_error_mm": "selected_tracked",
     "selected_coverage": "placement_moving_touchdowns",
+    "rear_selected_coverage": "rear_moving_touchdowns",
+    "rear_clean_per_moving": "rear_moving_touchdowns",
+    "rear_selected_error_mm": "rear_selected_tracked",
+    "rear_selected_hit_rate_2cm": "rear_selected_tracked",
+    "rear_selected_clean_hit_rate_2cm": "rear_selected_tracked",
+    "lock_missed_rate": "placement_moving_touchdowns",
+    "lock_deferred_rate": "placement_moving_touchdowns",
+    "lock_refused_rate": "placement_moving_touchdowns",
     "pff_valid_fraction": "accepted_samples",
     "pff_land_brier": "accepted_samples",
 }
@@ -92,6 +119,8 @@ MEAN = {
     "profile_reset_ms",
     "profile_terrain_ms",
     "accepted_update_samples_per_s",
+    "front_evidence_fraction", "rear_evidence_fraction",
+    "candidate_overlap_fraction",
     "grid_mean_support",
     "profile_bootstrap_ms",
     "previous_iter_wall_s",
@@ -105,6 +134,11 @@ COLUMNS = EPISODE | PEAK | LAST | SUM | WEIGHTED.keys() | MEAN | {"iteration", "
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
 STAGES = ("walk", "brake", "full", "toys")
+# Mirror isaac/toy_world.py without requiring Isaac Lab on a monitoring host.
+TOY_COUNTS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96)
+FIXED_SCENES = tuple(f"toy_l{i}_{n}" for i, n in enumerate(TOY_COUNTS)) + tuple(
+    f"toy_empty_{stage}" for stage in STAGES[:-1]
+)
 # Stage transitions change the task. Ordinary L0 -> L1 promotion stays in the same segment.
 CONFIG_KEYS = (
     "samples",
@@ -117,18 +151,30 @@ CONFIG_KEYS = (
 )
 
 
-def course_fields(raw):
+def course_fields(raw, params=None):
     """Expose only known stages. Bootstrap indices 12..14 are internal lane IDs."""
+    params = params or {}
     stage = raw.get("stage")
+    level = raw.get("level")
+    scene = params.get("_toy_scene")
+    if stage is None:
+        if scene in FIXED_SCENES:
+            level = FIXED_SCENES.index(scene)
+        elif not params.get("_toy_staged"):
+            return {}
+        if type(level) is not int or not 0 <= level < len(FIXED_SCENES):
+            return {}
+        stage = "toys" if level < len(TOY_COUNTS) else STAGES[level - len(TOY_COUNTS)]
     if stage not in STAGES:
         return {}
     if stage != "toys":
         return {"stage": stage, "toy_count": 0}
     values = {"stage": stage}
-    for key in ("level", "toy_count"):
-        value = raw.get(key)
+    for key, value in (("level", level), ("toy_count", raw.get("toy_count"))):
         if type(value) in (float, int) and 0 <= value < 10000 and int(value) == value:
             values[key] = int(value)
+    if values.get("level", len(TOY_COUNTS)) < len(TOY_COUNTS):
+        values.setdefault("toy_count", TOY_COUNTS[values["level"]])
     return values
 
 
@@ -145,7 +191,11 @@ def latest_course(path):
         try:
             raw = json.loads(line)
             if isinstance(raw.get("iteration"), (int, float)) and math.isfinite(raw["iteration"]):
-                return course_fields(raw)
+                if "stage" in raw:
+                    return course_fields(raw)
+                configs = settings(path.parent)
+                start = max((i for i in configs if i < raw["iteration"]), default=None)
+                return course_fields(raw, configs[start][0] if start is not None else None)
         except (ValueError, AttributeError, OverflowError):
             continue
     return {}
@@ -165,6 +215,12 @@ def settings(directory):
             }
             params["target_kl"] = config.get("ppo", {}).get("target_kl")
             params["adaptive_kl"] = train.get("adaptive_kl", False)
+            toy = config.get("toy", {})
+            scene = toy.get("scene", {}).get("name")
+            params["_toy_scene"] = scene
+            params["_toy_staged"] = toy.get("curriculum", {}).get("staged") is True
+            if scene in FIXED_SCENES or scene == "curriculum":
+                params["curriculum_fixed"] = int(scene in FIXED_SCENES)
             starts[start] = (params, start + int(train.get("iterations", 0)))
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
             continue
@@ -172,10 +228,23 @@ def settings(directory):
 
 
 def enrich(row, params):
-    """Infer legacy sample counts only when equal-size partitions are known."""
+    """Derive rates only where the matching numerator and denominator exist."""
     for k, v in params.items():
-        if isinstance(v, (int, float)):
+        if k in COLUMNS and isinstance(v, (int, float)):
             row.setdefault(k, v)
+    for metric, count in (
+        ("rear_selected_coverage", "rear_selected_tracked"),
+        ("rear_selected_hit_rate_2cm", "rear_selected_hits_2cm"),
+        ("rear_selected_clean_hit_rate_2cm", "rear_selected_clean_hits_2cm"),
+        ("rear_clean_per_moving", "rear_selected_clean_hits_2cm"),
+        ("selected_coverage", "selected_tracked"),
+        ("lock_missed_rate", "lock_missed"),
+        ("lock_refused_rate", "lock_refused"),
+        ("lock_deferred_rate", "lock_deferred"),
+    ):
+        denom = row.get(WEIGHTED[metric], 0)
+        if denom > 0 and count in row:
+            row.setdefault(metric, row[count] / denom)
     n, parts, count = (
         row.get(k, 0) for k in ("num_envs", "minibatches", "optimizer_steps")
     )
@@ -245,11 +314,11 @@ class Log:
                 j = bisect_left(starts, it)
                 params, self.target = configs[starts[j - 1]] if j else ({}, None)
                 enrich(row, params)
-                course = course_fields(raw)
-                stage = course.get("stage")
+                course = course_fields(raw, params)
+                stage = course.pop("stage", None)
+                row.update(course)
                 if stage and stage != "toys":
                     row.pop("level", None)
-                    row["toy_count"] = 0
                 if self.iters and it <= self.iters[-1]:
                     pos = bisect_left(self.iters, it)
                     del self.stages[pos:]

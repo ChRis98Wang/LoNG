@@ -167,3 +167,36 @@ def test_invalid_promotion_settings_and_explicit_skip(terms):
     with pytest.raises(ValueError):
         terms.cls(full_settle_rate=0)
     assert terms.cls(start_stage="toys", start_level=5).toy_count == TOY_COUNTS[5]
+
+
+def test_rear_qualification_is_an_extra_promotion_condition(terms, monkeypatch):
+    from long_t1.isaac.course_progress import progress
+    from long_t1.isaac.placement_tracking import PlacementTracker
+
+    s = make(terms, start_stage="toys", min_window_episodes=2, consecutive_windows_promote=1)
+    s.experimental = True
+    s.warmup = False
+    s.rear_clean_min = 0.2
+    s.placement = PlacementTracker(2, "cpu", precision=True)
+    s.placement.rear[:, 0] = 5
+    z = torch.zeros(2)
+    s.failed = z.bool()
+    s.captured = s.settled = s.success = ~s.failed
+    s.episode_length_buf = z + 100
+    s.distance = s.heading = z
+    s.stats = torch.zeros(2, 4)
+    s.pos = torch.zeros(2, 3)
+    s.odom = SimpleNamespace(pose=s.pos)
+    s.signals = SimpleNamespace(events=z, peak=z, reached=~z.bool(), clean=~z.bool())
+    monkeypatch.setitem(sys.modules, "long_t1.isaac.mdp.toy_dr", sys.modules[terms.cls.__module__.rsplit(".", 1)[0] + ".toy_dr"])
+    (r,) = terms.records(s, torch.tensor([0]))
+    assert r["reason"] == "success" and r["zero_collision"] and not r["precision_qualified"]
+    stats = progress(s.curriculum, False)
+    assert stats["curriculum_window_total"] == 1 and stats["curriculum_primary"] == 1
+    assert stats["curriculum_qualified"] == 0 and stats["curriculum_qualified_min"] == 0.5
+    terms.records(s, torch.tensor([1]))
+    assert s.curriculum.level == 0
+    s.placement.rear[1, -1] = 1
+    rejected, accepted = terms.records(s, torch.arange(2))
+    assert accepted["precision_qualified"] and not rejected["precision_qualified"]
+    assert s.curriculum.level == 1

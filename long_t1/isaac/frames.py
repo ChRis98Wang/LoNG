@@ -81,7 +81,9 @@ class HeadToF(TensorToF):
         self.actor = FrameBuffer(n, device, self.sensor.max_age)
         self.memory = None
         if cfg.get("foothold_control") == "spatial":
-            self.memory = SpatialMemory(n, device, max_age=self.sensor.max_age)
+            self.memory = SpatialMemory(
+                n, device, ttl_s=cfg.get("spatial_ttl_s", 6.0), max_age=self.sensor.max_age
+            )
         self.critic = FrameBuffer(n, device, self.sensor.max_age)
         self.lag = torch.zeros(n, dtype=torch.long, device=device)
         self.params = torch.zeros(n, 11, device=device)

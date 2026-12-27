@@ -45,6 +45,7 @@ def evaluate(
     layout_seed=None,
     dr_mode="full",
     odom_gain=None,
+    spatial_ttl_s=None,
     **overrides,
 ):
     if episodes < 1 or scene not in SCENES + EVAL_SCENES:
@@ -54,6 +55,8 @@ def evaluate(
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
     upgrade_tof(cfg)
+    from .course_progress import set_memory_ttl
+    set_memory_ttl(cfg, spatial_ttl_s)
     if cfg.get("backend") != "isaaclab":
         raise ValueError("expected an Isaac Lab checkpoint")
     if odom_gain is not None and ("toy" not in cfg or "gru_odom" not in cfg or not 0 <= odom_gain <= 1):
@@ -129,6 +132,7 @@ def evaluate(
         "settled",
         "light_touch_ok",
         "zero_collision",
+        "precision_qualified",
         "odom_error_m",
     ):
         if key in results[0]:
@@ -137,6 +141,13 @@ def evaluate(
         from .placement_summary import aggregate
 
         summary.update(aggregate(results))
+    if "toy" in cfg:
+        summary["toy_count"] = results[0].get("toy_count")
+        summary["layout_seed"] = cfg["isaac"]["layout_seed"]
+        if cfg.get("foothold_control") == "spatial":
+            summary["spatial_ttl_s"] = cfg.get("spatial_ttl_s", 6.0)
+        if "precision_qualified" in summary:
+            summary["rear_clean_min"] = cfg["toy"]["curriculum"]["rear_clean_min"]
     if "evaluation_odom_gain" in cfg["isaac"]:
         summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
     if output:
@@ -168,6 +179,7 @@ def main(argv=None):
     p.add_argument("--episodes", type=int, default=8)
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
+    p.add_argument("--spatial-ttl-s", type=float, help="Spatial memory lifetime override for this evaluation only")
     p.add_argument(
         "--dr-mode",
         choices=("full", "checkpoint", "clean"),

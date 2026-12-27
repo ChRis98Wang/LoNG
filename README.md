@@ -1,5 +1,7 @@
 # LoNG · QYRO T1 四足自主导航
 
+> **T1-20261227-11 · 玩具课程与后足触地诊断**　[检查所有存档、看板与续训命令](docs/PlayOdometry.md) · [实验记录](docs/ExperimentLog.md)
+
 > **T1-20261227-10 · MuJoCo 原生三维闭环与 Isaac Lab Manager**　[运行命令](docs/PlayOdometry.md) · [技术报告 HTML](docs/LoNG_T1_Play_Report.html) · [实验记录](docs/ExperimentLog.md)
 
 > **T1-20261227-09 · Play 与 GRU 里程计**　[回放、UWB 米制 XY、训练和接管对照](docs/PlayOdometry.md) · [本次实验记录](docs/ExperimentLog.md#t1-20261227-09--传感器回放和残差里程计)

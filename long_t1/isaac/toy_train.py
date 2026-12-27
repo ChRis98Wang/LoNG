@@ -154,6 +154,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--train-odom", action=argparse.BooleanOptionalAction, default=None,
                         help="Continue separate supervised updates on the same PPO trajectories.")
     parser.add_argument("--odom-gain", type=float, help="Override fitted residual gain [0,1].")
+    parser.add_argument("--spatial-ttl-s", type=float,
+                        help="Spatial terrain memory lifetime on a new run or transfer. Default 6 s.")
+    parser.add_argument("--toy-transfer", action="store_true",
+                        help="Start L0 from an empty-stage checkpoint in a new output directory.")
+    parser.add_argument("--rear-clean-min", type=float,
+                        help="With --toy-transfer, require zero toy collisions and this rear clean 2 cm fraction for the qualified promotion counter.")
     parser.add_argument("--scene", type=str)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
@@ -171,6 +177,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--smoke", action="store_true", help="Short GPU smoke test (16 envs, 3 iterations)")
     args = parser.parse_args(argv)
 
+    if args.rear_clean_min is not None and not args.toy_transfer:
+        parser.error("Use --rear-clean-min only on the initial --toy-transfer command")
+    if args.toy_transfer:
+        if not args.resume or not args.out or args.out.resolve()==args.resume.resolve().parent:
+            parser.error("--toy-transfer requires --resume and a separate --out")
+        if args.out.exists() and any(args.out.iterdir()):
+            parser.error("For transfer, choose an empty output directory")
+        if args.scene or args.start_stage:
+            parser.error("Transfer starts the staged curriculum at L0 automatically")
     if args.out is None:
         if args.resume:
             args.out = args.resume.parent
@@ -184,6 +199,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if latest.exists() and (args.resume is None or latest.resolve() != args.resume.resolve()):
         raise FileExistsError(f"Refusing to overwrite {latest}. Choose --resume or a new --out.")
     ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    if args.toy_transfer:
+        from .course_progress import transfer_to_toys
+        ckpt = transfer_to_toys(ckpt, args.rear_clean_min)
     if ckpt is not None:
         cfg = ckpt["config"]
         if cfg.get("actor_schema") != "t1-odo-z-v1":
@@ -205,6 +223,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             cfg["gru_odom"]["gain"] = args.odom_gain
     configure_placement(cfg, args.foothold_method, ckpt is not None)
     configure_control(cfg, args.foothold_control, ckpt is not None)
+    if args.spatial_ttl_s is not None:
+        from .course_progress import set_memory_ttl
+        if args.resume and not args.toy_transfer:
+            parser.error("Resume keeps its spatial memory lifetime. Use a separate transfer to change it.")
+        set_memory_ttl(cfg, args.spatial_ttl_s)
     if ("placement" in cfg or "pff" in cfg) and args.risk_weight is not None:
         parser.error("--risk-weight is for the original Risk baseline only")
     cfg.setdefault("isaac", {})["physics"] = "newton_mjwarp"

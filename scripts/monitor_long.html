@@ -177,6 +177,20 @@
       color: var(--green);
       background: #e2f6ee;
     }
+    .course {
+      background: #f3f7fc;
+      border-radius: 8px;
+      margin-top: 12px;
+      padding: 10px 13px;
+      font-size: 13px;
+      line-height: 1.7;
+    }
+    .course strong {
+      font-size: 15px;
+    }
+    .course .bar {
+      height: 4px;
+    }
     .title {
       font-weight: 680;
       font-size: 18px;
@@ -518,6 +532,20 @@
       iteration: "最新轮次",
       level: "课程等级",
       toy_count: "玩具数",
+      geometry_weight: "几何监督阶段系数",
+      geometry_loss_coefficient: "几何损失实际系数",
+      candidate_overlap_fraction: "候选落点与玩具几何重叠率",
+      strict_zero_collision: "严格零碰撞（1 为开启）",
+      rear_clean_min: "逐局后脚 2 cm 无碰门槛（按运动落地）",
+      curriculum_fixed: "固定场景（1 为固定）",
+      curriculum_window_total: "课程窗口已结算回合",
+      curriculum_window_size: "课程窗口所需回合",
+      curriculum_streak: "连续达标窗口数",
+      curriculum_required: "晋级所需连续窗口数",
+      curriculum_primary: "课程窗口主指标",
+      curriculum_primary_min: "主指标门槛",
+      curriculum_qualified: "课程窗口合格指标",
+      curriculum_qualified_min: "合格指标门槛",
       episodes: "结算回合",
       samples: "采集步数",
       num_envs: "环境数",
@@ -554,6 +582,7 @@
       success_rate: "成功率",
       zero_collision: "零碰撞成功率",
       light_touch_ok: "碰撞合格且成功",
+      precision_qualified: "逐局精准达标率",
       failure_rate: "失败率",
       timeout_rate: "超时率",
       toy_events: "碰撞次数 / 局",
@@ -572,6 +601,22 @@
       selected_hit_rate_2cm: "选点 2 cm 命中率",
       selected_error_mm: "选点误差 · mm",
       selected_coverage: "选点覆盖率",
+      rear_moving_touchdowns: "后脚运动中落地数",
+      rear_selected_tracked: "后脚选点跟踪落地数",
+      rear_selected_coverage: "后脚选点覆盖率",
+      rear_selected_hits_2cm: "后脚选点 2 cm 命中数",
+      rear_selected_clean_hits_2cm: "后脚选点 2 cm 无碰命中数",
+      rear_selected_hit_rate_2cm: "后脚选点 2 cm 命中率",
+      rear_selected_clean_hit_rate_2cm: "后脚选点 2 cm 无碰率（按已选点）",
+      rear_clean_per_moving: "后脚 2 cm 无碰率（按运动落地）",
+      rear_selected_error_mm: "后脚选点误差 · mm",
+      lock_at_release: "离地即锁定数",
+      lock_deferred: "延迟锁定数",
+      lock_refused: "拒绝锁定数",
+      lock_missed: "错过锁定数",
+      lock_deferred_rate: "延迟锁定率",
+      lock_refused_rate: "拒绝锁定率",
+      lock_missed_rate: "错过锁定率",
       pff_valid_fraction: "PFF 有效样本率",
       pff_land_brier: "PFF 落地 Brier",
       risk_head_grad_norm: "风险头梯度范数",
@@ -581,7 +626,9 @@
       reconstruction: "地形重建损失",
       entropy: "策略熵",
       symmetry: "对称损失",
-      grid_mean_support: "融合栅格平均置信度",
+      front_evidence_fraction: "前脚至少一格有观测记录的比例（按足与控制帧）",
+      rear_evidence_fraction: "后脚至少一格有观测记录的比例（按足与控制帧）",
+      grid_mean_support: "融合栅格平均观测权重",
       visible_fraction: "可见格比例",
       new_frame_fraction: "新帧比例",
       peak_cuda_mib: "PyTorch 分配峰值 · MiB",
@@ -605,7 +652,11 @@
       整轮用时: ["previous_iter_wall_s", "collect_s", "update_s"],
       采样分析: ["profile_collect_ms", "profile_env_ms", "profile_tof_ms", "profile_terrain_ms", "profile_policy_ms", "profile_reset_ms", "profile_bootstrap_ms"],
       玩具与落足: ["toy_events", "toy_peak_n", "phase_mae", "slip_m_s"],
+      玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
       精准落足: ["selected_hit_rate_2cm", "selected_error_mm", "selected_coverage", "selected_tracked"],
+      候选观测: ["front_evidence_fraction", "rear_evidence_fraction", "candidate_overlap_fraction"],
+      后脚落足: ["rear_selected_coverage", "rear_selected_error_mm", "rear_selected_clean_hit_rate_2cm", "rear_clean_per_moving"],
+      选点锁定: ["selected_coverage", "lock_refused_rate", "lock_deferred_rate", "lock_missed_rate"],
       "PFF 概率场": ["pff_valid_fraction", "pff_land_brier", "selected_coverage", "selected_hit_rate_2cm"],
       风险与奖励: ["risk_field_brier", "risk_field_loss", "reward_nav", "reward_stab"],
       显存与吞吐: ["peak_reserved_mib", "peak_cuda_mib", "samples_per_s", "accepted_sps"],
@@ -623,9 +674,68 @@
       ["toys", "玩具课程"],
     ]);
     function course(s) {
-      const count = Number.isFinite(s.toy_count) ? " · " + fmt("toy_count", s.toy_count) + " 个玩具" : "";
+      const count = Number.isFinite(s.toy_count) ? " · " + fmt("toy_count", s.toy_count) + " 个玩具" : " · 玩具数未知";
       if (stageLabels.has(s.stage) && s.stage !== "toys") return stageLabels.get(s.stage) + count;
-      return "L" + fmt("level", s.level) + count;
+      const level = Number.isFinite(s.level) ? "L" + fmt("level", s.level) : "";
+      if (s.stage === "toys") return (level || stageLabels.get(s.stage)) + count;
+      return "阶段未知" + (level ? " · " + level : "") + count;
+    }
+    function geometry(s) {
+      if (Number.isFinite(s.geometry_loss_coefficient))
+        return s.geometry_loss_coefficient > 0 ? "几何监督开启" : "几何监督关闭";
+      if (!Number.isFinite(s.geometry_weight)) return "几何监督未知";
+      return s.geometry_weight > 0 ? "几何监督开启" : "几何监督关闭";
+    }
+    function nextStage(s) {
+      if (s.curriculum_fixed === 1) return "固定场景，不晋级";
+      if (s.curriculum_fixed !== 0) return "晋级设置未知";
+      if (s.stage === "walk") return "下一阶段 · 短程刹停";
+      if (s.stage === "brake") return "下一阶段 · 空场全程";
+      if (s.stage === "full") return "下一阶段 · L0 · 4 个玩具";
+      if (s.stage === "toys" && Number.isInteger(s.level) && s.level >= 0 && s.level <= 11)
+        return s.level === 11 ? "最高等级" : "下一等级 · L" + (s.level + 1);
+      return "下一阶段未知";
+    }
+    function gateNames(s) {
+      if (s.stage === "walk") return ["到达且未失败", "未失败"];
+      if (s.stage === "toys" && s.rear_clean_min > 0) return ["站稳", "逐局精准达标"];
+      if (s.stage === "toys" && s.strict_zero_collision === 1) return ["站稳", "零碰撞且站稳"];
+      if (stageLabels.has(s.stage)) return ["站稳", "碰撞合格且站稳"];
+      return ["主指标", "合格指标"];
+    }
+    function qualification(s) {
+      if (s.stage !== "toys") return "";
+      if (s.rear_clean_min > 0)
+        return "逐局精准达标要求站稳、零碰撞，且后脚 2 cm 无碰命中数占该局全部后脚运动落地数 ≥ " +
+          fmt("rear_clean_min", s.rear_clean_min) + "。未选点也计入分母。";
+      if (s.strict_zero_collision === 1) return "碰撞条件要求全局零碰撞。";
+      if (s.strict_zero_collision === 0) return "碰撞条件允许限额内的轻触。";
+      return "碰撞条件未记录。";
+    }
+    function gateProgress(s) {
+      const conditions = qualification(s) ? [qualification(s)] : [];
+      if (s.curriculum_fixed === 1) return conditions;
+      if (!Number.isFinite(s.curriculum_window_size)) return ["晋级窗口未记录", ...conditions];
+      const pair = (a, b) => fmt(a, s[a]) + " / " + fmt(b, s[b]);
+      const [primary, qualified] = gateNames(s);
+      return [
+        "本窗口 " + pair("curriculum_window_total", "curriculum_window_size") + " 局　连续达标 " +
+          pair("curriculum_streak", "curriculum_required") + " 窗",
+        primary + " " + pair("curriculum_primary", "curriculum_primary_min") + "　" +
+          qualified + " " + pair("curriculum_qualified", "curriculum_qualified_min") + "（当前 / 门槛）",
+        ...conditions,
+      ];
+    }
+    function coursePanel(s) {
+      const progress = gateProgress(s);
+      const fill = s.curriculum_window_total / s.curriculum_window_size;
+      const bar = s.curriculum_fixed === 0 && Number.isFinite(fill)
+        ? '<div class="bar"><i style="width:' + Math.min(100, Math.max(0, 100 * fill)) + '%"></i></div>'
+        : "";
+      return '<div class="course"><div class="row between"><strong>' + course(s) +
+        '</strong><span class="tag ' + (s.geometry_weight > 0 ? "live" : "") + '">' +
+        geometry(s) + "</span></div>" + nextStage(s) + bar +
+        progress.map((line) => "<div>" + line + "</div>").join("") + "</div>";
     }
     const options = Object.keys(labels)
       .filter((k) => !["iteration"].includes(k))
@@ -636,6 +746,13 @@
         " ",
       ),
     );
+    for (const key of [
+      "curriculum_primary", "curriculum_qualified", "curriculum_primary_min", "curriculum_qualified_min",
+      "front_evidence_fraction", "rear_evidence_fraction", "candidate_overlap_fraction",
+      "rear_clean_min", "precision_qualified",
+      "rear_selected_coverage", "rear_selected_hit_rate_2cm", "rear_selected_clean_hit_rate_2cm",
+      "rear_clean_per_moving", "lock_missed_rate", "lock_deferred_rate", "lock_refused_rate",
+    ]) pct.add(key);
     const num = (v, n = 1) =>
       Number.isFinite(v)
         ? v.toLocaleString("en-US", { maximumFractionDigits: n, minimumFractionDigits: n })
@@ -695,7 +812,15 @@
     }
     function alerts(s, run) {
       const a = [];
-      const empty = stageLabels.has(s.stage) && s.stage !== "toys";
+      const empty = s.toy_count === 0 || (stageLabels.has(s.stage) && s.stage !== "toys");
+      if (empty) a.push("当前为空场，零碰撞成功率不能证明避玩具能力。");
+      if (s.toy_count > 0 && (s.geometry_loss_coefficient ?? s.geometry_weight) === 0) a.push("有玩具，但几何监督权重为零。");
+      if (s.toy_count > 0 && s.candidate_overlap_fraction === 0)
+        a.push("候选足印未与玩具重叠，请检查路线、玩具位置与监督标签。");
+      if (s.rear_evidence_fraction === 0)
+        a.push("后脚候选无有效地形记录，请检查视野、里程计和记忆时效。");
+      if (s.rear_moving_touchdowns > 0 && s.rear_selected_tracked === 0)
+        a.push("后脚未选中落点，无法评估选点误差。");
       if (!empty && s.episodes > 0 && s.reached === 0 && s.toy_events === 0)
         a.push("未到达且未记录碰撞。先查最远前进距离。");
       if (!empty && s.hazard_positive_fraction === 0) a.push("风险标签没有正格，低 Brier 无法验证障碍识别。");
@@ -765,6 +890,15 @@
         ["coverage", "样本覆盖"],
         ["stop_kl", "触发早停 KL"],
       ];
+      if (s.toy_count > 0)
+        mini.push(
+          ["toy_events", "碰撞次数 / 局"],
+          ["toy_peak_n", "碰撞峰值 · N"],
+          ["light_touch_ok", "碰撞合格且成功"],
+          ["hazard_positive_fraction", "风险正格占比"],
+        );
+      if (s.rear_clean_min > 0)
+        mini.push(["precision_qualified", "逐局精准达标率"]);
       if (Number.isFinite(s.selected_tracked))
         mini.push(
           ["placement_moving_touchdowns", "运动中落地数"],
@@ -772,6 +906,27 @@
           ["selected_coverage", "选点覆盖率"],
           ["selected_hit_rate_2cm", "选点 2 cm 命中率"],
           ["selected_error_mm", "选点误差 · mm"],
+        );
+      if (Number.isFinite(s.candidate_overlap_fraction))
+        mini.push(["candidate_overlap_fraction", "候选与玩具重叠率"]);
+      if (Number.isFinite(s.rear_evidence_fraction))
+        mini.push(["front_evidence_fraction", "前脚有候选记录占比"], ["rear_evidence_fraction", "后脚有候选记录占比"]);
+      if (Number.isFinite(s.lock_refused))
+        mini.push(
+          ["lock_refused_rate", "拒绝锁定率"],
+          ["lock_deferred_rate", "延迟锁定率"],
+          ["lock_missed_rate", "错过锁定率"],
+        );
+      if (Number.isFinite(s.rear_moving_touchdowns))
+        mini.push(
+          ["rear_moving_touchdowns", "后脚运动落地数"],
+          ["rear_selected_tracked", "后脚选点数"],
+          ["rear_selected_coverage", "后脚选点覆盖率"],
+          ["rear_selected_error_mm", "后脚误差 · mm"],
+          ["rear_selected_hits_2cm", "后脚 2 cm 命中数"],
+          ["rear_selected_hit_rate_2cm", "后脚 2 cm 命中率"],
+          ["rear_selected_clean_hit_rate_2cm", "后脚 2 cm 无碰 / 已选"],
+          ["rear_clean_per_moving", "后脚 2 cm 无碰 / 落地"],
         );
       if (Number.isFinite(s.pff_valid_fraction))
         mini.push(["pff_valid_fraction", "PFF 有效样本率"], ["pff_land_brier", "PFF 落地 Brier"]);
@@ -785,8 +940,6 @@
         f("iteration") +
         (total ? " / " + num(total, 0) : "") +
         " 轮</b><small>" +
-        course(s) +
-        "　" +
         f("num_envs") +
         " × " +
         f("steps") +
@@ -801,6 +954,7 @@
         '">' +
         segment(s) +
         "</div>" +
+        coursePanel(s) +
         '<div class="major">' +
         main.map(([k, t]) => "<div><small>" + t + "</small><b>" + f(k) + "</b></div>").join("") +
         "</div>" +
@@ -1090,6 +1244,11 @@
         ["排除前段轮数", (r) => r.summary.excluded_rows],
         ["触发 KL 有记录轮数", (r) => r.summary.stop_kl_n],
         ["分段计时轮数", (r) => r.summary.profile_env_ms_n],
+        ["课程进度", (r) => nextStage(r.summary)],
+        ["几何监督", (r) => geometry(r.summary)],
+        ["主指标含义", (r) => gateNames(r.summary)[0]],
+        ["合格指标含义", (r) => gateNames(r.summary)[1]],
+        ["玩具合格条件", (r) => qualification(r.summary)],
         ...Object.entries(allLabels).map(([key, label]) => [
           label,
           (r) => (key === "stage" ? fmt(key, r.summary[key]) : r.summary[key]),
@@ -1125,6 +1284,8 @@
             : "整卡快照不可用",
           s.mixed ? segment(s) : "同一训练段，排除前段 " + s.excluded_rows + " 轮",
           "触发 KL 有记录 " + s.stop_kl_n + " 轮，分段计时 " + s.profile_env_ms_n + " 轮",
+          course(s) + "　" + geometry(s) + "　" + nextStage(s),
+          ...gateProgress(s),
           ...keys.map((k) => allLabels[k] + "　" + fmt(k, s[k])),
           alerts(s, r),
         );

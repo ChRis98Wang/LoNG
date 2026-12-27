@@ -88,3 +88,30 @@ def test_native_loop(monkeypatch, spatial):
         assert seen[i] == (0, 0, 0, None)
         assert seen[i + 3][1:3] == pytest.approx((0.12, 0.1))
         assert seen[i + 3][3] is not None
+
+
+def test_mujoco_toy_contact_persists_for_next_frame():
+    import torch
+    from long_t1.mujoco_audit import ContactAudit
+
+    goal = (3.27, 0, 0)
+    model, boxes = world("toy_l0_4", 2026, 400, goal)
+    d = mj.MjData(model)
+    mj.mj_resetDataKeyframe(model, d, 0)
+    mj.mj_forward(model, d)
+    # Put FL directly into the first real box, without mocking solver forces.
+    d.qpos[:2] += boxes[0, :2] - d.site("sole_FL").xpos[:2]
+    mj.mj_forward(model, d)
+    audit = ContactAudit(model, boxes, goal, "cpu")
+    target = d.ctrl.copy()
+    audit.command(d, target)
+    advance(model, d, target, audit)
+    audit.finish(d, torch.tensor([True]))
+    audit.command(d, target)
+    assert 0 in audit.touched
+    stats = audit.summary()
+    assert 1 in stats["contacted_toy_ids"]
+    assert stats["toy_events_mj"] == 1
+    assert stats["peak_toy_normal_n"] > 0.5
+    audit.start_interval()
+    assert not audit.touched and audit.summary()["toy_events_mj"] == 1

@@ -15,6 +15,7 @@ from .isaac.play import panel
 from .isaac.task import DT
 from .isaac.toy_world import TOY_BUDGET_S, toy_courses
 from .isaac.world import ASSET, WHEELS, specification
+from .mujoco_audit import ContactAudit
 from .odom_runtime import attach_odom
 from .play_scores import act_with_scores
 from .shadow import Shadow
@@ -93,7 +94,7 @@ class Controller(Shadow):
 
     def _act(self):
         action, state, *self.prediction = act_with_scores(
-            self.model, self.obs, self.state
+            self.model, self.obs, self.state, self.audit.trace
         )
         return action, state
 
@@ -124,13 +125,20 @@ class Controller(Shadow):
         return target.cpu().numpy()
 
 
-def advance(model, d, target):
+def advance(model, d, target, audit=None):
     """Four position setpoints per 20 ms policy tick."""
+    if audit is not None:
+        audit.start_interval()
     start = d.ctrl.copy()
     steps = round(0.005 / model.opt.timestep)
     for k in range(1, 5):
         d.ctrl[:] = start + (target - start) * (k / 4)
-        mj.mj_step(model, d, nstep=steps)
+        if audit is None:
+            mj.mj_step(model, d, nstep=steps)
+        else:
+            for _ in range(steps):
+                mj.mj_step(model, d)
+                audit.substep(model, d)
     mj.mj_forward(model, d)
 
 
@@ -155,32 +163,72 @@ def compose(renderer, cam, d, controller, title, episode, a, supervised):
         supervised,
         "" if a.no_window else "Q quit",
     )
-    if renderer is None:
-        return hud
-    renderer.update_scene(d, camera=cam)
-    image = Image.new("RGB", (1920, 900), "#091725")
-    image.paste(Image.fromarray(renderer.render()))
-    image.paste(hud.resize((800, 500), Image.Resampling.LANCZOS), (1120, 200))
     from .play_view import _font
 
+    image = Image.new("RGB", (1920, 900), "#091725")
+    stats = controller.audit.summary()
+    desktop = renderer is None
+    if desktop:
+        image.paste(hud)
+        image.paste(controller.audit.course(d, (480, 430)), (1440, 195))
+    else:
+        renderer.update_scene(d, camera=cam)
+        image.paste(Image.fromarray(renderer.render()))
+        image.paste(hud.resize((800, 500), Image.Resampling.LANCZOS), (1120, 146))
+        image.paste(controller.audit.course(d, (800, 245)), (1120, 650))
     draw = ImageDraw.Draw(image)
-    draw.text((1160, 68), "MUJOCO   /   T1", font=_font(34, True), fill="#53ead0")
-    draw.text(
-        (1160, 130),
-        f"{round(1 / d.model.opt.timestep)} Hz physics    /    50 Hz policy    /    10 Hz ToF",
-        font=_font(22, False),
+    left = 1460 if desktop else 1140
+
+    def label(y, text, color="#e6f4ff", size=18):
+        draw.text((left, y), text, font=_font(size, False), fill=color)
+
+    label(17, f"MUJOCO   /   {a.scene}   /   {stats['toy_count']} toys", "#53ead0", 21)
+    label(
+        52,
+        f"Checkpoint   {controller.saved_scene}    |    Layout   {controller.cfg['isaac']['layout_seed']}",
+        "#ffc177" if supervised is False else "#b6d1df",
+        16,
     )
-    draw.text(
-        (1160, 740),
-        f"Time   {d.time:.2f} s      /      Base height   {d.qpos[2]:.3f} m",
-        font=_font(22, False),
+    label(
+        84,
+        f"Toy events   {stats['toy_events_mj']}     /     Peak normal   {stats['peak_toy_normal_n']:.1f} N",
     )
-    draw.text(
-        (1160, 794),
-        "Clean dynamics   /   Geometric depth   /   Closed loop",
-        font=_font(19, False),
-        fill="#a6c2da",
-    )
+    if supervised is False:
+        label(115, "EMPTY STAGE AT SAVE   /   geometry loss off", "#ffac72", 16)
+    else:
+        label(115, "Checkpoint stage alone cannot verify avoidance", "#b6d1df", 16)
+    if desktop:
+        label(651, "TOUCHDOWN AUDIT   /   SIM ONLY", "#53ead0")
+        label(690, f"Moving touchdowns   {stats['moving_touchdowns']}")
+        label(
+            720,
+            f"Swing / impact contacts   {stats['foot_swing_contacts']} / {stats['foot_impact_contacts']}",
+        )
+        if "selected_tracked" in stats:
+            label(
+                752,
+                f"Accepted   {stats['selected_tracked']}     /     within 2 cm   {stats['selected_hits_2cm']}",
+            )
+            label(
+                784,
+                f"Rear clean 2 cm / moving   {int(stats['rear_selected_clean_hits_2cm'])} / {int(stats['rear_moving_touchdowns'])}",
+            )
+            if "lock_refused" in stats:
+                label(
+                    816,
+                    f"Refused / missed   {stats['lock_refused']} / {stats['lock_missed']}",
+                )
+        else:
+            label(752, "No explicit foothold commands", "#ffc177")
+        label(856, "Blue +   accepted target    /    Red   toy contact", "#b6d1df", 15)
+    elif "selected_tracked" in stats:
+        draw.text(
+            (35, 850),
+            f"Selected within 2 cm   {stats['selected_hits_2cm']} / {stats['selected_tracked']}      Rear clean / moving   {int(stats['rear_selected_clean_hits_2cm'])} / {int(stats['rear_moving_touchdowns'])}",
+            font=_font(20, True),
+            stroke_width=2,
+            stroke_fill="#091725",
+        )
     return image
 
 
@@ -210,6 +258,8 @@ def simulate(actor, data, a, nav, show, supervised):
         c = Controller(cfg, actor, goal)
         attach_odom(c.odom, data, gain=a.odom_gain)
         c.nav = nav
+        c.audit = ContactAudit(m, boxes, goal, c.device)
+        c.saved_scene = getattr(a, "saved_scene", "unknown")
         c.boxes = c.home.new_tensor(boxes)[None]
         c.goals = c.command
         names = specification()[0]
@@ -241,6 +291,7 @@ def simulate(actor, data, a, nav, show, supervised):
                     reason = "fall"
                     break
                 target = c.decide(d, tick)
+                c.audit.command(d, target)
                 if viewer:
                     if not viewer.is_running():
                         return
@@ -251,7 +302,8 @@ def simulate(actor, data, a, nav, show, supervised):
                     compose(renderer, cam, d, c, title, ep, a, supervised)
                 ):
                     return
-                advance(m, d, target)
+                advance(m, d, target, c.audit)
+                c.audit.finish(d, c.moving)
                 if viewer or a.uwb == "stream":
                     deadline += DT / a.speed
                     time.sleep(max(0, deadline - time.perf_counter()))
@@ -260,6 +312,10 @@ def simulate(actor, data, a, nav, show, supervised):
             json.dumps(
                 {
                     "backend": "mujoco",
+                    "checkpoint_scene": c.saved_scene,
+                    "play_scene": a.scene,
+                    "layout_seed": cfg["isaac"]["layout_seed"],
+                    **c.audit.summary(),
                     "episode": ep,
                     "duration_s": round(d.time, 4),
                     "reason": reason,

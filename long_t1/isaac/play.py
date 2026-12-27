@@ -74,6 +74,11 @@ def parse(argv=None):
         default=1.0,
         help="Preview speed. Recorded time stays physical.",
     )
+    p.add_argument(
+        "--spatial-ttl-s",
+        type=float,
+        help="Spatial memory lifetime override for this replay only",
+    )
     a = p.parse_args(argv)
     if a.backend == "mujoco":
         if a.dr_mode not in (None, "clean"):
@@ -148,7 +153,6 @@ def output(a):
     """Write each presented frame once. Pausing does not duplicate video frames."""
     cv = writer = None
     name = "LoNG T1 | Play"
-    hud_only = a.backend == "mujoco" and not a.video
     if not a.no_window:
         if sys.platform.startswith("linux") and not (
             os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")
@@ -157,7 +161,7 @@ def output(a):
         import cv2 as cv
 
         cv.namedWindow(name, cv.WINDOW_NORMAL)
-        cv.resizeWindow(name, 1440, 900 if hud_only else 675)
+        cv.resizeWindow(name, 1440, 675)
     try:
         if a.video:
             if not shutil.which("ffmpeg"):
@@ -198,10 +202,7 @@ def output(a):
             )
 
         def show(image):
-            if (
-                image.size != ((1440, 900) if hud_only else (1920, 900))
-                or image.mode != "RGB"
-            ):
+            if image.size != (1920, 900) or image.mode != "RGB":
                 raise ValueError("Invalid RGB frame")
             if writer:
                 writer.stdin.write(image.tobytes())
@@ -288,6 +289,28 @@ def panel(
         status=status,
         controls=controls,
     )
+    if "foothold_map" in obs:
+        from PIL import ImageDraw
+
+        from ..play_view import _font
+
+        counts = (obs["foothold_map"][0, ..., 1] > 0).sum(-1).tolist()
+        draw = ImageDraw.Draw(img)
+        if not sum(counts):
+            draw.rectangle((676, 658, 1390, 796), fill="#081521")
+            draw.text(
+                (1033, 720),
+                "No supported candidates yet",
+                anchor="mm",
+                font=_font(20, False),
+                fill="#ffc177",
+            )
+        # The HUD bottom bar is shared by MuJoCo and Isaac Lab.
+        text = "Supported / 25    " + "    ".join(
+            f"{leg} {n}"
+            for leg, n in zip(("FL", "FR", "RL", "RR"), counts, strict=True)
+        )
+        draw.text((957, 875), text, anchor="mm", font=_font(15, False), fill="#c6dce6")
     return img
 
 
@@ -398,8 +421,28 @@ def main(argv=None):
         or cfg["isaac"]["depth_mode"] != "axial"
     ):
         raise ValueError("Expected the axial 288x190 main ToF")
+    from .course_progress import set_memory_ttl
+
+    set_memory_ttl(cfg, a.spatial_ttl_s)
+    if cfg.get("foothold_control") == "spatial":
+        print(f"Spatial memory {cfg.get('spatial_ttl_s', 6.0):g} s", flush=True)
     supervised = supervision_hint(data)
-    a.scene = a.scene or checkpoint_scene(data)
+    try:
+        a.saved_scene = checkpoint_scene(data)
+    except ValueError:
+        if a.scene is None:
+            raise
+        a.saved_scene = "unknown"
+    a.scene = a.scene or a.saved_scene
+    print(
+        f"Checkpoint {a.saved_scene} | Play {a.scene} | Actor #{data['iteration']}",
+        flush=True,
+    )
+    if supervised is False and a.scene in EVAL_SCENES[: len(TOY_COUNTS)]:
+        print(
+            "WARNING: saved in an empty stage. Playing with toys does not train the avoidance head.",
+            flush=True,
+        )
     layout = a.seed if a.layout_seed is None else a.layout_seed
     cfg["toy"]["scene"].update(name=a.scene, layout_seed=layout)
     cfg["isaac"].update(layout_seed=layout, warmup=False, evaluation_dr=a.dr_mode)
