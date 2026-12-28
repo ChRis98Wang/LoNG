@@ -2,6 +2,7 @@
 
 import torch
 
+from ..park_course import PHASES, record_walk
 from ..placement_tracking import LOCK_KEYS, REAR_KEYS, TRACK_KEYS
 from ..task import DT
 from ..toy_world import TOY_COUNTS, TOY_SCENES, scene_stage
@@ -48,6 +49,9 @@ def episode_records(state, ids):
         episode_gain = getattr(corrector, "episode_gain", None)
         if episode_gain is not None:
             fields += (episode_gain[ids],)
+    course = getattr(state, "park_course", None)
+    if course is not None:
+        fields += (course.lanes[ids], state.pos[ids, 0], state.pos[ids, 1])
     summary = torch.stack(
         (
             ids,
@@ -82,6 +86,15 @@ def episode_records(state, ids):
                 "warmup": state.warmup,
             }
         )
+        if course is not None:
+            phase_id, x, y = toy[-3:]
+            toy = toy[:-3]
+            if phase_id < 0:
+                raise RuntimeError("Park lane ended without a reset")
+            phase = PHASES[int(phase_id)]
+            rows[-1].update(
+                park_phase=phase, precision_short_goal=phase != "full", park_end_x_m=x, park_end_y_m=y
+            )
         if episode_gain is not None:
             rows[-1]["odo_episode_gain"] = float(toy.pop())
         elif getattr(corrector, "replaces_step", False):
@@ -114,7 +127,7 @@ def episode_records(state, ids):
                 )
         if name.startswith("toy_"):
             rows[-1].update(
-                stage=scene_stage(name),
+                stage=rows[-1].get("park_phase", scene_stage(name)),
                 toy_count=TOY_COUNTS[TOY_SCENES.index(name)] if name in TOY_SCENES else 0,
             )
         if state.scene_name == "curriculum" and int(j) == state.curriculum.level:
@@ -128,6 +141,8 @@ def episode_records(state, ids):
     if getattr(state, "toy_audit", None) is not None:
         for row, detail in zip(rows, state.toy_audit.records(state, ids), strict=True):
             row.update(detail)
+            if row.get("park_phase") == "walk":
+                record_walk(row)
     if getattr(state, "placement_trace", None) is not None:
         if state.placement_trace.score_policy:
             samples = [state.placement.selected, state.placement.rear]

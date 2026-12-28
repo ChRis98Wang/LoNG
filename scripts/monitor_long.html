@@ -640,8 +640,8 @@
     const hasWarmup = (s) => warmStages.has(s.warmup_stage);
     const warmKinds = (s) => s.warmup_stage === "geometry" ? ["geometry"] : ["event", "lead"];
     const warmHeads = {geometry: "几何预测", event: "碰撞概率场", lead: "K 预警"};
-    const withPretraining = (s) => hasWarmup(s) || s.warmup_schema === "heldout-l0-v1";
-    const warmGuide = "停车 → 精准落足 → 几何预测预热 → GRU 空间记忆 → 概率场与 K 预警预热 → 六组 Field";
+    const withPretraining = (s) => hasWarmup(s) || hasParkPhase(s) || s.warmup_schema === "heldout-l0-v1";
+    const warmGuide = "停车 → 精准落足 → 几何预测预热（Geometry） → GRU 空间记忆 → 概率场与 K 预警预热（Predict） → Field 对照";
     const warmScope = "留出验证每窗至少 25 次更新。样本不足时延长窗口，每个预测头须连续通过两窗。指标取末轮的当前窗，关窗时显示已结算窗。";
     const warmLabels = {warmup_limit: "预热轮数上限", warmup_holdout_envs: "留出环境数", warmup_passed: "预热总验收"};
     for (const [kind, name] of Object.entries(warmHeads)) {
@@ -658,7 +658,25 @@
       ["park", "停车"], ["place", "精准落足"], ["memory", "GRU 空间记忆"], ["field", "概率场"],
     ]);
     const hasPrecision = (s) => !hasWarmup(s) && precisionStages.has(s.precision_stage);
-    const shortPark = (s) => s.precision_stage === "park" && s.precision_short_goal === 1;
+    const parkPhases = new Map([["walk", "空场直行训练"], ["brake", "空场短距停车"], ["full", "空场全程验收"]]);
+    const hasParkPhase = (s) => s.precision_stage === "park" && parkPhases.has(s.park_phase);
+    const shortPark = (s) => hasParkPhase(s) ? s.park_phase !== "full" : s.precision_stage === "park" && s.precision_short_goal === 1;
+    const parkLabels = {
+      park_stage_windows: "Park 连续达标窗数",
+      park_stage_required: "Park 所需连续窗数",
+      park_stage_episodes: "Park 本窗已结算局数",
+      park_stage_min: "Park 每窗最少结算局数",
+      park_stage_forward: "Park 最近窗稳定前进率",
+      park_stage_failure: "Park 最近窗失败率",
+      park_stage_reach: "Park 最近窗到达率",
+      park_stage_settle: "Park 最近窗站稳率",
+      park_pose_rate: "到达且航向达标回合比例",
+      park_forward_m: "沿目标方向净前进 · m",
+      park_abs_lateral_m: "终点绝对侧偏 · m",
+      park_hold_s: "每局最长连续停稳时间均值 · s",
+      park_pose_ticks: "位置与航向达标帧数",
+      park_moving_pose_fraction: "位置与航向达标帧中仍给运动指令的比例",
+    };
     const precisionGuide = "Precision · " + [...precisionStages.values()].join(" → ");
     const precisionLabels = {
       precision_short_goal: "停车短距预热（1 为预热）",
@@ -693,6 +711,7 @@
       ...leadLabels,
       ...warmLabels,
       ...precisionLabels,
+      ...parkLabels,
       ...mixLabels,
       random_shapes: "随机组合玩具（1 开启）",
       layout_seed: "布局种子",
@@ -863,6 +882,9 @@
       "双头预热": ["warmup_event_windows", "warmup_lead_windows", "warmup_event_skill", "warmup_lead_skill"],
       "概率场预热": ["warmup_event_windows", "warmup_event_positive", "warmup_event_skill", "warmup_event_lift", "warmup_event_rate", "warmup_event_predicted"],
       "K 预警预热": ["warmup_lead_windows", "warmup_lead_positive", "warmup_lead_skill", "warmup_lead_lift", "warmup_lead_rate", "warmup_lead_predicted"],
+      "Park 子阶段": ["park_stage_forward", "park_stage_failure", "park_stage_reach", "park_stage_settle"],
+      "Park 直行": ["park_forward_m", "park_abs_lateral_m"],
+      "Park 停车": ["park_pose_rate", "park_hold_s", "park_moving_pose_fraction"],
       "Precision 验收": ["precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage"],
       候选观测: ["front_evidence_fraction", "rear_evidence_fraction", "candidate_overlap_fraction"],
       后脚落足: ["rear_selected_coverage", "rear_selected_error_mm", "rear_selected_clean_hit_rate_2cm", "rear_clean_per_moving"],
@@ -918,6 +940,7 @@
       if (hasWarmup(s)) return warmStages.get(s.warmup_stage) + (stageLabels.has(s.stage) ? " · " + scene(s) : "");
       if (hasPrecision(s)) {
         const name = "Precision · " + fmt("precision_stage", s.precision_stage);
+        if (hasParkPhase(s)) return name + " · " + parkPhases.get(s.park_phase);
         if (shortPark(s)) return name + " · 空场短距预热";
         return stageLabels.has(s.stage) ? name + " · " + scene(s) : name;
       }
@@ -941,6 +964,7 @@
     function nextStage(s) {
       if (hasWarmup(s)) return warmResult(s);
       if (odoOnly(s)) return "固定采样，不参与晋级";
+      if (hasParkPhase(s)) return "下一阶段 · " + ({walk:"短距停车", brake:"全程验收", full:"精准落足"})[s.park_phase];
       if (hasPrecision(s) && s.curriculum_fixed !== 0) return s.curriculum_fixed === 1 ? "固定采样场景" : "";
       if (s.curriculum_fixed === 1) return "固定场景，不晋级";
       if (s.curriculum_fixed !== 0) return "晋级设置未知";
@@ -1077,6 +1101,13 @@
     }
     function precisionStatus(s) {
       if (!hasPrecision(s)) return "";
+      if (hasParkPhase(s) && shortPark(s)) {
+        const goal = s.park_phase === "walk"
+          ? "稳定前进 ≥ 70%（5 s 到时允许超时，无需停车）"
+          : "站稳 ≥ 60%";
+        return goal + " 且失败 ≤ 10%　连续达标 " + num(s.park_stage_windows, 0) + " / " + num(s.park_stage_required, 0) +
+          " 窗　本窗已结 " + num(s.park_stage_episodes, 0) + " 局（至少 " + num(s.park_stage_min, 0) + " 局）";
+      }
       if (shortPark(s))
         return "停车短距预热 · 约 1,000 轮，短距回合不计入验收";
       return "阶段验收 · " + fmt("precision_gate_passed", s.precision_gate_passed) +
@@ -1124,8 +1155,21 @@
       const f = (k) => fmt(k, s[k]);
       const title = "<div><strong>" + precisionStatus(s) + "</strong></div>" +
         (Number.isFinite(s.field_gain) ? "<div>Field 排序与附加输入增益 " + f("field_gain") + "</div>" : "");
-      if (shortPark(s)) return title;
-      const lines = ["最近验收窗 · 站稳 " + f("precision_gate_settle")];
+      if (shortPark(s) && !hasParkPhase(s)) return title;
+      const lines = [];
+      if (shortPark(s)) {
+        if (s.park_phase === "walk") {
+          lines.push("最近子阶段窗 · 稳定前进 " + f("park_stage_forward") + "　失败 " + f("park_stage_failure"));
+          lines.push("本统计段 · 平均净前进 " + f("park_forward_m") + " m　终点绝对侧偏 " + f("park_abs_lateral_m") + " m");
+          lines.push("稳定前进要求终点沿线前进 ≥ 0.65 m、侧偏 ≤ 0.15 m、航向误差 ≤ 0.20 rad，且未失败。");
+        } else {
+          lines.push("最近子阶段窗 · 到达 " + f("park_stage_reach") + "　站稳 " + f("park_stage_settle") +
+            "　失败 " + f("park_stage_failure"));
+        }
+      } else lines.push("最近验收窗 · 站稳 " + f("precision_gate_settle"));
+      if (hasParkPhase(s) && s.park_phase !== "walk" && "park_pose_rate" in s)
+        lines.push("到达且航向达标 " + f("park_pose_rate") + "　每局最长停稳均值 " + f("park_hold_s") +
+          " s　达标帧仍给运动指令 " + f("park_moving_pose_fraction"));
       if (s.precision_stage !== "park") {
         lines[0] += "　选点覆盖 " + f("precision_gate_coverage") + "（已选 " + f("precision_gate_selected") + "）";
         lines.push("已选落点 2 cm 命中 " + f("precision_gate_hit") +
@@ -1147,7 +1191,7 @@
       const bar = !odoOnly(s) && s.curriculum_fixed === 0 && Number.isFinite(fill)
         ? '<div class="bar"><i style="width:' + Math.min(100, Math.max(0, 100 * fill)) + '%"></i></div>'
         : "";
-      const path = !odoOnly(s) && s.curriculum_fixed !== 1 ? coursePath(s, true) : "";
+      const path = !odoOnly(s) && (hasParkPhase(s) || s.curriculum_fixed !== 1) ? coursePath(s, true) : "";
       const ttl = Number.isFinite(s.spatial_ttl_s) ? "　空间记忆 " + fmt("spatial_ttl_s", s.spatial_ttl_s) + " s" : "";
       return '<div class="course"><div class="row between"><strong>' +
         (odoOnly(s) ? "GRU 采样 · " : isMix(s) ? "" : "当前课程 · ") + course(s) +
@@ -1188,6 +1232,8 @@
       "field_gain", "leg_accept_rate", "leg_positive_rate", "leg_predicted",
       "k_lead_positive_rate", "k_lead_predicted",
       "precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage",
+      "park_stage_reach", "park_stage_failure", "park_stage_settle", "park_stage_forward",
+      "park_pose_rate", "park_moving_pose_fraction",
       "precision_gate_clean", "precision_gate_evidence",
       "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
       "walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate",
@@ -1220,12 +1266,15 @@
       if (Number.isInteger(v) || Math.abs(v) >= 1000) return num(v, 0);
       return num(v, Math.abs(v) < 0.1 ? 4 : 2);
     }
-    const displayStage = (s) => hasWarmup(s) ? warmStages.get(s.warmup_stage) : shortPark(s) ? "空场短距预热" : isMix(s) ? "混合课程" : fmt("stage", s.stage);
+    const displayStage = (s) => hasWarmup(s) ? warmStages.get(s.warmup_stage) : hasParkPhase(s) ? parkPhases.get(s.park_phase) :
+      shortPark(s) ? "空场短距预热" : isMix(s) ? "混合课程" : fmt("stage", s.stage);
     const warmRunKeys = new Set("stage iteration samples episodes steps num_envs lr level toy_count random_shapes layout_seed collect_s update_s cycle_s samples_per_s collect_share peak_cuda_mib peak_reserved_mib odo_gain".split(" "));
     const visibleLabel = (k, s) => hasWarmup(s)
       ? k in s && (warmRunKeys.has(k) || k in warmLabels)
       : !(k in warmLabels) && (k !== "field_gain" || k in s) && (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels))
       && (hasPrecision(s) || !(k === "precision_stage" || k in precisionLabels))
+      && (!(k in parkLabels) || (hasParkPhase(s) && k in s))
+      && !(hasParkPhase(s) && (k === "precision_short_goal" || (shortPark(s) && k in precisionLabels)))
       && (hasActorHead(s) || (!(k in actorLabels) && k !== "actor_command_grad" && k !== "actor_extra_grad"))
       && (hasLead(s) || !(k in leadLabels))
       && (hasLeg(s) || !(k === "leg_trial" || k in legLabels));
@@ -1396,6 +1445,9 @@
         ["coverage", "样本覆盖"],
         ["stop_kl", "触发早停 KL"],
       ];
+      if (hasParkPhase(s) && s.park_phase === "walk")
+        mini.splice(0, 4, ["park_stage_forward", "最近窗稳定前进"], ["failure_rate", "失败"],
+          ["lane_exit_rate", "跑出赛道"], ["nonfoot_floor_rate", "非足触地"]);
       if (!odoOnly(s) && s.toy_count > 0)
         mini.push(
           ["toy_events", "碰撞次数 / 局"],

@@ -28,6 +28,121 @@ def write(path, *rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
+def phase_row(it, phase, **overrides):
+    return snapshot(
+        it,
+        "park",
+        curriculum_fixed=1,
+        park_phase=phase,
+        precision_short_goal=int(phase != "full"),
+        park_stage_windows=1,
+        park_stage_episodes=130,
+        park_stage_required=2,
+        park_stage_min=512,
+        **overrides,
+    )
+
+
+def test_park_phase_segments_snapshots_and_denominators(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    write(
+        path,
+        phase_row(1, "walk", episodes=100, park_stage_forward=0.8),
+        phase_row(
+            2,
+            "brake",
+            episodes=1,
+            park_pose_rate=0,
+            park_hold_s=0,
+            park_pose_ticks=3,
+            park_moving_pose_fraction=1,
+            park_stage_failure=0.5,
+        ),
+        phase_row(
+            3,
+            "brake",
+            episodes=3,
+            park_pose_rate=1,
+            park_hold_s=1,
+            park_pose_ticks=1,
+            park_moving_pose_fraction=0,
+            park_stage_failure=0.08,
+            park_stage_forward=None,
+        ),
+    )
+    log = board.Log(path)
+    result = log.report(100, board.PARK_SNAPSHOTS)
+    s = result["summary"]
+    assert s["rows"] == 2 and s["excluded_rows"] == 1
+    assert (
+        s["park_pose_rate"]
+        == s["park_hold_s"]
+        == s["park_moving_pose_fraction"]
+        == 0.75
+    )
+    assert s["park_pose_ticks"] == s["episodes"] == 4
+    assert s["park_phase"] == board.latest_course(path)["park_phase"] == "brake"
+    for row in (s, result["points"][-1], log.report(100, set(), "all")["summary"]):
+        assert row["park_stage_failure"] == 0.08 and "park_stage_forward" not in row
+    with path.open("a") as stream:
+        stream.write(json.dumps(phase_row(4, "full", park_stage_settle=1.5)) + "\n")
+    s = log.report(100, set())["summary"]
+    assert s["rows"] == 1 and s["park_phase"] == "full"
+    assert "park_stage_settle" not in s and "park_pose_rate" not in s
+    assert "park_phase" not in board.course_fields(phase_row(5, "<script>"))
+
+
+def test_park_phase_gates_and_copy_output():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node needed to run the embedded formatting code")
+    source = board.PAGE.read_text().split("<script>")[1].split('$("pause").onclick')[0]
+    rows = [
+        phase_row(
+            1,
+            "walk",
+            park_stage_forward=0.75,
+            park_stage_settle=0,
+            park_forward_m=-0.12,
+        ),
+        phase_row(
+            2,
+            "brake",
+            park_stage_settle=0.61,
+            park_pose_rate=0.8,
+            park_hold_s=1.1,
+            park_moving_pose_fraction=0.2,
+        ),
+        phase_row(3, "full"),
+    ]
+    js = """
+    const elements = {};
+    const document = {getElementById: id => elements[id] ??= {}};
+    runs = DATA.map((s,i) => ({id:String(i),name:"test",live:true,age:1,summary:{rows:1,...s}}));
+    index.runs = runs;
+    tags();
+    console.log(JSON.stringify({
+      cards:runs.map(card), text:summaryText(runs), tsv:tableText(runs), guide:elements.courseGuide.textContent
+    }));
+    """.replace("DATA", json.dumps(rows))
+    view = json.loads(subprocess.check_output([node], input=source + js, text=True))
+    walk, brake, full = view["cards"]
+    for rendered in (walk, view["text"], view["tsv"]):
+        assert "空场直行训练" in rendered and "无需停车" in rendered
+        assert "本窗已结 130 局（至少 512 局）" in rendered
+        assert "约 1,000 轮" not in rendered
+    for rendered in (brake, view["text"], view["tsv"]):
+        assert "空场短距停车" in rendered and "站稳 ≥ 60%" in rendered
+    for rendered in (walk, brake):
+        assert "阶段验收" not in rendered and "未通过" not in rendered
+    assert "稳定前进 75.0%" in walk and "站稳 61.0%" in brake
+    assert "平均净前进 -0.12" in walk
+    assert "达标帧仍给运动指令 20.0%" in brake
+    assert "空场全程验收" in full and "阶段验收" in full
+    assert "Geometry" in view["guide"] and "Predict" in view["guide"]
+    assert "Park 最近窗稳定前进率\t0.75" in view["tsv"]
+
+
 def test_gate_is_last_snapshot_in_summary_and_downsampled_bins(tmp_path):
     path = tmp_path / "metrics.jsonl"
     rows = [snapshot(i, episodes=i) for i in range(1, 363)]
@@ -237,3 +352,15 @@ def test_precision_cards_text_table_and_legacy_display():
     assert "停车 → 精准落足 → GRU 空间记忆 → 概率场" in view["guide"]
     assert all("Precision" not in value for value in view["old"])
     assert set(view["groups"]["Precision 验收"]) <= board.LAST
+
+
+def test_signed_forward_distance_weighted_by_walk_episodes(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    write(
+        path,
+        phase_row(1, "walk", episodes=1, park_forward_m=0.1, park_abs_lateral_m=0.05),
+        phase_row(2, "walk", episodes=3, park_forward_m=-0.3, park_abs_lateral_m=0.15),
+    )
+    s = board.Log(path).report(100, set())["summary"]
+    assert s["park_forward_m"] == pytest.approx(-0.2)
+    assert s["park_abs_lateral_m"] == pytest.approx(0.125)

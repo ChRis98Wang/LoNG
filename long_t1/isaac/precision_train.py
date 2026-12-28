@@ -122,7 +122,12 @@ def settings(a):
     schedule = cfg["toy"]["curriculum"]
     cfg["gru_odom"].update(schema=FMN_SCHEMA, gain=0.0)
     if a.stage == "park":
-        cfg["park_reward"] = "park-v2"
+        from .park_course import practice_settings
+
+        cfg["park_reward"] = "park-v3"
+        cfg["park_practice"] = practice_settings()
+        # Only the initial Gaussian changes. PPO still learns its variance.
+        cfg["train"]["initial_std"] = 0.16
     if spatial:
         schedule.update(profile="mixed14", start_stage="toys", start_level=0)
         cfg["gru_odom"]["gain"] = 1.0
@@ -227,7 +232,7 @@ def transfer(cfg, model, parent):
         raise ValueError(f"Expected compatible {previous} with direct {variant} head")
     odom = parent.get("gru_odom") or {}
     if (
-        (previous == "park" and old.get("park_reward") != "park-v2")
+        (previous == "park" and old.get("park_reward") not in ("park-v2", "park-v3"))
         or old.get("precision_schema") != SCHEMA
         or old.get("precision_stage") != base
         or old.get("warmup_stage") != (previous if previous in WARMUPS else None)

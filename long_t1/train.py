@@ -257,8 +257,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         else:
             env.curriculum = Curriculum(**saved)
     readiness = None
+    park_course = None
     if cfg.get("precision_stage"):
-        from .isaac.precision_course import SHORT_GOAL_ITERS, Readiness
+        from .isaac.precision_course import Readiness
 
         readiness = Readiness(cfg["precision_stage"], cfg["precision_smoke"])
         if ckpt or start or (initial_odom is None) != (readiness.stage == "park"):
@@ -275,7 +276,10 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         runtime = attach_odom(task.odom, source, create=source is None, schema=schema)
         if readiness is not None:
             task.camera.total_steps = cfg.get("camera_ticks", 0)
-            task.precision_warmup = readiness.stage == "park"
+            if readiness.stage == "park":
+                from .isaac.park_course import ParkCourse
+
+                task.park_course = park_course = ParkCourse(task.levels)
         if cfg["gru_odom"].get("joint"):
             if schema == FMN_SCHEMA:
                 from .fmn_supervision import FmnSupervisor
@@ -334,8 +338,6 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         t0 = time.perf_counter()
         if mixed:
             env.curriculum.mix_iteration = it
-        if readiness is not None and readiness.stage == "park":
-            task.precision_warmup = it <= SHORT_GOAL_ITERS
         if readiness is not None and readiness.stage == "field" and cfg.get("field_ramp"):
             gain = min(1.0, (it - 1) / max(1, cfg["field_ramp"] - 1))
             cfg["field_gain"] = model.placement.field_gain = gain
@@ -383,6 +385,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         for key in ("stop_kl", "stop_exact_kl", "stop_kl_top_share"):
             metrics.setdefault(key, None)
         all_records = records
+        if park_course is not None:
+            records = park_course.update(all_records, metrics)
         if mixed:
             records = mixed_metrics(metrics, all_records, scene_levels, it)
             if readiness is None:
@@ -432,7 +436,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             metrics["experiment_id"] = experiment["experiment_id"]
             metrics["method"] = experiment["method"]
         if hasattr(env.curriculum, "stage_name"):
-            metrics["stage"] = env.curriculum.stage_name
+            metrics["stage"] = metrics.get("park_phase", env.curriculum.stage_name)
             metrics["toy_count"] = env.curriculum.toy_count
             if "toy" in cfg:
                 from .isaac.course_progress import progress
@@ -466,8 +470,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             for key in ("actor_control", "actor_variant", "actor_condition_width", "field_gain", "warmup_schema"):
                 if key in cfg:
                     metrics[key] = cfg[key]
-            metrics["precision_short_goal"] = task.precision_warmup
-            passed = readiness.update(records, metrics)
+            metrics.setdefault("precision_short_goal", False)
+            formal = [] if metrics["precision_short_goal"] else records
+            passed = readiness.update(formal, metrics)
             cfg["precision_gate"] = readiness.snapshot()
         if all_records:
             append_episodes(out / "episodes.jsonl", it, all_records)

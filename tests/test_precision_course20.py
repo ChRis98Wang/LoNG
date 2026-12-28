@@ -211,7 +211,7 @@ def test_schedule(stage):
     spatial = stage in ("memory", "field")
     assert cfg["gru_odom"]["schema"] == "fmn-lt-gru-v1"
     assert cfg["gru_odom"]["gain"] == (1 if spatial else 0)
-    assert cfg.get("park_reward") == ("park-v2" if stage == "park" else None)
+    assert cfg.get("park_reward") == ("park-v3" if stage == "park" else None)
     assert cfg["toy"]["scene"]["name"] == (
         "curriculum" if spatial else "toy_empty_full"
     )

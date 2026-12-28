@@ -100,6 +100,12 @@ class T1ToyState(T1State):
         return mixed_levels(ids, self.num_envs, getattr(c, "mix_iteration", 1), c.level)
 
     def dr_probabilities(self, levels=None):
+        course = getattr(self, "park_course", None)
+        if course is not None:
+            if course.phase == "walk":
+                return 0.0, 0.0
+            if course.phase == "brake":
+                return 0.10, 0.15
         if self.mixed:
             rates = self._mix_dr[self.levels if levels is None else levels]
             return rates[:, :1], rates[:, 1]
@@ -126,10 +132,14 @@ class T1ToyState(T1State):
         n = self.levels[ids].numel()
         stage = self.curriculum.stage_name
         yaw = torch.rand(n, device=self.device, generator=self.rng) * 2 - 1
-        if getattr(self, "precision_warmup", False):
-            # Train repeated braking first. Evaluation always uses the full goal.
-            x = 0.85 + torch.rand(n, device=self.device, generator=self.rng)
-            yaw *= 0.12
+        course = getattr(self, "park_course", None)
+        if course is not None and course.phase == "walk":
+            # Keep the nominal five-second trajectory outside the brake zone.
+            x = torch.full_like(yaw, 1.80)
+            yaw *= 0.025
+        elif course is not None and course.phase == "brake":
+            x = 0.65 + torch.rand(n, device=self.device, generator=self.rng)
+            yaw *= 0.08
         elif stage in ("walk", "brake"):
             low, span, radius = (0.65, 0.40, 0.04) if stage == "walk" else (0.85, 1.0, 0.12)
             x = low + span * torch.rand(n, device=self.device, generator=self.rng)

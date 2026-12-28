@@ -13,24 +13,38 @@
 | 5 | **`predict`** | 冻结的 Memory | 同时预热实际碰撞概率场和 K Lead，各自验收 |
 | 6 | `field` | 六组单动作头 | 比较哪些输入能够减少碰撞、提高后脚精度 |
 
+## 先看直行能力
+
+**T1-20261228-WALK** 在单次 Park 训练内依次学习直行、短距停车、全程停车。每个子阶段都要连续通过两个互不重叠的窗口，每窗至少 512 个同阶段结算回合。达到轮数上限只保存诊断存档。原有的停车控制器、相位时钟和单动作头继续使用。FMN 里程计只接受独立监督，控制增益始终为 0。
+
+| 看板中的子阶段 | 怎么练 | 每窗怎么过 |
+|---|---|---|
+| `walk` 直行 | 5 s，方向参考点 X=1.80 m，航向 ±0.025 rad。保留轻扰动，关闭外力推扰 | 稳定前进 ≥70%，失败 ≤10% |
+| `brake` 短距停车 | 14 s，X 在 0.65–1.65 m，航向 ±0.08 rad。恢复推扰，强物理和重视觉随机化概率分别为 10%、15% | 站稳成功 ≥60%，失败 ≤10% |
+| `full` 全程验收 | 22 s，X=3.27 m，目标 Y 在 ±0.40 m 以内。恢复原空场随机化 | 站稳 ≥80%，通过后才生成 `park/passed.pt` |
+
+直行看结束位置。沿目标方向净前进 ≥0.65 m、绝对侧偏 ≤0.15 m、绝对航向误差 ≤0.20 rad 且未失败才合格。正常走完 5 s 会记为 `timeout`，无需走到 1.80 m 或停住。提前停车成功仍需满足位置、航向和前进门槛。逐局看 `episodes.jsonl` 的 `park_forward_ok`。看板显示当前统计段的平均净前进、绝对侧偏，以及最近完成窗口的稳定前进率。稳定前进率为零时，负的净前进值表示机器人平均向后退。
+
+启动后在 `metrics.jsonl` 核对 `park_reward=park-v3`、`park_phase=walk`。晋级轮的 `park_next_phase` 表示下轮开始采用的课程，旧环境完成本局再换场。跨阶段旧回合保留在原始日志，按 `park_excluded_episodes` 排除出新阶段统计。停车阶段还显示到达且航向达标率、每局最长连续停稳时间的均值、位姿达标时仍给运动指令的帧占比。详见[实验记录](docs/ExperimentLog.md#park-walk)和[奖励说明](docs/FMNAudit.md#park-首阶段)。
+
 ## 训练公共模型
 
 使用已安装 Isaac Lab 3.1、Newton 1.9、MJWarp 4.1 和 PyTorch 的 Python 3.12 环境。两台服务器使用同一份代码。以下示例在新目录检出代码，保留已有训练目录和存档。
 
 ```bash
 git clone --single-branch --branch feat/precision-first-v20 \
-  https://github.com/ChRis98Wang/LoNG.git LoNG-warm
-cd LoNG-warm
+  https://github.com/ChRis98Wang/LoNG.git LoNG-park-walk
+cd LoNG-park-walk
 ```
 
 先确认空闲卡。下例用物理 GPU 2 示范，进程内设备为 `cuda:0`。第一条单独执行 Park，第二条仅在新版 Park 产生正式 `passed.pt` 后执行。使用新的输出目录，不能使用旧存档，包括 `c1017de` 和 `19616aa`。
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
-  --root runs/fmn/common --stage park --num-envs 608 --device cuda:0 --iterations 50000
+  --root runs/park_walk/common --stage park --num-envs 608 --device cuda:0 --iterations 50000
 
 CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
-  --root runs/fmn/common --stage place --through predict \
+  --root runs/park_walk/common --stage place --through predict \
   --geometry-limit 500 --predict-limit 1000 --device cuda:0 --iterations 50000
 ```
 
@@ -38,7 +52,7 @@ CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
-  --root runs/fmn/common --stage park --through predict \
+  --root runs/park_walk/common --stage park --through predict \
   --geometry-limit 500 --predict-limit 1000 --device cuda:0 --iterations 50000
 ```
 
@@ -64,23 +78,23 @@ CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
 
 ## 从同一份 Predict 选择 Field 对照
 
-确认 `runs/fmn/common/predict/passed.pt` 已生成。两台服务器都要读取**同一份**文件。如果路径不同，分别设置 `export PREDICT_PT=/实际路径/common/predict/passed.pt`。可先用 `sha256sum` 对比文件摘要。下列命令去掉 `--launch` 只预览。[启动器](scripts/train_head.py)会在正式启动前核验存档、GPU 占用和输出目录，不会停止旧任务。
+确认 `runs/park_walk/common/predict/passed.pt` 已生成。两台服务器都要读取**同一份**文件。如果路径不同，分别设置 `export PREDICT_PT=/实际路径/common/predict/passed.pt`。可先用 `sha256sum` 对比文件摘要。下列命令去掉 `--launch` 只预览。[启动器](scripts/train_head.py)会在正式启动前核验存档、GPU 占用和输出目录，不会停止旧任务。
 
 **4004** 使用 GPU 2 和 0。
 
 ```bash
-python -m scripts.train_head --host 4004 --root runs/fmn \
-  --source "${PREDICT_PT:-$PWD/runs/fmn/common/predict/passed.pt}" --launch
+python -m scripts.train_head --host 4004 --root runs/park_walk \
+  --source "${PREDICT_PT:-$PWD/runs/park_walk/common/predict/passed.pt}" --launch
 ```
 
 **2101** 首轮仅使用 GPU 1、5，暂缓单独 Map、Lead。
 
 ```bash
-python -m scripts.train_head --host 2101 --only risk map-lead --root runs/fmn \
-  --source "${PREDICT_PT:-$PWD/runs/fmn/common/predict/passed.pt}" --launch
+python -m scripts.train_head --host 2101 --only risk map-lead --root runs/park_walk \
+  --source "${PREDICT_PT:-$PWD/runs/park_walk/common/predict/passed.pt}" --launch
 ```
 
-核对启动器打印的 Predict SHA256、各进程 PID、`runs/fmn/<组名>/console.log` 和 `runs/fmn/<组名>/field/metrics.jsonl` 的首轮更新。若某台服务器只跑部分组，可追加 `--only` 和该机的组名，例如在 4004 加 `--only full`。单独调用 `precision_train --stage field` 时，默认使用 `full`。Field 首次达标保存 `passed.pt` 后继续训练到上限。
+核对启动器打印的 Predict SHA256、各进程 PID、`runs/park_walk/<组名>/console.log` 和 `runs/park_walk/<组名>/field/metrics.jsonl` 的首轮更新。若某台服务器只跑部分组，可追加 `--only` 和该机的组名，例如在 4004 加 `--only full`。单独调用 `precision_train --stage field` 时，默认使用 `full`。Field 首次达标保存 `passed.pt` 后继续训练到上限。
 
 默认空场 608 个并行环境，玩具阶段 544 个环境。每轮 64 步，PPO 3 遍、每遍 4 批，初始学习率 2e-5。20 GiB 是显存规划目标，实际占用需在训练机测量。若需减小显存占用，可统一加 `--num-envs 512`，保持六路采样量可比。
 
@@ -137,7 +151,7 @@ flowchart TD
 
 | 阶段 | 训练内容 | 每个窗口的门槛 |
 |---|---|---|
-| `park` | 空场前 1,000 轮采样 0.85–1.85 m 短程，此后目标 X 为 3.27 m。禁发落足指令 | 只统计全程，站稳率 ≥80% |
+| `park` | 先过直行、短停两关，再到 X=3.27 m 全程验收。禁发落足指令 | 只统计全程，站稳率 ≥80% |
 | `place` | 空场全程，每脚从中心外八邻域随机取一个指令，轴向间隔 3 cm | 站稳 ≥80%，已选点 2 cm 命中 ≥70%，覆盖 ≥90%，后脚干净命中 ≥60%。2 s 留出误差比 ≤0.80，至少 4,096 条有效区间 |
 | `memory` | GRU 独立估计平面增量，按估计位姿记录头部 ToF，保留 6 s 的空间证据。按落点间隙和整腿扫掠筛选候选 | 只统计玩具回合，实际站稳 ≥50%，零碰成功 ≥30%，覆盖 ≥40%，后脚干净命中 ≥20%，后脚有记忆证据 ≥50% |
 | `field` | 加入实际执行结果的概率监督和候选排序，按所选组启用额外动作头输入 | 同 Memory，每窗还需至少 32 个正例和 32 个负例 |
@@ -153,7 +167,7 @@ flowchart TD
 ## 监控与独立评估
 
 ```bash
-python scripts/monitor_long.py --root runs/fmn --port 16010
+python scripts/monitor_long.py --root runs/park_walk --port 16010
 ```
 
 [本机看板](http://127.0.0.1:16010/) 递归查找给定目录。两台机器没有共享存储时，分别在各自机器启动。看阶段、通过窗口数、到达率、站稳率和零碰成功率。落足同时看三项，避免只统计容易执行的指令。
@@ -168,10 +182,10 @@ python scripts/monitor_long.py --root runs/fmn --port 16010
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 python -m long_t1.isaac.play --backend isaaclab \
-  --device cuda:0 --checkpoint runs/fmn/common/place/passed.pt --scene toy_empty_full
+  --device cuda:0 --checkpoint runs/park_walk/common/place/passed.pt --scene toy_empty_full
 
 CUDA_VISIBLE_DEVICES=0 python -m long_t1.isaac.evaluate \
-  --checkpoint runs/fmn/full/field/latest.pt --device cuda:0 \
+  --checkpoint runs/park_walk/full/field/latest.pt --device cuda:0 \
   --scene toy_l0_4 --episodes 128 --seed 3029 --layout-seed 7429 \
   --random-shapes --dr-mode full
 ```

@@ -429,3 +429,33 @@ def test_fresh_gru_and_ppo_from_zero(terms, tmp_path, monkeypatch, variant, smok
         assert data["optimizer"]["state"][0]["step"].item() > ck["optimizer"]["state"][0]["step"].item()
         mixed_rows = [json.loads(line) for line in (out/"metrics.jsonl").read_text().splitlines()]
         assert all(r["active_toy"] == r["geometry_sample_fraction"] == .5 for r in mixed_rows)
+
+
+def test_park_reset_latches_lane_goals_deadlines_and_disturbances(terms):
+    from long_t1.isaac.park_course import ParkCourse
+
+    s = make(terms, scene="toy_empty_full")
+    s.limit = s.budgets[s.levels].clone()
+    s.dr = SimpleNamespace(next_push=torch.ones(128))
+    ids = torch.arange(128)
+    assert (s.sample(ids)[:, 0] == 3.27).all()  # normal play
+    c = s.park_course = ParkCourse(s.levels)
+    c.reset(s, ids)
+    x, _, yaw = s.sample(ids).unbind(-1)
+    assert (x == 1.8).all() and yaw.abs().max() <= 0.025
+    assert s.dr_probabilities() == (0.0, 0.0)
+    assert (s.limit == 250).all() and s.dr.next_push.isinf().all()
+    c.phase = "brake"
+    s.dr.next_push[1:] = 1.0
+    c.reset(s, ids[1:])
+    x, _, yaw = s.sample(ids[1:]).unbind(-1)
+    assert x.min() >= 0.65 and x.max() <= 1.65 and yaw.abs().max() <= 0.08
+    assert s.dr_probabilities() == (0.10, 0.15)
+    assert (s.limit[1:] == 700).all() and s.dr.next_push[1:].isfinite().all()
+    c.phase = "full"
+    s.limit[2:] = s.budgets[s.levels[2:]]
+    c.reset(s, ids[2:])
+    assert (s.sample(ids[2:])[:, 0] == 3.27).all()
+    assert s.dr_probabilities() == (0.20, 0.30)
+    assert c.lanes[:3].tolist() == [0, 1, 2]
+    assert s.limit[:3].tolist() == [250, 700, 1100]

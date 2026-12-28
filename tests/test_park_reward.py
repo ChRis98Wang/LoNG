@@ -15,7 +15,7 @@ GAMMA = 0.997
 def test_only_park_requests_the_new_objective():
     for stage in STAGES:
         cfg = settings(parse(["--root", "unused", "--stage", stage]))
-        assert (cfg.get("park_reward") == "park-v2") == (stage == "park")
+        assert (cfg.get("park_reward") == "park-v3") == (stage == "park")
         if stage == "park":
             assert cfg["ppo"]["gamma"][1] == GAMMA
 
@@ -110,3 +110,31 @@ def test_cannot_farm_progress_by_recrossing_a_paid_segment():
     s.park_best = torch.tensor([float("inf"), 0.79, 0.802])
     first, repeated, partial = park_rate(s, GAMMA)
     assert first > partial > 0 and repeated <= 0
+
+
+def test_walk_rewards_recovery_without_an_oscillation_or_sprint_bonus():
+    s = batch([0.8] * 8, [0.25, 0.0, -0.25, 0.7, 0.25, 0.25, 0.25, 0.25])
+    s.park_best = torch.full_like(s.distance, 0.7)
+    s.failed[4] = True
+    s.heading[5] = 0.4
+    s.pos[6, 1] = 0.2
+    mask = torch.tensor([True] * 7 + [False])
+    forward, wait, reverse, sprint, fall, yaw, drift, brake = park_rate(
+        s, GAMMA, walking=mask
+    )
+    assert forward > max(wait, sprint, fall, yaw, drift)
+    assert forward > 0 and wait < 0 and reverse < wait and fall <= 0
+    assert forward + reverse <= 1e-5
+    assert brake == park_rate(s, GAMMA)[-1] <= 0
+    d = torch.tensor([0.8, 0.795, 0.790, 0.785, 0.78, 0.8])
+    s = batch(d[1:], (d[:-1] - d[1:]) / DT)
+    assert park_rate(s, GAMMA, walking=~s.failed).sum() <= 0
+
+
+def test_walk_gets_no_hold_bonus_on_swapping_lanes():
+    s = batch([0.0, 0.0])
+    s.prior_hold[:] = 99
+    s.hold[:] = 100
+    s.success[:] = s.settled[:] = True
+    walk, stop = park_rate(s, GAMMA, walking=torch.tensor([True, False]))
+    assert walk == 0 and stop == park_rate(s, GAMMA)[1] > 0

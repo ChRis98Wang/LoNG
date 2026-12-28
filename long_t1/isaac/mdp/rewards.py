@@ -40,13 +40,16 @@ def _rates(env):
             standing=s.stopped & eligible,
         )
         precision = getattr(s, "precision_stage", None)
+        walking = None
         if (
             getattr(s, "staged", False)
             and precision == "park"
-            and env.cfg.settings.get("park_reward") == "park-v2"
+            and env.cfg.settings.get("park_reward") in ("park-v2", "park-v3")
         ):
             # Replace both historical approach terms, never stack them.
-            s.rates[:, 1] += park_rate(s, env.cfg.settings["ppo"]["gamma"][1])
+            course = getattr(s, "park_course", None)
+            walking = course.lanes == 0 if course is not None else None
+            s.rates[:, 1] += park_rate(s, env.cfg.settings["ppo"]["gamma"][1], walking=walking)
             s.park_best = s.park_best.minimum(s.previous_distance).minimum(s.distance)
         elif getattr(s, "staged", False):
             s.rates[:, 1] += step_rate(s)
@@ -63,7 +66,9 @@ def _rates(env):
                 scale = collision_scale(getattr(s.curriculum, "mix_iteration", 1))
                 penalty = penalty * s.toy_rows * scale
             s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - penalty / env.step_dt
-            s.rates[:, 1] += (s.signals.bonus + s.signals.route) / env.step_dt
+            # Never encourage sprinting to the distant walk reference to cash a stop bonus.
+            bonus = s.signals.bonus if walking is None else s.signals.bonus.masked_fill(walking, 0.0)
+            s.rates[:, 1] += (bonus + s.signals.route) / env.step_dt
             if getattr(s, "placement", None) is not None:
                 placement = s.placement.reward
                 if mixed:

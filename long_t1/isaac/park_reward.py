@@ -6,7 +6,7 @@ from .task import DT
 CRUISE_MPS = 0.25
 
 
-def park_rate(state, gamma_nav: float):
+def park_rate(state, gamma_nav: float, *, walking=None):
     """Return [N] reward per second. The manager integrates each channel once.
 
     The shared stability critic still scores gait, body motion, clearance,
@@ -60,4 +60,17 @@ def park_rate(state, gamma_nav: float):
     incomplete = s.failed | ((s.episode_length_buf >= s.limit) & ~s.settled)
     credited = s.hold.masked_fill(incomplete, 0)
     hold_delta = gamma_nav * credited - s.prior_hold
-    return rate + (3.0 * hold_delta / s.hold_ticks + s.success.float()) / DT
+    parking = rate + (3.0 * hold_delta / s.hold_ticks + s.success.float()) / DT
+    if walking is None:
+        return parking
+
+    # Walk: symmetric signed displacement instead of only paying at a new
+    # record. A backward step can be recovered, a closed loop earns <= 0.
+    # Use a capped positive slope and the full negative slope. Tracking,
+    # lateral deviation and heading contribute costs only, even at rest.
+    signed = progress.clamp_max(CRUISE_MPS)
+    signed = signed.masked_fill(s.failed & (signed > 0), 0.0)
+    walk = 4.0 * signed - 0.65 * velocity_error / (0.16**2 + velocity_error)
+    walk -= 0.35 * (lateral / 0.15).square().clamp_max(2.0)
+    walk -= 0.30 * yaw_error.clamp_max(2.0)
+    return parking.where(~walking, walk)

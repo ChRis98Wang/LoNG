@@ -11,7 +11,6 @@ TRIAL = {
     "field": "field",
 }
 STAGES = tuple(TRIAL)
-SHORT_GOAL_ITERS = 1000
 WINDOW = 512
 REQUIRED = 2
 
@@ -101,7 +100,9 @@ class Readiness:
             w["rear_steps"] += r["rear_moving_touchdowns"]
             w["rear"] += r["rear_selected_clean_hits_2cm"]
         # Counts are held-out 100-tick intervals, not independent episodes.
-        n = metrics.get("odo_n_100", 0)
+        # Park has no odometry gate. Its shadow validation spans rollouts
+        # and can straddle practice phases. Keep it in the raw metrics only.
+        n = 0 if self.stage == "park" else metrics.get("odo_n_100", 0)
         if n:
             w["odo_n"] += n
             w["base"] += n * metrics["odo_base_xy_100_m"]

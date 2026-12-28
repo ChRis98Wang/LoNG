@@ -73,6 +73,8 @@ def reset_robot(env, env_ids):
         if state.step_requests is not None:
             state.step_requests.reset(ids)
     state.limit[ids] = state.budgets[state.levels[ids]]
+    if getattr(state, "park_course", None) is not None:
+        state.park_course.reset(state, ids)
     state.hold[ids] = 0
     state.stats[ids] = 0.0
     state.arrived[ids] = state.captured[ids] = False

@@ -44,11 +44,13 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
     stage = schedule.get("start_stage", "walk") if staged else "toys"
     method = "pff15" if "pff" in cfg else cfg.get("placement", {}).get("method", baseline)
     precision = cfg.get("precision_stage")
+    practice = cfg.get("park_practice")
     if cfg.get("leg_trial"):
         method = "leg19-" + cfg["leg_trial"]
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": ("T1-20261228-GRAD" if cfg.get("warmup_schema") else "T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
+        "experiment_id": ("T1-20261228-WALK" if practice else
+                          "T1-20261228-GRAD" if cfg.get("warmup_schema") else "T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
                           if precision else EXPERIMENT_ID if staged else "legacy"),
         "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
@@ -62,6 +64,7 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "actor_variant": cfg.get("actor_variant"),
         "actor_condition_width": cfg.get("actor_condition_width"),
         "precision_stage": precision,
+        "park_reward": cfg.get("park_reward"),
         "precision_source": cfg.get("precision_source"),
         "leg_trial": cfg.get("leg_trial"),
         "gru_odom": cfg.get("gru_odom"),
@@ -81,10 +84,10 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "scene": toy.get("scene", {}).get("name", "curriculum"),
         "staged": staged,
         "contact_pair_trace": os.environ.get("LONG_CONTACT_PAIRS") == "1",
-        "course_profile": schedule.get("profile", "default"),
+        "course_profile": "park-v3" if practice else schedule.get("profile", "default"),
         "random_shapes": toy.get("scene", {}).get("random_shapes", False),
-        "course_limits": _select(schedule, "brake_limit full_limit brake_settle_rate full_settle_rate"),
-        "stage": getattr(curriculum, "stage_name", stage),
+        "course_limits": practice or _select(schedule, "brake_limit full_limit brake_settle_rate full_settle_rate"),
+        "stage": "walk" if practice else getattr(curriculum, "stage_name", stage),
         "level": getattr(curriculum, "level", schedule.get("start_level", 0) if stage == "toys" else None),
         "toy_count": getattr(curriculum, "toy_count", None),
         "train": _select(train, "device num_envs steps hidden lr epochs minibatches adaptive_kl initial_std"),

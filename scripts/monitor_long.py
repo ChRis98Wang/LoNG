@@ -22,6 +22,7 @@ ODOM_LOG = "odometry.jsonl"
 ODO_HORIZONS = (25, 50, 100, 200, 300, 400)
 # Only expose known scalar metrics. No browser-supplied path is ever opened.
 EPISODE = {
+    "park_pose_rate", "park_hold_s", "park_forward_m", "park_abs_lateral_m",
     "success_rate",
     "failure_rate",
     "timeout_rate",
@@ -65,6 +66,10 @@ PRECISION_COUNTS = {
     "precision_gate_selected", "precision_gate_rear_steps", "precision_gate_odo_n",
 }
 PRECISION_FLAGS = {"precision_gate_passed", "precision_short_goal"}
+PARK_COUNTS = {"park_stage_episodes", "park_stage_windows", "park_stage_required", "park_stage_min"}
+PARK_SNAPSHOTS = {
+    *PARK_COUNTS, "park_stage_reach", "park_stage_failure", "park_stage_settle", "park_stage_forward",
+}
 PRECISION_SNAPSHOTS = {
     *PRECISION_COUNTS, *PRECISION_FLAGS,
     "precision_gate_settle", "precision_gate_hit", "precision_gate_rear",
@@ -93,6 +98,7 @@ WARMUP_RUN = {
     "layout_seed", "random_shapes",
 }
 LAST = {
+    *PARK_SNAPSHOTS,
     *WARMUP_SNAPSHOTS,
     "field_gain",
     *MIX_SNAPSHOTS,
@@ -131,6 +137,7 @@ LAST = {
     "optimizer_steps_planned",
 }
 SUM = {
+    "park_pose_ticks",
     "leg_attempts", "leg_accepted", "leg_supervised", "leg_positive",
     "k_lead_valid", "k_lead_positive",
     "all_episodes", "walk_episodes", "stop_episodes", "toy_episodes",
@@ -141,6 +148,7 @@ SUM = {
     *(f"odo_n_{h}" for h in ODO_HORIZONS),
 }
 WEIGHTED = {
+    "park_moving_pose_fraction": "park_pose_ticks",
     # One observed result per selected leg command, independent of PPO reuse.
     "leg_event_brier": "leg_supervised",
     "leg_predicted": "leg_supervised",
@@ -232,7 +240,7 @@ MEAN = {
 }
 COLUMNS = EPISODE | PEAK | LAST | SUM | WEIGHTED.keys() | MEAN | {"iteration", "accepted_samples"}
 # Gate and actor metadata are validated together with their settings defaults.
-ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS - WARMUP_SNAPSHOTS - ACTOR_FIELDS - {"field_gain"}
+ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS - PARK_SNAPSHOTS - WARMUP_SNAPSHOTS - ACTOR_FIELDS - {"field_gain"}
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
 STAGES = ("walk", "brake", "full", "toys")
@@ -262,6 +270,19 @@ def precision_fields(raw, params):
         return {}
     defaults = params if stage == params.get("precision_stage") else {}
     fields = {"precision_stage": stage}
+    # Walk and brake share the old short-goal flag. Never infer the current
+    # phase or borrow its previous window from a checkpoint's settings.
+    if stage == "park" and raw.get("park_phase") in ("walk", "brake", "full"):
+        fields["park_phase"] = raw["park_phase"]
+        for key in PARK_SNAPSHOTS:
+            value = raw.get(key)
+            if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                continue
+            if key in PARK_COUNTS:
+                if int(value) == value:
+                    fields[key] = int(value)
+            elif value <= 1:
+                fields[key] = float(value)
     if raw.get("warmup_schema", defaults.get("warmup_schema")) == "heldout-l0-v1":
         fields["warmup_schema"] = "heldout-l0-v1"
     gain = raw.get("field_gain")
@@ -522,6 +543,7 @@ class Log:
         self.stages = []
         self.leg_trial = None
         self.precision_stage = None
+        self.park_phase = None
         self.actor = {}
         self.warmup = {}
 
@@ -576,6 +598,7 @@ class Log:
                     row["curriculum_fixed"] = 1
                 stage = course.pop("stage", None)
                 self.precision_stage = course.pop("precision_stage", None)
+                self.park_phase = course.pop("park_phase", None)
                 self.actor = {
                     key: course.pop(key)
                     for key in ("actor_control", "actor_variant", "warmup_schema")
@@ -597,7 +620,7 @@ class Log:
                 # The controller changes LR per rollout. These are not restarts.
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
-                    run_start, stage, self.leg_trial, self.precision_stage,
+                    run_start, stage, self.leg_trial, self.precision_stage, self.park_phase,
                     self.warmup.get("warmup_stage"), row.get("warmup_limit"),
                     self.actor, row.get("actor_condition_width"),
                     self.precision_stage == "park" and row.get("precision_short_goal") == 1,
@@ -707,6 +730,8 @@ class Log:
             summary["leg_trial"] = self.leg_trial
         if self.precision_stage:
             summary["precision_stage"] = self.precision_stage
+        if self.park_phase:
+            summary["park_phase"] = self.park_phase
         summary.update(self.actor)
         summary.update(self.warmup)
         summary.update(
