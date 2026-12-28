@@ -209,7 +209,9 @@ def test_launcher_stops_at_first_unmet_gate(tmp_path, monkeypatch):
 def test_schedule(stage):
     cfg = settings(stage)
     spatial = stage in ("memory", "field")
-    assert cfg["gru_odom"]["gain"] == (0.25 if spatial else 0)
+    assert cfg["gru_odom"]["schema"] == "fmn-lt-gru-v1"
+    assert cfg["gru_odom"]["gain"] == (1 if spatial else 0)
+    assert cfg.get("park_reward") == ("park-v2" if stage == "park" else None)
     assert cfg["toy"]["scene"]["name"] == (
         "curriculum" if spatial else "toy_empty_full"
     )
@@ -241,7 +243,7 @@ def test_physical_dwell_after_brush_is_distinct_from_success():
     assert log["precision_gate_clean"] == 0.5
 
 
-def test_legacy_park_is_neutral_and_later_residual_stages_are_rejected():
+def test_old_control_or_missing_actor_metadata_is_rejected():
     def legacy_parent(stage):
         parent = parent_for(stage)
         for key in ("actor_variant", "actor_control", "actor_condition_width"):
@@ -249,15 +251,7 @@ def test_legacy_park_is_neutral_and_later_residual_stages_are_rejected():
         parent["model"] = make_model(parent["config"], "cpu").state_dict()
         return parent
 
-    parent = legacy_parent("park")
-    cfg = settings("place")
-    model = make_model(cfg, "cpu")
-    cli.transfer(cfg, model, parent)
-    original = parent["model"]["policy_head.0.weight"]
-    weight = model.policy_head[0].weight
-    torch.testing.assert_close(weight[:, :32], original)
-    assert not weight[:, 32:].count_nonzero()
-    for stage, old in (("geometry", "place"), ("predict", "memory")):
+    for stage, old in (("place", "park"), ("geometry", "place"), ("predict", "memory")):
         cfg = settings(stage)
         with pytest.raises(ValueError, match="direct target"):
             cli.transfer(cfg, make_model(cfg, "cpu"), legacy_parent(old))
@@ -343,3 +337,14 @@ def test_multi_gpu_preview_and_busy_guard(tmp_path, monkeypatch, capsys):
     train_head.main([*flags, "--only", "target"])
     assert len(jobs) == 1 and jobs[0].gpu == "GPU-2"
     assert jobs[0].output == tmp_path / "target" / "field"
+
+
+def test_place_waits_for_fresh_512_frame_validation_in_each_window():
+    from long_t1.odom_runtime import FMN_SCHEMA
+
+    gate = Readiness("place")
+    for streak in range(2):
+        assert not gate.update([episode()] * WINDOW, {"odo_schema": FMN_SCHEMA})
+        assert gate.streak == streak
+        assert gate.update([], stats(odo_schema=FMN_SCHEMA)) == (streak == 1)
+        assert gate.streak == streak + 1

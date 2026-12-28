@@ -1,0 +1,44 @@
+# T1 Precision · FMN 里程计复核
+
+对应实验 **FMN-LT-01**，基线 LoNG `19616aa`。唯一参考是 [amazon-far/forget-me-not 的 stones 配置](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/configs/stones/fgn.yaml#L137-L165)。作者源码、LoNG 自有模块、训练效果分别验收。当前没有新版收敛结果。
+
+## 对齐边界
+
+| 部分 | 实现依据 | 可检查行为 |
+|---|---|---|
+| 观测 | [作者 actor_obs](https://github.com/amazon-far/forget-me-not/blob/b67573a/configs/stones/fgn.yaml#L842) 与 [T1 映射](../long_t1/odom_runtime.py) | 机身角速度 3、投影重力 3、关节偏离初始角 12 乘 3、两拍角差除以 0.04 s 后乘 0.3、上拍限幅前动作 12、左右相位 sin/cos 4、零等待编码 −1。整体限幅 ±10。64 个相机列置零，输入宽 111。 |
+| 镜像与输出 | [作者 GRU](https://github.com/amazon-far/forget-me-not/blob/b67573a/forget_me_not/algorithms/ppo/jax_memory_backbones/odometer.py) 与 [本地实现](../long_t1/fmn_odom.py) | Linear 256、LayerNorm、ELU、单层 GRU 256、Linear 6。两路共享参数，分别保存隐状态。按输出轴限幅 0.1 m、0.1 m、0.4 rad，映回后平均。起点静止，参考三列恒零。共 424,966 个参数。 |
+| LT 监督 | [作者损失](https://github.com/amazon-far/forget-me-not/blob/b67573a/forget_me_not/algorithms/ppo/odometer.py) 与 [作者 PPO](https://github.com/amazon-far/forget-me-not/blob/b67573a/forget_me_not/algorithms/ppo/jax_ppo.py#L967-L981) | 机器人局部增量左逆作用于机体系下的起点位姿。累计项比较 x、y、cos ψ、sin ψ，单步项的六列误差各除以 0.01 再取均方。总损失为 10 倍累计项加单步项。标签使用扭转偏航。 |
+| 时间 | [监督器](../long_t1/fmn_supervision.py) | 重置时只让清零的行读取 t0。t0 无前驱位移，t1 第一段有效。收集动作前观测，终止后换入新 t0，不跨局。512 拍整段回放，边界保留脱图隐状态、以真值重锚损失。重置切断对应行，不因普通触地截断。 |
+| 优化 | [上游配置](https://github.com/amazon-far/forget-me-not/blob/b67573a/configs/stones/fgn.yaml#L277-L331) | 独立参数的 Adam，梯度范数上限 3。4 遍 × 32 批，按完整环境序列打乱。学习率按 6000×128 次更新从 4e−4 余弦降到 1e−5。少于 32 个训练环境时按环境数减少批数。 |
+| 使用 | [里程计](../long_t1/odometry.py) 与 [训练器](../long_t1/train.py) | 零增益只观察。增益 1 时完整替换平面 Δx、Δy、Δψ，禁止混合增益。控制器仍用解析速度、倾角和高度。PPO、地图、落足头不会反传至 GRU。 |
+
+**适配范围**　T1 的 12 个执行关节、传感器噪声和连续 1.65 Hz 步态时钟来自本项目。LoNG 使用 64 拍 PPO、每 8 段合并一次里程计监督、末 1/8 环境只做里程计验证，默认 608 或 544 环境。原任务使用另一机型、8192 环境和不同的混合精度配置。此处对齐的是作者的 side odometer。LoNG 的 SRU、双价值、头部 ToF 空间缓存、单动作头、奖励和课程都是本项目设计。没有移植作者的 Transformer、token 记忆库或整套 PPO。保留旧 GRU 类仅用于历史模型读回。不能从旧 V20 权重开始这项实验。
+
+## 复核方式
+
+在独立 CPU 环境安装本项目测试依赖和 `jax[cpu]==0.6.2`。脚本先核验作者源码内容再运行。
+
+```bash
+git clone https://github.com/amazon-far/forget-me-not.git ../forget-me-not
+git -C ../forget-me-not checkout b67573abc67d362c0c9d98946bd89760e75906ff
+python -m scripts.verify_fmn_oracle --upstream ../forget-me-not
+python -m pytest -q tests/test_fmn_*.py tests/test_park_reward.py tests/test_precision_course20.py
+```
+
+比较同权 CPU FP32 合成序列，含镜像、跨段状态、连续重置。前向、LT 损失、全部参数梯度分别核对。该测试不能替代传感器校准、学习曲线或未见场景闭环评估。移植依据作者 Apache-2.0 代码，保留[原许可证](licenses/forget-me-not-LICENSE.txt)。本仓库改写为 PyTorch，增加 T1 映射、分段批量回放、留出统计和 LoNG 接口。
+
+## Park 首阶段
+
+保留稳定奖励、相位时钟、控制滤波及严格停稳标准。仅替换 Park 旧导航塑形，独立测试在 [test_park_reward.py](../tests/test_park_reward.py)。
+
+- 在 0.40 m 外目标速度 0.25 m/s，进入减速区后按剩余距离的平方根下降，0.098 m 时为零。以目标方向、横向误差和航向误差调制前进收益。只奖励刷新本局最佳距离的部分，正向计分速度封顶 0.25 m/s，后退扣分。
+- 以连续停稳拍数 H 构造势函数 3H/100，按导航折扣 0.997 计算势差。中断、失败、未完成超时会撤销局部保持收益。成功另给一次 1 分。速率项按 0.02 s 积分一次。该结论限于此项折扣奖励，不代表 PPO 的超时引导值为零。
+- Park 前 1000 轮采样 X 在 0.85–1.85 m。之后仅按 X=3.27 m 的完整回合验收，位置误差 ≤0.14 m，航向误差 ≤0.10 rad，速度 <0.15 m/s，机身 z 角速度绝对值 <0.30 rad/s，连续 100 拍。两窗各至少 512 局，站稳率均 ≥80%。Park 不接管 GRU，不测避障。
+- Place 不复用旧验证值。至少 4096 个当窗有效两秒片段，误差比 ≤0.80，另验收实际落足和停车。以更新后的留出误差打分。切换到 Geometry 前应对同一存档额外比较增益 0 与 1，记录航向、终点误差和停车。这个配对评估属于建议，尚未设为自动门槛。
+
+## 风险和复查顺序
+
+先确认新版 Park 的到达、连续停稳、跑偏和倒地，再核对 Place 同脚同次触地与后脚覆盖。Geometry 与 Predict 冻结控制器分开学几何、实际事件和时窗冲击。概率场只对执行过的落点有结果，拒选、未知不能当安全负例。非地面法向力残差也不能单独确定碰撞对象。Field 先比较 Target、Risk、Map-Lead、Full。四组都带事件排序，另做同存档关闭排序的评估。
+
+Full 前向所需网络含独立里程计共 3,937,992 个参数，仅 FP32 参数即 15,751,968 字节。若交付要求是十进制 15 MB 的一体包，当前这组参数已超预算。Actor 导出与完整部署包分开测量，尚无新版一体 ONNX 验收。

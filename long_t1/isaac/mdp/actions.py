@@ -40,6 +40,8 @@ class T1JointPositionAction(ActionTerm):
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
         self._raw[ids] = 0.0
+        self.state._odo_action[ids] = 0.0
+        self.state.park_best[ids] = float("inf")
         self._command[ids] = self._asset.data.default_joint_pos.torch[ids]
         self._target[ids] = self.state.home
         self.state._actions[ids] = self.state.prev[ids] = self.state.older[ids] = 0.0
@@ -50,6 +52,7 @@ class T1JointPositionAction(ActionTerm):
         self._env.extras["reward_channels"] = actions.new_zeros(self.num_envs, 2)
         state = self.state
         self._raw = actions.clone()
+        state._odo_action = self._raw.detach()
         state.older, state.prev, state._actions = state.prev, state._actions, actions.detach().clamp(-1, 1)
         goal = state.observation("goal")
         if state.precision_stage:

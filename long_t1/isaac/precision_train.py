@@ -80,6 +80,7 @@ def parse(argv=None):
 
 def settings(a):
     from ..foot_head import CONTROL, condition_width
+    from ..odom_runtime import FMN_SCHEMA
     from .course_progress import fresh_course
     from .toy_train import (
         build_long_cfg_from_toy_yaml,
@@ -119,9 +120,12 @@ def settings(a):
     cfg["isaac"]["layout_seed"] = a.layout_seed
     cfg["toy"]["scene"]["layout_seed"] = a.layout_seed
     schedule = cfg["toy"]["curriculum"]
+    cfg["gru_odom"].update(schema=FMN_SCHEMA, gain=0.0)
+    if a.stage == "park":
+        cfg["park_reward"] = "park-v2"
     if spatial:
         schedule.update(profile="mixed14", start_stage="toys", start_level=0)
-        cfg["gru_odom"]["gain"] = 0.25
+        cfg["gru_odom"]["gain"] = 1.0
         cfg["spatial_ttl_s"] = 6.0
     else:
         cfg["toy"]["scene"]["name"] = "toy_empty_full"
@@ -208,14 +212,14 @@ def transfer(cfg, model, parent):
     previous = STAGES[STAGES.index(stage) - 1]
     old = parent["config"]
     base = WARMUPS.get(previous, previous)
+    if old.get("gru_odom", {}).get("schema") != cfg["gru_odom"]["schema"]:
+        raise ValueError(
+            "Incompatible odometer. Start a fresh FMN Park, not a residual checkpoint."
+        )
     gate = old.get("precision_gate") or {}
-    # The original Park had no residual controller. Only it can cross schemas.
-    legacy = previous == "park" and not any(
-        k in old for k in ("actor_control", "actor_variant", "actor_condition_width")
-    )
     variant = "full" if previous == "predict" else "target"
 
-    if not legacy and (
+    if (
         old.get("actor_control") != CONTROL
         or old.get("actor_variant") != variant
         or old.get("actor_condition_width") != condition_width(variant)
@@ -223,7 +227,8 @@ def transfer(cfg, model, parent):
         raise ValueError(f"Expected compatible {previous} with direct {variant} head")
     odom = parent.get("gru_odom") or {}
     if (
-        old.get("precision_schema") != SCHEMA
+        (previous == "park" and old.get("park_reward") != "park-v2")
+        or old.get("precision_schema") != SCHEMA
         or old.get("precision_stage") != base
         or old.get("warmup_stage") != (previous if previous in WARMUPS else None)
         or old.get("leg_trial") != TRIAL[base]
@@ -233,7 +238,6 @@ def transfer(cfg, model, parent):
         or old.get("phase") != cfg["phase"]
         or old.get("camera") != cfg["camera"]
         or old.get("placement") != cfg["placement"]
-        or old.get("gru_odom", {}).get("schema") != cfg["gru_odom"]["schema"]
         or not odom.get("model")
         or parent.get("iteration", 0) < 1
     ):
@@ -286,7 +290,7 @@ def transfer(cfg, model, parent):
     if not all(torch.isfinite(p).all() for p in source.values()):
         raise ValueError("Nonfinite parent weights")
     first = "policy_head.0.weight"
-    width = model.hidden + (0 if legacy else condition_width(variant))
+    width = model.hidden + condition_width(variant)
     if source[first].shape != (model.hidden, width):
         raise ValueError("Wrong input width for parent actor")
     if stage == "field":

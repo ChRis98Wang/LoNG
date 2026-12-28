@@ -145,6 +145,7 @@ def verify_smoke(job):
         OSError,
         RuntimeError,
         EOFError,
+        IndexError,  # Truncated archives can underflow the weights-only unpickler.
         pickle.UnpicklingError,
         ValueError,
         TypeError,

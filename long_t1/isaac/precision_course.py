@@ -115,7 +115,12 @@ class Readiness:
             "leg_positive", 0
         )
         first_pass = False
-        if w["episodes"] >= WINDOW:
+        # A 512-frame side update spans eight PPO rollouts. Never close a Place
+        # window before it has its own held-out measurements.
+        need_odom = (
+            self.stage == "place" and metrics.get("odo_schema") == "fmn-lt-gru-v1"
+        )
+        if w["episodes"] >= WINDOW and (not need_odom or w["odo_n"] >= 4096):
             self.last = self._score()
             good = qualifies(self.stage, self.last)
             self.streak = self.streak + 1 if good else 0

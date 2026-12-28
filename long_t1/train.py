@@ -266,17 +266,25 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
     supervisor = None
     odom_saved = ckpt.get("gru_odom") if ckpt else None
     if "gru_odom" in cfg or odom_saved is not None:
-        from .odom_runtime import attach_odom
+        from .odom_runtime import FMN_SCHEMA, attach_odom
         from .odom_supervision import OdomSupervisor
 
         task = env.env.command_manager.get_term("goal").state
         source = ckpt if initial_odom is None else {"config": cfg, "gru_odom": initial_odom}
-        runtime = attach_odom(task.odom, source, create=source is None)
+        schema = cfg.get("gru_odom", {}).get("schema")
+        runtime = attach_odom(task.odom, source, create=source is None, schema=schema)
         if readiness is not None:
             task.camera.total_steps = cfg.get("camera_ticks", 0)
             task.precision_warmup = readiness.stage == "park"
         if cfg["gru_odom"].get("joint"):
-            supervisor = OdomSupervisor(runtime, odom_saved)
+            if schema == FMN_SCHEMA:
+                from .fmn_supervision import FmnSupervisor
+
+                supervisor = FmnSupervisor(
+                    runtime, initial_odom or odom_saved, smoke=cfg["precision_smoke"]
+                )
+            else:
+                supervisor = OdomSupervisor(runtime, odom_saved)
             # At gain zero the policy needs only analytic increments. Let the
             # supervisor run the GRU once per sequence instead of twice.
             runtime.defer_shadow = runtime.gain == 0
@@ -293,7 +301,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         if readiness is None:
             gate = Handover.restore(cfg)
             gate.bind(runtime)
-        else:
+        elif schema != FMN_SCHEMA:
             # V20 eligibility was established in place. Do not implicitly
             # change gain on episode boundaries via the legacy toy controller.
             runtime.episode_gain = runtime.hidden.new_full((n,), runtime.gain)
@@ -353,6 +361,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
                 torch.cuda.synchronize(device)
             after_ppo = time.perf_counter()
             metrics.update(supervisor.update())
+            metrics["odo_schema"] = schema
+            if cfg.get("park_reward"):
+                metrics["park_reward"] = cfg["park_reward"]
             metrics.update(odo_gain=supervisor.runtime.gain, odo_updates=supervisor.updates)
         if "toy" in cfg:
             metrics["geometry_weight"] = policy_snapshot.get("geometry_weight", 1.0)

@@ -204,6 +204,8 @@ class T1State:
         self.geometry_rows = self.levels if self.layouts is None else self.layouts.rows
         self.arrived, self.captured = torch.zeros(2, n, dtype=torch.bool, device=device)
         self._actions = torch.zeros(n, 12, device=device)
+        self._odo_action = torch.zeros_like(self._actions)
+        self.park_best = torch.full((n,), float("inf"), device=device)
         self.prev = torch.zeros_like(self._actions)
         self.older = torch.zeros_like(self._actions)
         self.stats = torch.zeros(n, 4, device=device)
@@ -339,9 +341,17 @@ class T1State:
                 command = command + self.dr.goal_bias
             if self.pff:
                 before = self.odom.snapshot()
-            noisy, actor_goal, body, camera = self.odom.measure(sensors, clock.stance, command, ids)
+            noisy, actor_goal, body, camera = self.odom.measure(
+                sensors, clock.stance, command, ids, clock_phase=clock.phase[:, :2], raw_action=self._odo_action
+            )
             if self.odom_supervisor is not None:
-                self.odom_supervisor.observe(pos, yaw, ids)
+                # The FMN target uses twist yaw, not the Euler heading used by
+                # the goal and the physical success test. Truth stays off-policy.
+                label_yaw = yaw
+                if self.odom_supervisor.runtime.replaces_step:
+                    alpha = 2 * torch.atan2(z, w)
+                    label_yaw = torch.atan2(alpha.sin(), alpha.cos())
+                self.odom_supervisor.observe(pos, label_yaw, ids)
             if self.play_navigation is not None:
                 actor_goal = self.play_navigation.goal(self.odom, command, actor_goal, pos, ids)
             if self.locked:

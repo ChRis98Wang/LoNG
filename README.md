@@ -1,6 +1,6 @@
 # LoNG · T1 Precision
 
-**先用一张卡跑到 `predict`，等 `common/predict/passed.pt` 生成后，再开六组 Field 对照。** 训练器会提前停下达标的预热模块。用完预算仍未达标时，它会保留诊断存档并停止，不会强行切换阶段。
+**从新版 Park 重新开始。** 旧残差 GRU 和采用旧奖励的 Park 只留作历史基线。先单卡验证 Park，公共模型通过 Predict 后再从同一存档比较 Field。详见 [FMN 源码对照与复核](docs/FMNAudit.md)。 训练器会提前停下达标的预热模块。用完预算仍未达标时，它会保留诊断存档并停止，不会强行切换阶段。
 
 [梯度核查](docs/ExperimentLog.md#precision-gradients) · [预热记录](docs/ExperimentLog.md#precision-warmup) · [训练入口](long_t1/isaac/precision_train.py) · [冻结预热](long_t1/isaac/precision_warmup.py) · [预热验收](long_t1/isaac/warmup_gate.py) · [运动验收](long_t1/isaac/precision_course.py) · [触地配对](long_t1/isaac/placement_tracking.py)
 
@@ -23,35 +23,26 @@ git clone --single-branch --branch feat/precision-first-v20 \
 cd LoNG-warm
 ```
 
-在 4004 的 GPU 2 空闲后，从以下三种入口中**选一条**。每条都自动执行到预测预热结束，指定的源路径要指向实际的正式达标文件。只暴露一张卡时，进程内设备为 `cuda:0`。
-
-**已有 [6dfc1f5](https://github.com/ChRis98Wang/LoNG/commit/6dfc1f5) 单动作头的 Place 达标存档**，直接补齐三项预热。中间的 Memory 会用预热好的几何头重新训练。
+先确认空闲卡。下例用物理 GPU 2 示范，进程内设备为 `cuda:0`。第一条单独执行 Park，第二条仅在新版 Park 产生正式 `passed.pt` 后执行。使用新的输出目录，不能使用旧存档，包括 `c1017de` 和 `19616aa`。
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
-  --root runs/warm/common --stage geometry --through predict \
-  --source /path/to/place/passed.pt --geometry-limit 500 --predict-limit 1000 \
-  --device cuda:0 --iterations 50000
-```
+  --root runs/fmn/common --stage park --num-envs 608 --device cuda:0 --iterations 50000
 
-**只有 Park 达标存档**，可从 Place 开始。也支持 [c1017de](https://github.com/ChRis98Wang/LoNG/commit/c1017de) 的 Park。该版的 Place 含动作后修正，不能作为 Geometry 的输入。
-
-```bash
 CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
-  --root runs/warm/common --stage place --through predict \
-  --source /path/to/park/passed.pt --geometry-limit 500 --predict-limit 1000 \
-  --device cuda:0 --iterations 50000
-```
-
-**从零训练**，从 Park 开始。
-
-```bash
-CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
-  --root runs/warm/common --stage park --through predict \
+  --root runs/fmn/common --stage place --through predict \
   --geometry-limit 500 --predict-limit 1000 --device cuda:0 --iterations 50000
 ```
 
-`--iterations` 是每个 PPO 阶段的上限。Geometry 单独最多 500 轮，Predict 两个头共享最多 1,000 轮。每次跨阶段都在新进程重建模拟器、优化器和运行状态，读取前一阶段的 `passed.pt`，要求新阶段输出目录为空。旧 Memory 和 Field 没有新预热验收记录，不能用来跳过预热。
+如需全程自动衔接，**改用**下面的单条命令。它从零训练，不要与上面两条共用已有输出。
+
+```bash
+CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
+  --root runs/fmn/common --stage park --through predict \
+  --geometry-limit 500 --predict-limit 1000 --device cuda:0 --iterations 50000
+```
+
+`--iterations` 是每个 PPO 阶段的上限。Geometry 单独最多 500 轮，Predict 两个头共享最多 1,000 轮。每次跨阶段都在新进程重建模拟器、PPO 优化器和运行状态，保留 GRU 权重与监督优化器状态，读取前一阶段的 `passed.pt`，要求新阶段输出目录为空。旧 Memory 和 Field 没有新预热验收记录，不能用来跳过预热。
 
 ## 三个预测模块怎样验收
 
@@ -71,25 +62,25 @@ CUDA_VISIBLE_DEVICES=2 python -u -m long_t1.isaac.precision_train \
 
 **在看板或各阶段的 `metrics.jsonl` 中查看进度。** 重点关注 `warmup_status` 和 `warmup_geometry_*`、`warmup_event_*`、`warmup_lead_*`。状态 `training` 表示训练中，`passed` 表示该阶段通过，`exhausted` 表示预算耗尽，`smoke` 仅用于连通性短测。超限时先看正负样本量、后脚证据和未通过的指标。需要重跑时使用新目录和前一阶段的正式达标文件。诊断用的 `latest.pt` 与短测结果不作为晋级凭据。
 
-## 从同一份 Predict 启动六组 Field
+## 从同一份 Predict 选择 Field 对照
 
-确认 `runs/warm/common/predict/passed.pt` 已生成。两台服务器都要读取**同一份**文件。如果路径不同，分别设置 `export PREDICT_PT=/实际路径/common/predict/passed.pt`。可先用 `sha256sum` 对比文件摘要。下列命令去掉 `--launch` 只预览。[启动器](scripts/train_head.py)会在正式启动前核验存档、GPU 占用和输出目录，不会停止旧任务。
+确认 `runs/fmn/common/predict/passed.pt` 已生成。两台服务器都要读取**同一份**文件。如果路径不同，分别设置 `export PREDICT_PT=/实际路径/common/predict/passed.pt`。可先用 `sha256sum` 对比文件摘要。下列命令去掉 `--launch` 只预览。[启动器](scripts/train_head.py)会在正式启动前核验存档、GPU 占用和输出目录，不会停止旧任务。
 
 **4004** 使用 GPU 2 和 0。
 
 ```bash
-python -m scripts.train_head --host 4004 --root runs/warm \
-  --source "${PREDICT_PT:-$PWD/runs/warm/common/predict/passed.pt}" --launch
+python -m scripts.train_head --host 4004 --root runs/fmn \
+  --source "${PREDICT_PT:-$PWD/runs/fmn/common/predict/passed.pt}" --launch
 ```
 
-**2101** 使用 GPU 1、3、4、5。
+**2101** 首轮仅使用 GPU 1、5，暂缓单独 Map、Lead。
 
 ```bash
-python -m scripts.train_head --host 2101 --root runs/warm \
-  --source "${PREDICT_PT:-$PWD/runs/warm/common/predict/passed.pt}" --launch
+python -m scripts.train_head --host 2101 --only risk map-lead --root runs/fmn \
+  --source "${PREDICT_PT:-$PWD/runs/fmn/common/predict/passed.pt}" --launch
 ```
 
-核对启动器打印的 Predict SHA256、各进程 PID、`runs/warm/<组名>/console.log` 和 `runs/warm/<组名>/field/metrics.jsonl` 的首轮更新。若某台服务器只跑部分组，可追加 `--only` 和该机的组名，例如在 4004 加 `--only full`。单独调用 `precision_train --stage field` 时，默认使用 `full`。Field 首次达标保存 `passed.pt` 后继续训练到上限。
+核对启动器打印的 Predict SHA256、各进程 PID、`runs/fmn/<组名>/console.log` 和 `runs/fmn/<组名>/field/metrics.jsonl` 的首轮更新。若某台服务器只跑部分组，可追加 `--only` 和该机的组名，例如在 4004 加 `--only full`。单独调用 `precision_train --stage field` 时，默认使用 `full`。Field 首次达标保存 `passed.pt` 后继续训练到上限。
 
 默认空场 608 个并行环境，玩具阶段 544 个环境。每轮 64 步，PPO 3 遍、每遍 4 批，初始学习率 2e-5。20 GiB 是显存规划目标，实际占用需在训练机测量。若需减小显存占用，可统一加 `--num-envs 512`，保持六路采样量可比。
 
@@ -113,7 +104,7 @@ python -m scripts.train_head --host 2101 --root runs/warm \
 ```mermaid
 flowchart TD
     sensor["本体与头部 ToF"] --> enc["LoNG 编码器与 SRU"]
-    sensor --> odom["本体里程计与 GRU 修正"]
+    sensor --> odom["本体映射与 FMN 平面里程计"]
     odom --> cache["历史高度与支持度"]
     sensor --> cache
     cache --> select["几何与事件筛选"]
@@ -148,7 +139,7 @@ flowchart TD
 |---|---|---|
 | `park` | 空场前 1,000 轮采样 0.85–1.85 m 短程，此后目标 X 为 3.27 m。禁发落足指令 | 只统计全程，站稳率 ≥80% |
 | `place` | 空场全程，每脚从中心外八邻域随机取一个指令，轴向间隔 3 cm | 站稳 ≥80%，已选点 2 cm 命中 ≥70%，覆盖 ≥90%，后脚干净命中 ≥60%。2 s 留出误差比 ≤0.80，至少 4,096 条有效区间 |
-| `memory` | GRU 修正里程计，按估计位姿记录头部 ToF，保留 6 s 的空间证据。按落点间隙和整腿扫掠筛选候选 | 只统计玩具回合，实际站稳 ≥50%，零碰成功 ≥30%，覆盖 ≥40%，后脚干净命中 ≥20%，后脚有记忆证据 ≥50% |
+| `memory` | GRU 独立估计平面增量，按估计位姿记录头部 ToF，保留 6 s 的空间证据。按落点间隙和整腿扫掠筛选候选 | 只统计玩具回合，实际站稳 ≥50%，零碰成功 ≥30%，覆盖 ≥40%，后脚干净命中 ≥20%，后脚有记忆证据 ≥50% |
 | `field` | 加入实际执行结果的概率监督和候选排序，按所选组启用额外动作头输入 | 同 Memory，每窗还需至少 32 个正例和 32 个负例 |
 
 每窗至少 512 个符合场景条件的结算回合，包含失败和超时，到采样批次结束时关窗。须连续通过两窗。除 Park 外，每窗还须至少 512 次选点配对和 512 次后脚运动触地。以上为训练阶段的准入条件。
@@ -156,13 +147,13 @@ flowchart TD
 - **停车**使用估计目标控制。进入 40 cm 内停止发新指令，已锁定摆腿仍可完成。位置和航向满足成功容差的 70% 时进入停车，超过 95% 时重新起步。时钟活动度平滑下降，采样后滤波抑制关节抖动。
 - **站稳**由仿真测量判定。目标距离 ≤14 cm、航向误差 ≤0.10 rad、线速度 <0.15 m/s、偏航角速度绝对值 <0.30 rad/s，连续保持 100 个控制步。玩具场地单列实际站稳与零碰成功。
 - **触地**取第一次加载时的位置，下一拍确认。四脚时钟 1.65 Hz，占空比 0.60，前左与后右同相。命中 2 cm 且摆腿、着地均干净时，保留实际加载相位的时序代价。命中率本身只看空间误差。
-- **里程计**在 Park 和 Place 并行训练 GRU，修正增益为 0。从 Geometry 起使用 0.25。两个预热阶段不更新 GRU。
+- **里程计**在 Park 和 Place 以影子模式独立监督，gain=0，控制仍用解析里程计。Geometry 起 gain=1，GRU 独立给出平面增量。只允许 0 或 1。Geometry、Predict 冻结 GRU。Memory、Field 继续监督。每 8 轮 PPO 才有一段新的 512 拍验证数据。
 - **玩具**在 Memory 和 Field 从 L0 四个开始，形状、位置和布局偏移随机化，最多 96 个。玩具环境占比按 10%、20%、50%、70%、85% 提升，其余环境复习空场。
 
 ## 监控与独立评估
 
 ```bash
-python scripts/monitor_long.py --root runs/warm --port 16010
+python scripts/monitor_long.py --root runs/fmn --port 16010
 ```
 
 [本机看板](http://127.0.0.1:16010/) 递归查找给定目录。两台机器没有共享存储时，分别在各自机器启动。看阶段、通过窗口数、到达率、站稳率和零碰成功率。落足同时看三项，避免只统计容易执行的指令。
@@ -177,10 +168,10 @@ python scripts/monitor_long.py --root runs/warm --port 16010
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 python -m long_t1.isaac.play --backend isaaclab \
-  --device cuda:0 --checkpoint runs/warm/common/place/passed.pt --scene toy_empty_full
+  --device cuda:0 --checkpoint runs/fmn/common/place/passed.pt --scene toy_empty_full
 
 CUDA_VISIBLE_DEVICES=0 python -m long_t1.isaac.evaluate \
-  --checkpoint runs/warm/full/field/latest.pt --device cuda:0 \
+  --checkpoint runs/fmn/full/field/latest.pt --device cuda:0 \
   --scene toy_l0_4 --episodes 128 --seed 3029 --layout-seed 7429 \
   --random-shapes --dr-mode full
 ```

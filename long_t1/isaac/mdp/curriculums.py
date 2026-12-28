@@ -42,6 +42,7 @@ def episode_records(state, ids):
     # Snapshot the actual gain used since each episode's reset. Other lanes
     # may already have adopted a different gain in the same PPO rollout.
     episode_gain = None
+    corrector = None
     if getattr(state, "mixed", False):
         corrector = getattr(getattr(state, "odom", None), "corrector", None)
         episode_gain = getattr(corrector, "episode_gain", None)
@@ -83,6 +84,8 @@ def episode_records(state, ids):
         )
         if episode_gain is not None:
             rows[-1]["odo_episode_gain"] = float(toy.pop())
+        elif getattr(corrector, "replaces_step", False):
+            rows[-1]["odo_episode_gain"] = corrector.gain
         if layouts is not None:
             variant, dx, dy = toy[-3:]
             toy = toy[:-3]

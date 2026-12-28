@@ -67,6 +67,9 @@ class OdomSupervisor:
         for h in LONG_HORIZONS:
             # Reset at the first increment is allowed. Count each end time only once.
             valid = (episode[h - 1 :] == episode[: max(0, len(reset) - h + 1)])[-steps:]
+            # FMN rows include t0 itself, which has no motion label.
+            if self.runtime.replaces_step:
+                valid = valid & ~reset[: max(0, len(reset) - h + 1)][-steps:]
             count = valid.sum()
             values[f"odo_n_{h}"] = count
             xy, yaw = _relative(poses, h)

@@ -1,0 +1,63 @@
+"""Park-only navigation shaping. Lane-frame truth stays on the reward side."""
+
+from .precision_control import BRAKE_M
+from .task import DT
+
+CRUISE_MPS = 0.25
+
+
+def park_rate(state, gamma_nav: float):
+    """Return [N] reward per second. The manager integrates each channel once.
+
+    The shared stability critic still scores gait, body motion, clearance,
+    slip and impacts. Keep those costs and the base action penalties separate.
+    """
+    s = state
+    d = s.distance
+    goal = s.goals[:, :2]
+    delta = goal - s.pos[:, :2]
+    # Match the stop latch's *entry* radius. There is no incentive to push
+    # through the center. v² proportional to stopping distance gives a finite
+    # approach time and a speed below 0.15 m/s at the acceptance boundary.
+    inner = 0.70 * s.task["pos_tol_m"]
+    remaining = (d - inner).clamp(0.0, 4.0)
+    approach = (remaining / (BRAKE_M - inner)).clamp_max(1.0).sqrt()
+    desired = CRUISE_MPS * approach
+    target_v = delta * (desired / d.clamp_min(1e-5))[:, None]
+    # The target can be off the lane center. Measure perpendicular distance
+    # to the commanded line, not world Y. Heading is final yaw, not bearing.
+    cross = goal[:, 0] * s.pos[:, 1] - goal[:, 1] * s.pos[:, 0]
+    lateral = cross / goal.norm(dim=1).clamp_min(1e-5)
+    velocity_error = (s.planar_velocity - target_v).square().sum(-1)
+    yaw_error = (s.heading / (s.task["yaw_tol_rad"] + 0.20 * approach)).square()
+    quality = (
+        1.0 + velocity_error / 0.12**2 + (lateral / 0.15).square() + yaw_error
+    ).reciprocal()
+
+    # A forward metre earns at most six; retreat pays the full six back.
+    # Bound the *potential*, not the negative step: clipping retreats lets
+    # a fast backward jump buy another slow, well-tracked approach.
+    previous = (s.previous_distance - inner).clamp(0.0, 4.0)
+    progress = (previous - remaining) / DT
+    # Pay only the part which beats this episode's best approach. Retreat
+    # still costs the full amount, even when it starts behind that frontier.
+    best = getattr(s, "park_best", s.previous_distance).minimum(s.previous_distance)
+    fresh = ((best - inner).clamp(0.0, 4.0) - remaining) / DT
+    forward = fresh.clamp(0.0, CRUISE_MPS).masked_fill(s.failed, 0.0)
+    rate = 6.0 * progress.clamp_max(0.0) + (2.0 + 4.0 * quality) * forward
+    rate -= 0.25 * approach * (1.0 - forward / 0.12).clamp_min(0.0)
+    rate -= 0.35 * yaw_error.clamp_max(1.0)
+    # Penalize only excess speed while braking. At rest the yaw-rate and
+    # residual-speed costs encourage margin inside the strict hold limits.
+    excess = ((s.speed - desired).clamp_min(0.0) / 0.15).square()
+    turning = (s.angular[:, 2] / 0.30).square()
+    rate -= (1.0 - approach) * (
+        1.2 * excess.clamp_max(2.0) + 0.5 * turning.clamp_max(2.0)
+    )
+
+    # Use the environment's exact streak, including failed and timed-out
+    # ticks. Discounted partial credit cancels on a break, even at tick 99.
+    incomplete = s.failed | ((s.episode_length_buf >= s.limit) & ~s.settled)
+    credited = s.hold.masked_fill(incomplete, 0)
+    hold_delta = gamma_nav * credited - s.prior_hold
+    return rate + (3.0 * hold_delta / s.hold_ticks + s.success.float()) / DT

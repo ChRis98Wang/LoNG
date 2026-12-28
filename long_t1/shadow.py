@@ -67,6 +67,7 @@ class Shadow:
         self.fault = True
         self.command = self._vector(goal, 3)[None]
         self.last = self.home.new_zeros(1, 12)
+        self.raw_action = self.last
         self.state = self.model.initial_state(1)
         if "pff" not in self.cfg:
             self.state = self.model.initial_actor_state(1)
@@ -116,7 +117,9 @@ class Shadow:
         old = self.clock.observe()
         if "pff" in self.cfg:
             before = self.odom.snapshot()
-        proprio, goal, body, camera = self.odom.measure(inp, old.stance, self.command)
+        proprio, goal, body, camera = self.odom.measure(
+            inp, old.stance, self.command, clock_phase=old.phase[:, :2], raw_action=self.raw_action
+        )
         self.frames.append((now, body, camera))
         self.time = now
         if depth_z is not None:
@@ -159,6 +162,7 @@ class Shadow:
                 candidates = self.model.placement.grid(proprio, goal)
                 self.obs["foothold_map"] = torch.stack(self.camera.memory.query(body, now, candidates), -1)
         action, self.state = self._act()
+        self.raw_action = action
         self.last = action.clamp(-1, 1)
         target = self.home + self.scale * self.last
         lift = self.cfg["robot"]["lift_bias_m"]

@@ -2,6 +2,7 @@
 
 from ..foothold import trot_rate
 from ..mixed import collision_scale
+from ..park_reward import park_rate
 from ..precision_control import parking_rate
 from ..staged import step_rate
 from ..task import reward_rates
@@ -38,9 +39,18 @@ def _rates(env):
             failed=s.failed,
             standing=s.stopped & eligible,
         )
-        if getattr(s, "staged", False):
+        precision = getattr(s, "precision_stage", None)
+        if (
+            getattr(s, "staged", False)
+            and precision == "park"
+            and env.cfg.settings.get("park_reward") == "park-v2"
+        ):
+            # Replace both historical approach terms, never stack them.
+            s.rates[:, 1] += park_rate(s, env.cfg.settings["ppo"]["gamma"][1])
+            s.park_best = s.park_best.minimum(s.previous_distance).minimum(s.distance)
+        elif getattr(s, "staged", False):
             s.rates[:, 1] += step_rate(s)
-            if getattr(s, "precision_stage", None):
+            if precision:
                 s.rates[:, 1] += parking_rate(
                     s.previous_distance, s.distance, s.speed, s.angular[:, 2], s.task["pos_tol_m"]
                 )

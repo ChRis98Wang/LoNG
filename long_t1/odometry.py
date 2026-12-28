@@ -2,6 +2,7 @@
 
 import math
 from functools import lru_cache
+
 import torch
 from torch.nn.functional import normalize
 
@@ -103,8 +104,12 @@ class LegOdometry:
         camera[:, :3, 3] += tilt @ self.xyz
         return body, camera
 
-    def measure(self, inputs, stance, command, ids=None):
-        """Inputs are gyro, projected gravity, q-home, .05*dq, .05*wheel speed, last action."""
+    def measure(self, inputs, stance, command, ids=None, *, clock_phase=None, raw_action=None):
+        """Inputs are gyro, projected gravity, q-home, .05*dq, .05*wheel speed, last action.
+
+        FMN also takes FL/FR phase seeds and the raw prior action. Analytic odometry
+        and legacy residual checkpoints retain their original sensor layout.
+        """
         gyro, g, q, dq, wheel, _ = inputs.split([3, 3, 12, 12, 2, 12], -1)
         up = -normalize(g, dim=-1)
         feet = foot_centres(q + self.home)
@@ -130,13 +135,23 @@ class LegOdometry:
         self.last[chosen] = feet[chosen]
         displacement = torch.bmm(rot, speed.unsqueeze(-1)).squeeze(-1) * DT
         # A reset observation must never advance a surviving row's GRU a second time.
+        if self.corrector is not None and ids is not None and self.corrector.replaces_step:
+            self.corrector.prime(ids, inputs, clock_phase, raw_action)
         if self.corrector is not None and ids is None:
-            correction = self.corrector.correct(inputs, stance, self.rpy[:, 2], displacement,
-                                                active * yaw_rate * DT, active)
+            correction = self.corrector.correct(
+                inputs, stance, self.rpy[:, 2], displacement,
+                active * yaw_rate * DT, active, clock_phase=clock_phase, raw_action=raw_action,
+            )
             if correction is not None:
                 dxy, dyaw = correction
-                displacement[:, :2] += dxy
-                angle[:, 2] += dyaw
+                if self.corrector.replaces_step:
+                    # FMN supplies the full planar motion. Keep continuous yaw
+                    # for increment(), and retain the sensor-derived tilt and z.
+                    displacement[:, :2] = dxy
+                    angle[:, 2] = self.rpy[:, 2] + dyaw
+                else:
+                    displacement[:, :2] += dxy
+                    angle[:, 2] += dyaw
         self.rpy[chosen] = angle[chosen]
         self.ready[chosen] = True
         self.pose += displacement
