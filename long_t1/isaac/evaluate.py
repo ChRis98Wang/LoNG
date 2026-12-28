@@ -26,23 +26,23 @@ EVAL_SCENES = TOY_SCENES + BOOTSTRAP_SCENES
 def _park_ab_config(data, version, scene, gain):
     """Counterfactual only. The model and saved checkpoint stay unchanged."""
     from ..odom_runtime import FMN_SCHEMA
-    from .precision_control import BRAKE_CONTROL
+    from .precision_control import PARK_CONTROLS
 
     cfg = data["config"]
     if (
-        version not in ("v3", "v4")
+        f"park-{version}" not in PARK_CONTROLS
         or scene != "toy_empty_full"
         or gain not in (0, 1)
         or cfg.get("precision_stage") != "park"
-        or cfg.get("park_reward") not in ("park-v3", "park-v4")
+        or cfg.get("park_reward") not in PARK_CONTROLS
         or cfg.get("gru_odom", {}).get("schema") != FMN_SCHEMA
         or (data.get("gru_odom") or {}).get("updates", 0) < 1
     ):
-        raise ValueError("Brake A/B needs Park v3/v4 with trained FMN, toy_empty_full and gain 0 or 1")
+        raise ValueError("Brake A/B needs Park v3/v4/v5 with trained FMN, toy_empty_full and gain 0 or 1")
     cfg["park_reward"] = "park-" + version
     cfg.pop("park_control", None)
-    if version == "v4":
-        cfg["park_control"] = BRAKE_CONTROL
+    if control := PARK_CONTROLS[cfg["park_reward"]]:
+        cfg["park_control"] = control
 
 
 def _park_initial_digest(task, runtime):
@@ -330,7 +330,7 @@ def main(argv=None):
     p.add_argument("--output", type=Path)
     p.add_argument("--park-probe", choices=("mean", "sample"), help="Frozen original Park policy")
     p.add_argument("--park-goals", type=Path, help="Clean mean reference for paired goals")
-    p.add_argument("--park-ab", choices=("v3", "v4"), help="Fixed short Park brake evaluation")
+    p.add_argument("--park-ab", choices=("v3", "v4", "v5"), help="Fixed short Park brake evaluation")
     p.add_argument("--disable-event-ranking", action="store_true",
                    help="Field only. Remove empirical reranking for this evaluation.")
     p.add_argument("--odom-gain", type=float, help="Evaluate a fitted GRU at a different gain without changing its checkpoint.")

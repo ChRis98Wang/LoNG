@@ -1,12 +1,13 @@
 """Validate paired Brake probes without launching Isaac Lab."""
 
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
-from scripts import park_probe
+from scripts import park_ab, park_probe
 
 
 def _arm(dr, mode, *, n=2, version="v3", gain=0):
@@ -103,16 +104,35 @@ def test_cli_pins_latest_and_reuses_first_goals(tmp_path, monkeypatch, capsys):
     assert len(snapshots) == 1
     assert all(not path.exists() for path in [*snapshots, *outputs])
     assert latest.read_bytes() == b"newer"
-    assert "第 1620 轮 · seed 3029 · 每组 64 局" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "第 1620 轮 · seed 3029 · 每组 64 局" in output
+    assert "快照 SHA256\t" + hashlib.sha256(b"original").hexdigest() in output
+    assert "clean/mean · 到达 lane（从 0 计）\t[]" in output
+    assert "clean/sample · 到达 lane（从 0 计）\t[0]" in output
+    for dr in ("clean", "checkpoint"):
+        assert output.count(f"初始状态 SHA256 · {dr}\treset-{dr}") == 1
 
 
-def test_episodes_are_paired_by_lane_and_ticks_weighted_by_exposure():
-    arms = [_arm(*pair, version="v4", gain=1) for pair in park_probe.ARMS]
+def test_both_commands_emit_the_same_identity_for_common_clean_inputs():
+    probes = [_arm(*pair) for pair in park_probe.ARMS]
+    ab = [_arm("clean", "mean", version=v, gain=g) for v, g, _ in park_ab.ARMS]
+    for arm in ab:
+        for row in arm["episodes"]:
+            row.update(moving_in_pose_ticks=0, odom_error_m=0.0)
+    reports = [park_probe.report(probes, 2), park_ab.report(ab, 2)]
+    for field in ("目标 SHA256", "初始状态 SHA256 · clean"):
+        a, b = [next(r for r in txt.splitlines() if r.startswith(field)) for txt in reports]
+        assert a == b
+
+
+@pytest.mark.parametrize("version", ["v4", "v5"])
+def test_episodes_are_paired_by_lane_and_ticks_weighted_by_exposure(version):
+    arms = [_arm(*pair, version=version, gain=1) for pair in park_probe.ARMS]
     arms[0]["episodes"][0]["closest"] = {"base_x_m": 0.4, "base_y_m": 0}
     text = park_probe.report(arms, 2)
     assert "clean/mean　未到达局最近点 1/2" in text
     assert "真值进25cm\t估计进25cm\t到达\t估计进14cm" in text
-    assert "控制 v4 · 里程计增益 1" in text
+    assert f"控制 {version} · 里程计增益 1" in text
     assert "clean/mean\t1/2 (50.0%)\t2/2 (100.0%)\t1/2 (50.0%)" in text
     assert "clean/sample\t0.265\t0.080\t0.305\t-0.020/1\t1.000" in text
     assert "1/2 (50.0%)\t10/110 (9.1%)" in text

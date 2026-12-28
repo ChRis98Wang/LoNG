@@ -44,7 +44,7 @@ def _rates(env):
         if (
             getattr(s, "staged", False)
             and precision == "park"
-            and env.cfg.settings.get("park_reward") in ("park-v2", "park-v3", "park-v4")
+            and env.cfg.settings.get("park_reward") in ("park-v2", "park-v3", "park-v4", "park-v5")
         ):
             # Replace both historical approach terms, never stack them.
             course = getattr(s, "park_course", None)

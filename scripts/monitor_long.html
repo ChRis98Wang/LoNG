@@ -682,6 +682,14 @@
       park_drill_pose_ticks: "近距练习位姿达标帧数",
       park_drill_locked_ticks: "近距练习位姿达标帧中已锁停帧数",
       park_pose_rate: "到达且航向达标回合比例",
+      park_distance_episodes: "常规 · 距离配对有效局数（不含近距练习）",
+      park_true_25_rate: "常规 · 真值进 25 cm 比例（动作后）",
+      park_est_25_rate: "常规 · 估计进 25 cm 比例（动作前）",
+      park_est_14_rate: "常规 · 估计进 14 cm 比例（动作前）",
+      park_closest_error_m: "常规 · 真值最近点同拍距离偏差（估计减真值）· m",
+      park_closest_mae_m: "常规 · 真值最近点同拍距离绝对误差均值 · m",
+      park_odom_along_m: "常规 · 最近点纵向里程偏差（正值为多估）· m",
+      park_goal_bias_along_mean_m: "常规 · 纵向指令偏置（正值为目标更远）· m",
       park_forward_m: "沿目标方向净前进 · m",
       park_abs_lateral_m: "终点绝对侧偏 · m",
       park_hold_s: "每局最长连续停稳时间均值 · s",
@@ -916,6 +924,8 @@
       "K 预警预热": ["warmup_lead_windows", "warmup_lead_positive", "warmup_lead_skill", "warmup_lead_lift", "warmup_lead_rate", "warmup_lead_predicted"],
       "Park 子阶段": ["park_stage_forward", "park_stage_failure", "park_stage_reach", "park_stage_settle"],
       "Park 直行": ["park_forward_m", "park_abs_lateral_m"],
+      "Park 末段接近": ["park_true_25_rate", "park_est_25_rate", "park_est_14_rate"],
+      "Park 最近点": ["park_closest_error_m", "park_closest_mae_m", "park_odom_along_m", "park_goal_bias_along_mean_m"],
       "Park 停车": ["park_pose_rate", "park_hold_s", "park_moving_pose_fraction"],
       "Precision 验收": ["precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage"],
       候选观测: ["front_evidence_fraction", "rear_evidence_fraction", "candidate_overlap_fraction"],
@@ -973,7 +983,7 @@
       if (hasPrecision(s)) {
         const name = "Precision · " + fmt("precision_stage", s.precision_stage);
         if (hasParkPhase(s)) return name + " · " + parkPhases.get(s.park_phase) +
-          (["park-v3", "park-v4"].includes(s.park_reward) ? " · " + s.park_reward : "");
+          (["park-v3", "park-v4", "park-v5"].includes(s.park_reward) ? " · " + s.park_reward : "");
         if (shortPark(s)) return name + " · 空场短距预热";
         return stageLabels.has(s.stage) ? name + " · " + scene(s) : name;
       }
@@ -1196,6 +1206,15 @@
     function parkDiagnostics(s) {
       if (!hasParkPhase(s) || s.park_phase === "walk" || s.mixed) return [];
       const lines = [];
+      if (s.park_distance_episodes > 0) {
+        const value = (key) => fmt(key, s[key], s);
+        lines.push("常规距离配对 " + num(s.park_distance_episodes, 0) + " / " + num(s.episodes, 0) +
+          " 局　真值进 25 cm " + value("park_true_25_rate") + "　估计进 25 cm " + value("park_est_25_rate") +
+          "　估计进 14 cm " + value("park_est_14_rate"));
+        lines.push("真值最近点同拍 · 估计减真值 " + value("park_closest_error_m") +
+          " m　绝对误差均值 " + value("park_closest_mae_m") + " m　纵向里程偏差 " +
+          value("park_odom_along_m") + " m　纵向指令偏置 " + value("park_goal_bias_along_mean_m") + " m");
+      }
       for (const [prefix, label] of [["park_", "常规"], ["park_drill_", "近距练习"]]) {
         if (!(s[prefix + "pose_ticks"] > 0) || !Number.isFinite(s[prefix + "lock_anomaly_ticks"])) continue;
         const counts = (...keys) => keys.map(k => num(s[prefix + k], 0)).join(" / ");
@@ -1217,7 +1236,7 @@
         (Number.isFinite(s.field_gain) ? "<div>Field 排序与附加输入增益 " + f("field_gain") + "</div>" : "");
       if (shortPark(s) && !hasParkPhase(s)) return title;
       const lines = [];
-      if (hasParkPhase(s) && s.park_control === "brake-v4") lines.push("停车控制器 · brake-v4");
+      if (hasParkPhase(s) && ["brake-v4", "brake-v5"].includes(s.park_control)) lines.push("停车控制器 · " + s.park_control);
       if (hasParkPhase(s) && Number.isFinite(s.park_fmn_windows)) {
         let line = "FMN 接管达标 " + num(s.park_fmn_windows, 0) + " / 2 窗";
         if (Number.isFinite(s.park_fmn_switch)) line += "　本统计段切换 " + num(s.park_fmn_switch, 0) + " 次";
@@ -1306,6 +1325,7 @@
       "precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage",
       "park_stage_reach", "park_stage_failure", "park_stage_settle", "park_stage_forward",
       "park_pose_rate", "park_moving_pose_fraction",
+      "park_true_25_rate", "park_est_25_rate", "park_est_14_rate",
       "precision_gate_clean", "precision_gate_evidence",
       "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
       "walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate",
@@ -1325,7 +1345,7 @@
       if ((k.startsWith("warmup_") && k.endsWith("_passed")) || k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
       if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
       if (k === "actor_control") return v === "foot-head-v1" ? v : "—";
-      if (k === "park_control") return v === "brake-v4" ? v : "—";
+      if (k === "park_control") return ["brake-v4", "brake-v5"].includes(v) ? v : "—";
       if (k === "actor_variant") return actorVariants.has(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
       if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";
@@ -1336,6 +1356,7 @@
         if (v >= 0.9995) return v > 0.99999 ? ">99.999%" : num(v * 100, 3) + "%";
       }
       if (pct.has(k)) return num(v * 100, 1) + "%";
+      if (k.startsWith("park_") && k.endsWith("_m")) return num(v, 4);
       if (v === 0) return "0";
       if (k.startsWith("odo_") && k.endsWith("_m")) return num(v, 4);
       if (k === "lr" || Math.abs(v) < 0.0001) return v.toExponential(2);

@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from .park_course import BRAKE_SECONDS, ParkCourse
-from .precision_control import BRAKE_CONTROL, BRAKE_M, parking_control
+from .precision_control import BRAKE_M, PARK_CONTROLS, parking_control
 from .task import DT
 
 
@@ -20,12 +20,12 @@ def probe_config(cfg, mode, dr, version, gain, goals):
         or dr not in ("clean", "checkpoint")
         or version is not None
         or gain is not None
-        or reward not in ("park-v3", "park-v4")
-        or cfg.get("park_control") != (BRAKE_CONTROL if reward == "park-v4" else None)
+        or reward not in PARK_CONTROLS
+        or cfg.get("park_control") != PARK_CONTROLS[reward]
         or saved_gain not in (0, 1)
     ):
         raise ValueError(
-            "Park probe requires the original Park v3/v4 controller and gain"
+            "Park probe requires the original Park v3/v4/v5 controller and gain"
         )
     if goals is None and (dr, mode) != ("clean", "mean"):
         raise ValueError("Supply the clean mean episode record to pair the Brake goals")

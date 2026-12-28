@@ -68,6 +68,45 @@ def _park_diagnostics(rows, metrics, prefix):
     metrics.update({prefix + "break_" + k: v for k, v in breaks.items()})
 
 
+def _distance_diagnostics(rows, metrics):
+    """Compare paired ordinary episodes, including misses, before gate filtering."""
+    fields = (
+        "min_distance_m", "park_est_min_m", "park_est_at_closest_m",
+        "park_odom_along_at_closest_m", "park_goal_bias_along_m",
+    )
+    n = true25 = est25 = est14 = 0
+    signed = absolute = odom = bias = 0.0
+    for row in rows:
+        values = tuple(row.get(k) for k in fields)
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+            continue
+        nearest, estimated, at_nearest, along, goal_bias = values
+        if min(nearest, estimated, at_nearest) < 0:
+            continue
+        n += 1
+        true25 += nearest <= 0.25
+        est25 += estimated <= 0.25
+        est14 += estimated <= 0.14
+        # The two minima can occur at different times. Use the estimate at
+        # the same post-action instant as the closest true position.
+        error = at_nearest - nearest
+        signed += error
+        absolute += abs(error)
+        odom += along
+        bias += goal_bias
+    if n:
+        metrics.update(
+            park_distance_episodes=n,
+            park_true_25_rate=true25 / n,
+            park_est_25_rate=est25 / n,
+            park_est_14_rate=est14 / n,
+            park_closest_error_m=signed / n,
+            park_closest_mae_m=absolute / n,
+            park_odom_along_m=odom / n,
+            park_goal_bias_along_mean_m=bias / n,
+        )
+
+
 class ParkCourse:
     """Advance only at rollout boundaries. Each lane changes on its next reset."""
 
@@ -123,6 +162,7 @@ class ParkCourse:
                 _park_diagnostics(drills, metrics, "park_drill_")
         if self.phase != "walk":
             _park_diagnostics(rows, metrics, "park_")
+            _distance_diagnostics(rows, metrics)
         ticks = sum(r["pose_ticks"] for r in rows)
         metrics.update(
             park_phase=self.phase,

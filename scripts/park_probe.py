@@ -9,7 +9,12 @@ import tempfile
 from pathlib import Path
 from statistics import fmean
 
-from scripts.audit_toy import miss_summary
+if __package__:
+    from .audit_toy import miss_summary, offset_summary
+    from .park_identity import identity_lines, snapshot_sha256
+else:
+    from audit_toy import miss_summary, offset_summary
+    from park_identity import identity_lines, snapshot_sha256
 
 ARMS = (
     ("clean", "mean"),
@@ -33,7 +38,7 @@ def _paired(arms, episodes):
             arm["scene"] != "toy_empty_full"
             or arm["isaac"]["evaluation_dr"] != dr
             or summary["park_probe"] != mode
-            or version not in ("v3", "v4")
+            or version not in ("v3", "v4", "v5")
             or gain not in (0, 1)
             or [row["env"] for row in group] != list(range(episodes))
         ):
@@ -51,7 +56,7 @@ def _paired(arms, episodes):
                 or row["position_tolerance_m"] != 0.14
                 or row["yaw_tolerance_rad"] != 0.1
                 or row.get("odo_episode_gain", gain) != gain
-                or row["park_entry_scale"] != (1.0 if version == "v4" else 0.70)
+                or row["park_entry_scale"] != (0.70 if version == "v3" else 1.0)
                 or not 0.64999 <= row["goal_x_m"] <= 1.65001
                 or not 0 <= row["lock_outside_ticks"] <= row["lock_ticks"]
                 or (row["first_lock_true_m"] is None) != (row["lock_ticks"] == 0)
@@ -82,7 +87,7 @@ def _fraction(count, total):
     return f"{count}/{total} ({count / total:.1%})" if total else "—"
 
 
-def report(arms, episodes):
+def report(arms, episodes, *, checkpoint_sha256=None):
     rows = _paired(arms, episodes)
     base = arms[0]
     summary = base["summary"]
@@ -146,6 +151,8 @@ def report(arms, episodes):
             )
         )
     for label, group in zip(LABELS, rows, strict=True):
+        if offsets := offset_summary(group):
+            lines.append(f"{label}　{offsets}")
         if detail := miss_summary(group):
             lines.append(f"{label}　{detail}")
     for before, after in ((0, 1), (2, 3), (0, 2), (1, 3)):
@@ -157,6 +164,7 @@ def report(arms, episodes):
             f"{LABELS[before]} → {LABELS[after]}　新增到达 {delta.count(1)} 局，"
             f"失去到达 {delta.count(-1)} 局，净变化 {100 * sum(delta) / episodes:+.1f} 个百分点"
         )
+    lines.extend(identity_lines(arms, LABELS, rows, checkpoint_sha256))
     return "\n".join(lines)
 
 
@@ -175,6 +183,7 @@ def main(argv=None):
         # Pin latest.pt once, even if the trainer changes it between subprocesses.
         snapshot = Path(tmp) / "snapshot.pt"
         shutil.copyfile(args.checkpoint, snapshot)
+        digest = snapshot_sha256(snapshot)
         goals = Path(tmp) / "clean-mean.json"
         for dr, mode in ARMS:
             print(f"评估 {dr}/{mode}", file=sys.stderr, flush=True)
@@ -209,7 +218,7 @@ def main(argv=None):
             if result["seed"] != args.seed:
                 raise ValueError("Unexpected probe seed")
             results.append(result)
-    print(report(results, args.episodes))
+    print(report(results, args.episodes, checkpoint_sha256=digest))
 
 
 if __name__ == "__main__":

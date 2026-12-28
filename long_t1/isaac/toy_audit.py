@@ -1,9 +1,11 @@
 """Training/evaluation telemetry only. Never feed these tensors to the policy."""
 
+import math
+
 import torch
 
 from .contact_audit import ContactAudit
-from .precision_control import BRAKE_CONTROL, parking_entry
+from .precision_control import APPROACH_CONTROL, BRAKE_CONTROL, parking_entry
 from .task import DT
 
 # Within each group fields can overlap: e.g. excessive speed AND yaw rate.
@@ -58,6 +60,9 @@ class ToyAudit:
 
         self.closest, self.entry, self.capture = (zeros(len(_SAMPLE) + len(_ENTRY)) for _ in range(3))
         self.park_counts = zeros(6)
+        # Minimum pre-action estimate, post-action encoded range and estimated
+        # XY at the closest true position. Keep arithmetic off the step path.
+        self.park_offsets = zeros(4)
         self.min_gap = zeros(1)
         self.peaks = zeros(len(_PEAKS))
         self.counts = zeros(len(_COUNTS))
@@ -83,6 +88,7 @@ class ToyAudit:
         if self.knee is not None:
             self.knee.reset(ids)
         self.min_gap[ids] = torch.inf
+        self.park_offsets[ids] = torch.inf
         self.closest[ids, _SAMPLE.index("distance_m")] = torch.inf
 
     @torch.no_grad()
@@ -120,8 +126,18 @@ class ToyAudit:
             ),
             dim=1,
         )
+        closer = s.distance < self.closest[:, _SAMPLE.index("distance_m")]
+        if park:
+            minimum = self.park_offsets[:, 0]
+            torch.minimum(minimum, sample[:, _SAMPLE.index("actor_pre_distance_m")], out=minimum)
+            # transition() has already populated _obs, including the terminal
+            # sample. Do not call observation() or advance odometry a second time.
+            if getattr(s, "_obs", None) is not None:
+                encoded, xy = self.park_offsets[:, 1], self.park_offsets[:, 2:]
+                torch.where(closer, s._obs["goal"][:, 2], encoded, out=encoded)
+                torch.where(closer[:, None], s.odom.pose[:, :2], xy, out=xy)
         for dest, take in (
-            (self.closest, s.distance < self.closest[:, _SAMPLE.index("distance_m")]),
+            (self.closest, closer),
             (self.entry, s.signals.reached & (self.entry[:, 0] == 0)),
             (self.capture, pose & (self.capture[:, 0] == 0)),
         ):
@@ -190,6 +206,8 @@ class ToyAudit:
     def records(self, s, ids):
         """One packed transfer. Time remaining excludes the entry tick itself."""
         park = getattr(s, "precision_stage", None) == "park"
+        # Waypoint bias stays fixed from reset until this episode is recorded.
+        bias = getattr(getattr(s, "dr", None), "goal_bias", None) if park else None
         packed = torch.cat(
             (
                 s.goals,
@@ -204,6 +222,8 @@ class ToyAudit:
                 self.breaks,
                 self.failure,
                 self.park_counts,
+                *((self.park_offsets,) if park else ()),
+                *((bias[:, :2],) if bias is not None else ()),
             ),
             1,
         )
@@ -250,8 +270,21 @@ class ToyAudit:
             row["failure_causes"] = [name for name in FAILURES if next(it)]
             if park:
                 far, off, both, fast, turn, combined = (int(next(it)) for _ in range(6))
+                minimum, encoded, ox, oy = (next(it) for _ in range(4))
+                bx, by = (next(it), next(it)) if bias is not None else (0.0, 0.0)
+                row["park_est_min_m"] = minimum
+                if math.isfinite(encoded):
+                    row["park_est_at_closest_m"] = math.expm1(encoded)
+                    length = math.hypot(x, y)
+                    if length > 0.0:
+                        dx, dy = ox - row["closest"]["base_x_m"], oy - row["closest"]["base_y_m"]
+                        # Positive odometry error means farther along than truth.
+                        # Positive bias puts the commanded goal farther ahead.
+                        row["park_odom_along_at_closest_m"] = (x * dx + y * dy) / length
+                        row["park_goal_bias_along_m"] = (x * bx + y * by) / length
                 pose, unlocked = row["pose_ticks"], row["moving_in_pose_ticks"]
-                row["park_entry_scale"] = 1.0 if getattr(s, "park_control", None) == BRAKE_CONTROL else 0.70
+                control = getattr(s, "park_control", None)
+                row["park_entry_scale"] = 1.0 if control in (BRAKE_CONTROL, APPROACH_CONTROL) else 0.70
                 row["park_pose_counts"] = {
                     "locked_ticks": pose - unlocked,
                     "lock_distance_ticks": far - both,

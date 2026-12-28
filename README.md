@@ -13,6 +13,25 @@
 | 5 | **`predict`** | 冻结的 Memory | 同时预热实际碰撞概率场和 K Lead，各自验收 |
 | 6 | `field` | 六组单动作头 | 比较哪些输入能够减少碰撞、提高后脚精度 |
 
+<a id="park-approach-run"></a>
+
+## 当前建议 · 单卡验证最后一步
+
+[T1-20261228-APPROACH 记录](docs/ExperimentLog.md#park-approach)。保留原单卡对照和已暂停的四卡存档。选一张空闲卡，在新的输出目录从头启动一次 Park，暂不自动进入 Place。下例假定物理卡 1 空闲。
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python -u -m long_t1.isaac.precision_train \
+  --root runs/approach5/common --stage park --park-approach --park-fmn \
+  --device cuda:0 --num-envs 608 --epochs 3 --minibatches 4 \
+  --lr 2e-5 --iterations 50000
+```
+
+- 看到 `park_reward=park-v5`、`park_control=brake-v5`、`park_phase=walk`、`odo_gain=0` 才是本次起点。省略 `--park-approach` 仍走 v4。不要用旧目录或 `--source`。本次不混入近距练习。
+- `--park-approach` 将剩余步频与目标平移速度分开。只要估计位置或航向仍需修正，时钟请求至少 0.60。目标平移速度继续随距离降低。估计进入 14 cm 且航向误差 ≤0.10 rad 时，时钟请求归零，保留原有 0.12 s 变化限制。奖励允许受扰回退后重新获得受控接近的进度奖励。
+- `--park-fmn` 沿用现有的两窗留出验收，通过才在 Brake 序列边界重置并接管。按实际增益分开统计。未接管时继续解析控制。实验同时测试末段控制、接近奖励和有条件的 FMN 接管，不用单次结果估算三者各自的贡献。
+- 看板使用同版本 `scripts/monitor_long.py` 与 `scripts/monitor_long.html`。先看常规局的真值与估计进 25 cm、估计进 14 cm、真实到达、锁停和连续站稳。最近点的距离偏差为同拍估计减真值，纵向里程偏差为正表示向目标方向多估。指令偏置单列。旧日志没有的指标保持空白。
+- 按下方原有门槛验收。首次通过 Brake 后，继续检查 Full。用 `python -m scripts.park_probe --checkpoint runs/approach5/common/park/latest.pt --episodes 64 --seed 3029 --device cuda:0` 在空闲卡上独立检查普通短停，关注均值动作。该评估固定到 Brake，不能替代 Full 验收。
+
 ## 多卡一起训练一份模型
 
 `precision_train --gpus` 在一台机器上调用 torchrun。每张卡一个 Manager 环境进程，每轮共同更新一个 Actor、Critic 和 FMN 里程计。多卡数与实验数无关。原有 `scripts.train_head` 仍然用于已通过 Predict 之后的独立 Field 对照。
@@ -62,7 +81,7 @@ python -u -m torch.distributed.run --nnodes=2 --nproc-per-node=2 \
 
 直行看结束位置。沿目标方向净前进 ≥0.65 m、绝对侧偏 ≤0.15 m、绝对航向误差 ≤0.20 rad 且未失败才合格。正常走完 5 s 会记为 `timeout`，无需走到 1.80 m 或停住。提前停车成功仍需满足位置、航向和前进门槛。逐局看 `episodes.jsonl` 的 `park_forward_ok`。看板显示当前统计段的平均净前进、绝对侧偏，以及最近完成窗口的稳定前进率。稳定前进率为零时，负的净前进值表示机器人平均向后退。
 
-启动后在 `metrics.jsonl` 核对 `park_control=brake-v4`、`park_reward=park-v4`、`park_phase=walk`。晋级轮的 `park_next_phase` 表示下轮开始采用的课程，旧环境完成本局再换场。跨阶段旧回合保留在原始日志，按 `park_excluded_episodes` 排除出新阶段统计。停车阶段还显示到达且航向达标率、每局最长连续停稳时间的均值、真值位姿达标帧中未锁停的比例。详见[实验记录](docs/ExperimentLog.md#park-brake4)和[奖励说明](docs/FMNAudit.md#park-首阶段)。
+未加 `--park-approach` 时，在 `metrics.jsonl` 核对 `park_control=brake-v4`、`park_reward=park-v4`、`park_phase=walk`。晋级轮的 `park_next_phase` 表示下轮开始采用的课程，旧环境完成本局再换场。跨阶段旧回合保留在原始日志，按 `park_excluded_episodes` 排除出新阶段统计。停车阶段还显示到达且航向达标率、每局最长连续停稳时间的均值、真值位姿达标帧中未锁停的比例。详见[实验记录](docs/ExperimentLog.md#park-brake4)和[奖励说明](docs/FMNAudit.md#park-首阶段)。
 
 ### 先用同一份 Park 存档分清控制器和里程计的影响
 
@@ -76,7 +95,7 @@ CUDA_VISIBLE_DEVICES=0 python -m scripts.park_ab --checkpoint "$PARK_PT" \
 
 四组为 v3 / v4 分别使用解析里程计或 FMN。每组单独启动 Isaac Lab，使用相同初始条件的 64 个环境，各取首局。用正式短距目标和 14 s 截止时间，关闭额外近距练习。先比较已锁停帧的分子与分母、最长连续停稳时间、配对新增和丢失的站稳局数，再看失败率。若各组位姿达标局都很少，不能仅凭锁停比例选方案。此试验使用冻结策略，无法验证新奖励能学到什么。再以 `--dr-mode checkpoint` 检查带扰动的表现。不同组提前终止会改变后续随机序列，扰动只保证初值配对。
 
-**从零训练对照**。下例使用一组四卡。两种配置各用独立目录。默认先运行第一条。只有同权重评估支持提前用 FMN 时，才安排第二条。请选择空闲物理卡，同一组卡不要同时执行两条。
+**历史 v4 训练对照**。当前先跑上方的单卡末段实验。下例仅供复现实验，使用一组四卡。两种配置各用独立目录。只有同权重评估支持提前用 FMN 时，才安排第二条。请选择空闲物理卡，同一组卡不要同时执行两条。
 
 ```bash
 python -u -m long_t1.isaac.precision_train --gpus 2,3,4,5 \

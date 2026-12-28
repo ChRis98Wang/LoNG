@@ -17,6 +17,11 @@ def placement_zone(goal):
 
 
 BRAKE_CONTROL = "brake-v4"
+APPROACH_CONTROL = "brake-v5"
+PARK_CONTROLS = {"park-v3": None, "park-v4": BRAKE_CONTROL, "park-v5": APPROACH_CONTROL}
+# PhaseClock blends stance with four-foot support. Below 0.5 no leg
+# can cross its binary swing threshold, even at peak swing.
+MIN_STEP_ACTIVITY = 0.60
 
 
 def _errors(goal):
@@ -25,7 +30,7 @@ def _errors(goal):
 
 
 def _entry(distance, yaw_error, pos_tol_m, yaw_tol_rad, control):
-    if control == BRAKE_CONTROL:
+    if control in (BRAKE_CONTROL, APPROACH_CONTROL):
         return distance <= pos_tol_m, yaw_error <= yaw_tol_rad
     if control is not None:
         raise ValueError(f"Unknown parking controller: {control}")
@@ -56,8 +61,13 @@ def parking_control(goal, parked, pos_tol_m, yaw_tol_rad, control=None):
         position, heading = _entry(distance, yaw_error, pos_tol_m, yaw_tol_rad, control)
         translation = brake_activity(distance, pos_tol_m)
         turn = ((yaw_error - yaw_tol_rad) / yaw_tol_rad).clamp(0.0, 1.0)
-        # This is a ceiling for in-place turning, never a minimum step rate.
-        return position & heading, torch.maximum(translation, 0.35 * turn)
+        stop = position & heading
+        activity = torch.maximum(translation, 0.35 * turn)
+        if control == APPROACH_CONTROL:
+            # Keep a stepping pattern until capture, including yaw-only correction.
+            # This is a cadence request, not a lower bound on translational speed.
+            activity = activity.clamp_min(MIN_STEP_ACTIVITY).masked_fill(stop, 0.0)
+        return stop, activity
 
     # Checkpoints predating v4 keep their original latch, hysteresis and floor.
     limit = torch.where(parked, 0.95, 0.70)

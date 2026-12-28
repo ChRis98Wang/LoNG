@@ -1,6 +1,6 @@
 """Park-only navigation shaping. Lane-frame truth stays on the reward side."""
 
-from .precision_control import BRAKE_CONTROL, brake_activity
+from .precision_control import APPROACH_CONTROL, BRAKE_CONTROL, brake_activity
 from .task import DT
 
 CRUISE_MPS = 0.25
@@ -18,11 +18,11 @@ def park_rate(state, gamma_nav: float, *, walking=None, control=None):
     delta = goal - s.pos[:, :2]
     # The controller sees estimates. Only this reward uses true lane errors.
     # Walk keeps the previous objective, including on late-reset lanes.
-    if control not in (None, BRAKE_CONTROL):
+    if control not in (None, BRAKE_CONTROL, APPROACH_CONTROL):
         raise ValueError(f"Unknown parking controller: {control}")
-    v4 = control == BRAKE_CONTROL
-    inner = s.task["pos_tol_m"] * (1.0 if v4 else 0.70)
-    if v4 and walking is not None:
+    aligned_brake = control in (BRAKE_CONTROL, APPROACH_CONTROL)
+    inner = s.task["pos_tol_m"] * (1.0 if aligned_brake else 0.70)
+    if aligned_brake and walking is not None:
         inner = d.new_full(d.shape, inner).masked_fill(walking, 0.70 * inner)
     remaining = (d - inner).clamp(0.0, 4.0)
     approach = brake_activity(d, inner)
@@ -43,19 +43,23 @@ def park_rate(state, gamma_nav: float, *, walking=None, control=None):
     # a fast backward jump buy another slow, well-tracked approach.
     previous = (s.previous_distance - inner).clamp(0.0, 4.0)
     progress = (previous - remaining) / DT
-    # Pay only the part which beats this episode's best approach. Retreat
-    # still costs the full amount, even when it starts behind that frontier.
-    best = getattr(s, "park_best", s.previous_distance).minimum(s.previous_distance)
-    fresh = ((best - inner).clamp(0.0, 4.0) - remaining) / DT
-    forward = fresh.clamp(0.0, CRUISE_MPS).masked_fill(s.failed, 0.0)
+    # With v5, pay controlled recovery after drift or a push. A forward
+    # metre earns at most the cost of retreating that metre. The bound is
+    # for undiscounted progress only. The centre of the circle pays nothing.
+    if control == APPROACH_CONTROL:
+        advance = progress
+    else:
+        best = getattr(s, "park_best", s.previous_distance).minimum(s.previous_distance)
+        advance = ((best - inner).clamp(0.0, 4.0) - remaining) / DT
+    forward = advance.clamp(0.0, CRUISE_MPS).masked_fill(s.failed, 0.0)
     rate = 6.0 * progress.clamp_max(0.0) + (2.0 + 4.0 * quality) * forward
     rate -= 0.25 * approach * (1.0 - forward / 0.12).clamp_min(0.0)
     rate -= 0.35 * yaw_error.clamp_max(1.0)
     # Penalize only excess speed while braking. At rest the yaw-rate and
     # residual-speed costs encourage margin inside the strict hold limits.
-    excess = ((s.speed - desired).clamp_min(0.0) / (0.10 if v4 else 0.15)).square()
+    excess = ((s.speed - desired).clamp_min(0.0) / (0.10 if aligned_brake else 0.15)).square()
     turning = (s.angular[:, 2] / 0.30).square()
-    if v4:
+    if aligned_brake:
         # In the arrival band both sliding and turning can break a streak.
         # Prefer a margin inside the limits, but allow turning to correct yaw.
         aligned = s.heading.abs() <= s.task["yaw_tol_rad"]
@@ -68,7 +72,7 @@ def park_rate(state, gamma_nav: float, *, walking=None, control=None):
     # ticks. Discounted partial credit cancels on a break, even at tick 99.
     incomplete = s.failed | ((s.episode_length_buf >= s.limit) & ~s.settled)
     credited = s.hold.masked_fill(incomplete, 0)
-    if v4:
+    if aligned_brake:
         # Concave potential raises the first-tick signal without increasing
         # the final credit or rewarding repeated short stops.
         # Its slope stays positive even after discounting at tick 99.

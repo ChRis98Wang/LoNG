@@ -153,8 +153,14 @@ PARK_DETAIL = {
 PARK_DETAIL.update({k: "park_drill_episodes" for k in (
     "park_drill_reached", "park_drill_pose_episodes", "park_drill_pose_ticks",
 )})
+PARK_DISTANCE = {
+    "park_true_25_rate", "park_est_25_rate", "park_est_14_rate",
+    "park_closest_error_m", "park_closest_mae_m", "park_odom_along_m",
+    "park_goal_bias_along_mean_m",
+}
 SUM = {
     "park_fmn_switch",
+    "park_distance_episodes",
     *PARK_DETAIL,
     "park_drill_episodes", "park_drill_settled",
     "park_pose_ticks",
@@ -169,6 +175,7 @@ SUM = {
 }
 WEIGHTED = {
     "park_moving_pose_fraction": "park_pose_ticks",
+    **dict.fromkeys(PARK_DISTANCE, "park_distance_episodes"),
     # One observed result per selected leg command, independent of PPO reuse.
     "leg_event_brier": "leg_supervised",
     "leg_predicted": "leg_supervised",
@@ -295,10 +302,11 @@ def precision_fields(raw, params):
     defaults = params if stage == params.get("precision_stage") else {}
     fields = {"precision_stage": stage}
     reward = raw.get("park_reward", defaults.get("park_reward"))
-    if stage == "park" and reward in ("park-v3", "park-v4"):
+    if stage == "park" and reward in ("park-v3", "park-v4", "park-v5"):
         fields["park_reward"] = reward
-    if stage == "park" and raw.get("park_control", defaults.get("park_control")) == "brake-v4":
-        fields["park_control"] = "brake-v4"
+    control = raw.get("park_control", defaults.get("park_control"))
+    if stage == "park" and control in ("brake-v4", "brake-v5"):
+        fields["park_control"] = control
     # Walk and brake share the old short-goal flag. Never infer the current
     # phase or borrow its previous window from a checkpoint's settings.
     if stage == "park" and raw.get("park_phase") in ("walk", "brake", "full"):
@@ -683,6 +691,16 @@ class Log:
                 stage = course.pop("stage", None)
                 self.precision_stage = course.pop("precision_stage", None)
                 self.park_phase = course.pop("park_phase", None)
+                if "park_distance_episodes" in row:
+                    # Keep the same set of contributing episodes in every
+                    # distance column, even if a log line was only partly populated.
+                    paired = row["park_distance_episodes"]
+                    if (self.park_phase not in ("brake", "full")
+                            or not paired.is_integer() or not 0 < paired <= row.get("episodes", 0)
+                            or not PARK_DISTANCE.issubset(row)
+                            or any(not 0 <= row[k] <= 1 for k in PARK_DISTANCE if k.endswith("_rate"))
+                            or row["park_closest_mae_m"] < 0):
+                        row.pop("park_distance_episodes")
                 self.actor = {
                     key: course.pop(key)
                     for key in ("actor_control", "actor_variant", "warmup_schema", "park_reward", "park_control")
@@ -828,6 +846,8 @@ class Log:
                 summary.update(park_counts(self.columns, start, end))
         if start < current:
             for key in PARK_DETAIL:
+                summary.pop(key, None)
+            for key in PARK_DISTANCE | {"park_distance_episodes"}:
                 summary.pop(key, None)
         summary.update(self.actor)
         summary.update(self.warmup)

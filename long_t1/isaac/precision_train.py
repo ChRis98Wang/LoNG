@@ -50,6 +50,11 @@ def parse(argv=None):
         help="Draw 25%% extra-close practice goals during Brake. Excluded from gates.",
     )
     p.add_argument(
+        "--park-approach",
+        action="store_true",
+        help="Park v5. Keep the stepping rhythm through deceleration and reward controlled recovery.",
+    )
+    p.add_argument(
         "--park-fmn",
         action="store_true",
         help="Allow a one-time FMN takeover at a Brake sequence boundary after held-out checks.",
@@ -81,6 +86,8 @@ def parse(argv=None):
         p.error("--variant selects field inputs only")
     if a.brake_drill and a.stage != "park":
         p.error("--brake-drill applies only when starting at Park")
+    if a.park_approach and a.stage != "park":
+        p.error("--park-approach applies only when starting at Park")
     if a.park_fmn and a.stage != "park":
         p.error("--park-fmn applies only when starting at Park")
     if a.stage == "park" and a.source:
@@ -116,7 +123,7 @@ def settings(a):
     from ..foot_head import CONTROL, condition_width
     from ..odom_runtime import FMN_SCHEMA
     from .course_progress import fresh_course
-    from .precision_control import BRAKE_CONTROL
+    from .precision_control import BRAKE_CONTROL, PARK_CONTROLS
     from .toy_train import (
         build_long_cfg_from_toy_yaml,
         configure_control,
@@ -160,7 +167,8 @@ def settings(a):
     if a.stage == "park":
         from .park_course import practice_settings
 
-        cfg["park_reward"] = "park-v4"
+        cfg["park_reward"] = "park-v5" if a.park_approach else "park-v4"
+        cfg["park_control"] = PARK_CONTROLS[cfg["park_reward"]]
         if a.park_fmn:
             from .park_fmn import thresholds
 
@@ -252,6 +260,7 @@ def transfer(cfg, model, parent):
     import torch
 
     from ..foot_head import CONTROL, CORE, LEAD, condition_width
+    from .precision_control import PARK_CONTROLS
 
     stage = cfg.get("warmup_stage", cfg["precision_stage"])
     if stage == "park":
@@ -276,13 +285,12 @@ def transfer(cfg, model, parent):
     if (
         (
             previous == "park"
-            and old.get("park_reward") not in ("park-v2", "park-v3", "park-v4")
+            and (
+                old.get("park_reward") not in ("park-v2", *PARK_CONTROLS)
+                or old.get("park_control") != PARK_CONTROLS.get(old.get("park_reward"))
+            )
         )
-        or (old.get("park_control") not in (None, cfg["park_control"]))
-        or (
-            previous == "park"
-            and (old.get("park_reward") == "park-v4") != bool(old.get("park_control"))
-        )
+        or old.get("park_control") not in PARK_CONTROLS.values()
         or old.get("precision_schema") != SCHEMA
         or old.get("precision_stage") != base
         or old.get("warmup_stage") != (previous if previous in WARMUPS else None)
@@ -367,7 +375,9 @@ def transfer(cfg, model, parent):
         target["placement.lead.bias"].fill_(math.log(0.001 / 0.999))
     model.load_state_dict({**target, **source}, strict=True)
     # Retain the controller used for acceptance, including legacy Park runs.
-    if not old.get("park_control"):
+    if old.get("park_control"):
+        cfg["park_control"] = old["park_control"]
+    else:
         cfg.pop("park_control", None)
     if previous == "park":
         cfg["gru_odom"]["gain"] = old["gru_odom"]["gain"]
@@ -474,6 +484,7 @@ def main(argv=None):
             dry_run=False,
             brake_drill=a.brake_drill and stage == "park",
             park_fmn=a.park_fmn and stage == "park",
+            park_approach=a.park_approach and stage == "park",
             variant=a.variant if stage == "field" else None,
             stage=stage,
             source=a.source if stage == a.stage else None,

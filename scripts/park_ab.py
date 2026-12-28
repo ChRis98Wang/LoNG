@@ -8,6 +8,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from .park_identity import identity_lines, snapshot_sha256
+else:
+    from park_identity import identity_lines, snapshot_sha256
+
 ARMS = (
     ("v3", 0, "原控制+解析"),
     ("v4", 0, "新控制+解析"),
@@ -64,7 +69,7 @@ def _fraction(count, total):
     return f"{count}/{total} ({count / total:.1%})" if total else "—"
 
 
-def report(arms, episodes):
+def report(arms, episodes, *, checkpoint_sha256=None):
     rows = _paired(arms, episodes)
     base = arms[0]
     lines = [
@@ -108,6 +113,7 @@ def report(arms, episodes):
             f"{ARMS[before][2]} → {ARMS[after][2]}　同 lane 新增站稳 {delta.count(1)} 局，"
             f"失去站稳 {delta.count(-1)} 局，净变化 {100 * sum(delta) / episodes:+.1f} 个百分点"
         )
+    lines.extend(identity_lines(arms, [arm[2] for arm in ARMS], rows, checkpoint_sha256))
     return "\n".join(lines)
 
 
@@ -128,6 +134,7 @@ def main(argv=None):
         # The trainer can replace latest.pt between launches. Pin its bytes once.
         snapshot = Path(tmp) / "snapshot.pt"
         shutil.copyfile(args.checkpoint, snapshot)
+        digest = snapshot_sha256(snapshot)
         for version, gain, label in ARMS:
             print(f"评估 {label}", file=sys.stderr, flush=True)
             output = Path(tmp) / f"{version}-{gain}.json"
@@ -159,7 +166,7 @@ def main(argv=None):
                 stdout=sys.stderr,
             )
             results.append(json.loads(output.read_text(encoding="utf-8")))
-    print(report(results, args.episodes))
+    print(report(results, args.episodes, checkpoint_sha256=digest))
 
 
 if __name__ == "__main__":

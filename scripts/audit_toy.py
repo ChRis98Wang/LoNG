@@ -296,8 +296,25 @@ def _approach_report(data):
         final = fmean(r["distance_m"] for r in data)
         print(f"结束距离均值 {final:.3f} m  结束比最近远 {final - fmean(distances):+.3f} m")
 
+    if offsets := offset_summary(data):
+        print(offsets)
     if summary := miss_summary(data):
         print(summary)
+
+
+def offset_summary(data):
+    """Do not subtract independent minima or treat waypoint noise as odometry."""
+    fields = ("min_distance_m", "park_est_at_closest_m",
+              "park_odom_along_at_closest_m", "park_goal_bias_along_m")
+    pairs = [tuple(row[k] for k in fields) for row in data
+             if all(isinstance(row.get(k), (float, int)) and math.isfinite(row[k]) for k in fields)]
+    if not pairs:
+        return None
+    errors = [estimate - distance for distance, estimate, _, _ in pairs]
+    return (f"真值最近点同拍 {len(pairs)}/{len(data)} 局  估计减真值 {fmean(errors):+.4f} m"
+            f"  绝对误差 {fmean(map(abs, errors)):.4f} m"
+            f"  纵向里程偏差 {fmean(p[2] for p in pairs):+.4f} m（正值为多估）"
+            f"  纵向指令偏置 {fmean(p[3] for p in pairs):+.4f} m（正值为目标更远）")
 
 
 def miss_summary(data):
@@ -608,7 +625,7 @@ def main():
     window_args = p.add_mutually_exclusive_group()
     window_args.add_argument("--samples", type=int)
     window_args.add_argument("--park-window", type=int, metavar="N",
-                             help="Read N completed Park-v3 or Park-v4 iterations, printing only parking diagnostics")
+                             help="Read N completed Park-v3, Park-v4 or Park-v5 iterations, printing only parking diagnostics")
     window_args.add_argument("--stage", choices=("walk", "brake", "full", "toys"))
     p.add_argument("--recent-episodes", type=int, help="Last N episodes of --stage (default 1024)")
     p.add_argument("--end", type=int, help="last training iteration, inclusive")
@@ -639,11 +656,11 @@ def main():
                 p.error("--park-window expects a training directory and a positive count")
             metrics, rows = window(path, None, args.end, iterations=args.park_window, include_drills=True)
             reward = metrics[0].get("park_reward")
-            if reward not in ("park-v3", "park-v4") or not all(
+            if reward not in ("park-v3", "park-v4", "park-v5") or not all(
                 m.get("park_reward") == reward and m.get("park_phase") for m in metrics
             ):
-                p.error("Expected Park-v3 or Park-v4 logs with park_phase, select a window within one run")
-            if reward == "park-v4":
+                p.error("Expected Park-v3, Park-v4 or Park-v5 logs with park_phase, select a window within one run")
+            if reward in ("park-v4", "park-v5"):
                 for row in rows:
                     row.setdefault("park_entry_scale", 1.0)
             print(f"轮次 {metrics[-1]['iteration']}–{metrics[0]['iteration']}  "

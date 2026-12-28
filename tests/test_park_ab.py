@@ -1,5 +1,6 @@
 """Brake A/B must compare exactly one paired first episode per lane."""
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -107,10 +108,33 @@ def test_snapshot_survives_trainer_replace(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert calls == [("v3", 0), ("v4", 0), ("v3", 1), ("v4", 1)]
     assert "110/120 (91.7%)" in output and "新增站稳 1 局" in output
+    assert "快照 SHA256\t" + hashlib.sha256(b"pinned").hexdigest() in output
+    assert output.count("初始状态 SHA256 · clean\tsame") == 1
+    assert "新控制+解析 · 到达 lane（从 0 计）\t[0, 1]" in output
     assert (
         list(tmp_path.iterdir()) == [latest]
         and latest.read_bytes() == b"next iteration"
     )
+
+
+def test_report_identifies_targets_even_with_no_arrivals():
+    arms = [_arm(v, g) for v, g, _ in park_ab.ARMS]
+    for arm in arms:
+        for row in arm["episodes"]:
+            row["reached"] = False
+    original = park_ab.report(arms, 2)
+    assert original.count("到达 lane（从 0 计）\t[]") == 4
+    assert "快照 SHA256\t未记录" in original
+    for arm in arms:
+        arm["episodes"].reverse()
+    assert park_ab.report(arms, 2) == original
+    for arm in arms:
+        arm["episodes"][0]["goal_x_m"] = 1.50
+    changed = park_ab.report(arms, 2)
+    diffs = [
+        a for a, b in zip(original.splitlines(), changed.splitlines(), strict=True) if a != b
+    ]
+    assert len(diffs) == 1 and diffs[0].startswith("目标 SHA256\t")
 
 
 @pytest.mark.parametrize(
