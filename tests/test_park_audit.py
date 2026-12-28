@@ -134,3 +134,12 @@ def test_drill_is_not_a_regular_brake_or_a_stale_lane(tmp_path):
     episodes.write_text("".join(json.dumps(r) + "\n" for r in (stale, stale, ordinary)))
     with pytest.raises(ValueError, match="Park phase"):
         audit.window(tmp_path, 256)
+
+
+def test_separate_analytic_and_fmn_at_the_switch(capsys):
+    unlocked = row(.19, 0, .2, 0)
+    locked = row(.09, 0, .05, 0, moving=False)
+    audit.park_report([dict(unlocked, odo_episode_gain=0.), dict(locked, odo_episode_gain=1.)])
+    output = capsys.readouterr().out
+    assert "已锁停 0/10" in output and "已锁停 10/10" in output
+    assert "已锁停 10/20" not in output

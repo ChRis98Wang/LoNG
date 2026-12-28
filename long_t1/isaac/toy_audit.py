@@ -3,6 +3,7 @@
 import torch
 
 from .contact_audit import ContactAudit
+from .precision_control import BRAKE_CONTROL, parking_entry
 from .task import DT
 
 # Within each group fields can overlap: e.g. excessive speed AND yaw rate.
@@ -38,6 +39,7 @@ _COUNTS = (
     "hold_breaks",
 )
 _PEAKS = ("net_peak_n", "floor_peak_n", "residual_peak_n", "audit_peak_x_m", "longest_hold_ticks")
+_ENTRY = ("actor_pre_distance_ok", "actor_pre_yaw_ok")
 
 
 class ToyAudit:
@@ -54,7 +56,8 @@ class ToyAudit:
         def zeros(*shape):
             return torch.zeros(n, *shape, device=device)
 
-        self.closest, self.entry, self.capture = (zeros(len(_SAMPLE)) for _ in range(3))
+        self.closest, self.entry, self.capture = (zeros(len(_SAMPLE) + len(_ENTRY)) for _ in range(3))
+        self.park_counts = zeros(6)
         self.min_gap = zeros(1)
         self.peaks = zeros(len(_PEAKS))
         self.counts = zeros(len(_COUNTS))
@@ -72,6 +75,7 @@ class ToyAudit:
             self.blocks,
             self.breaks,
             self.failure,
+            self.park_counts,
         ):
             value[ids] = 0
         if self.contacts is not None:
@@ -91,6 +95,11 @@ class ToyAudit:
         if self.knee is not None:
             self.knee.observe(s, load)
         yaw_rate = s.angular[:, 2].abs()
+        park = getattr(s, "precision_stage", None) == "park"
+        if park:
+            distance_ok, yaw_ok = parking_entry(
+                actor_goal, s.task["pos_tol_m"], s.task["yaw_tol_rad"], getattr(s, "park_control", None)
+            )
         sample = torch.stack(
             (
                 ticks,
@@ -105,6 +114,9 @@ class ToyAudit:
                 torch.atan2(actor_goal[:, 4], actor_goal[:, 3]),
                 s.moving,
                 s.signals.eligible,
+                # Padding in non-Park traces is discarded on readout.
+                distance_ok if park else s.near,
+                yaw_ok if park else s.near,
             ),
             dim=1,
         )
@@ -131,10 +143,17 @@ class ToyAudit:
         interrupted = (previous_hold > 0) & ~s.stopped
         self.blocks += blocked & s.signals.reached[:, None]
         self.breaks += blocked & interrupted[:, None]
+        unlocked = pose & s.moving
+        if park:
+            # The denominators are always post-step truth. Store just the
+            # margins and overlaps, then partition them on episode readout.
+            far, off = unlocked & ~distance_ok, unlocked & ~yaw_ok
+            fast, turn = pose & blocked[:, 2], pose & blocked[:, 3]
+            self.park_counts += torch.stack((far, off, far & off, fast, turn, fast & turn), dim=1)
         self.counts += torch.stack(
             (
                 pose,
-                pose & s.moving,
+                unlocked,
                 pose & ~s.signals.eligible,
                 over,
                 interrupted,
@@ -170,6 +189,7 @@ class ToyAudit:
 
     def records(self, s, ids):
         """One packed transfer. Time remaining excludes the entry tick itself."""
+        park = getattr(s, "precision_stage", None) == "park"
         packed = torch.cat(
             (
                 s.goals,
@@ -183,6 +203,7 @@ class ToyAudit:
                 self.blocks,
                 self.breaks,
                 self.failure,
+                self.park_counts,
             ),
             1,
         )
@@ -208,6 +229,10 @@ class ToyAudit:
             }
             for key in ("closest", "first_entry", "first_capture"):
                 snap = {name: next(it) for name in _SAMPLE}
+                for name in _ENTRY:
+                    value = next(it)
+                    if park:
+                        snap[name] = bool(value)
                 if not snap["tick"]:
                     row[key] = None
                     continue
@@ -223,6 +248,21 @@ class ToyAudit:
             row["blocked_ticks_after_entry"] = {name: int(next(it)) for name in BLOCKERS}
             row["hold_break_causes"] = {name: int(next(it)) for name in BLOCKERS}
             row["failure_causes"] = [name for name in FAILURES if next(it)]
+            if park:
+                far, off, both, fast, turn, combined = (int(next(it)) for _ in range(6))
+                pose, unlocked = row["pose_ticks"], row["moving_in_pose_ticks"]
+                row["park_entry_scale"] = 1.0 if getattr(s, "park_control", None) == BRAKE_CONTROL else 0.70
+                row["park_pose_counts"] = {
+                    "locked_ticks": pose - unlocked,
+                    "lock_distance_ticks": far - both,
+                    "lock_yaw_ticks": off - both,
+                    "lock_both_ticks": both,
+                    "lock_anomaly_ticks": unlocked - far - off + both,
+                    "speed_ticks": fast - combined,
+                    "yaw_rate_ticks": turn - combined,
+                    "speed_both_ticks": combined,
+                    "stopped_ticks": pose - fast - turn + combined,
+                }
             if self.contacts is not None:
                 causes = row["failure_causes"]
                 row.update(self.contacts.details(values[width:], bool(causes), "nonfoot_contact" in causes))

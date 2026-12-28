@@ -44,12 +44,12 @@ def episode_records(state, ids):
     # may already have adopted a different gain in the same PPO rollout.
     episode_gain = None
     corrector = None
-    if getattr(state, "mixed", False):
+    course = getattr(state, "park_course", None)
+    if course is not None or getattr(state, "mixed", False):
         corrector = getattr(getattr(state, "odom", None), "corrector", None)
         episode_gain = getattr(corrector, "episode_gain", None)
         if episode_gain is not None:
             fields += (episode_gain[ids],)
-    course = getattr(state, "park_course", None)
     if course is not None:
         fields += (course.lanes[ids], state.pos[ids, 0], state.pos[ids, 1])
     summary = torch.stack(

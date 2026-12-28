@@ -662,6 +662,11 @@
     const hasParkPhase = (s) => s.precision_stage === "park" && parkPhases.has(s.park_phase);
     const shortPark = (s) => hasParkPhase(s) ? s.park_phase !== "full" : s.precision_stage === "park" && s.precision_short_goal === 1;
     const parkLabels = {
+      park_control: "停车控制器",
+      park_fmn_windows: "Park FMN 接管达标窗数",
+      park_fmn_switch: "本统计段 FMN 接管切换次数",
+      odo_gru_yaw_100_rad: "GRU 航向误差 · 2 s · rad",
+      odo_gru_yaw_400_rad: "GRU 航向误差 · 8 s · rad",
       park_stage_windows: "Park 连续达标窗数",
       park_stage_required: "Park 所需连续窗数",
       park_stage_episodes: "Park 本窗已结算局数",
@@ -672,6 +677,10 @@
       park_stage_settle: "Park 最近窗站稳率",
       park_drill_episodes: "近距练习局数（不计验收）",
       park_drill_settled: "近距练习站稳局数",
+      park_drill_reached: "近距练习到达局数",
+      park_drill_pose_episodes: "近距练习位姿达标局数",
+      park_drill_pose_ticks: "近距练习位姿达标帧数",
+      park_drill_locked_ticks: "近距练习位姿达标帧中已锁停帧数",
       park_pose_rate: "到达且航向达标回合比例",
       park_forward_m: "沿目标方向净前进 · m",
       park_abs_lateral_m: "终点绝对侧偏 · m",
@@ -679,6 +688,25 @@
       park_pose_ticks: "位置与航向达标帧数",
       park_moving_pose_fraction: "真值位姿达标帧中未锁停的比例",
     };
+    for (const [key, title] of Object.entries({
+      lock_distance_ticks: "未锁停帧 · 动作前仅距离超限",
+      lock_yaw_ticks: "未锁停帧 · 动作前仅航向超限",
+      lock_both_ticks: "未锁停帧 · 动作前距离和航向均超限",
+      lock_anomaly_ticks: "未锁停帧 · 动作前两项均合格（异常）",
+      speed_ticks: "位姿达标帧 · 仅线速度超限",
+      yaw_rate_ticks: "位姿达标帧 · 仅偏航角速度超限",
+      speed_both_ticks: "位姿达标帧 · 两种速度均超限",
+      stopped_ticks: "位姿达标帧 · 两种速度均合格",
+      hold_breaks: "连续停稳中断次数",
+      break_position: "中断涉及位置超限次数",
+      break_heading: "中断涉及航向超限次数",
+      break_speed: "中断涉及线速度超限次数",
+      break_yaw_rate: "中断涉及偏航角速度超限次数",
+      break_failure: "中断涉及失败终止次数",
+    })) {
+      parkLabels["park_" + key] = "常规 · " + title;
+      parkLabels["park_drill_" + key] = "近距练习 · " + title;
+    }
     const precisionGuide = "Precision · " + [...precisionStages.values()].join(" → ");
     const precisionLabels = {
       precision_short_goal: "停车短距预热（1 为预热）",
@@ -944,7 +972,8 @@
       if (hasWarmup(s)) return warmStages.get(s.warmup_stage) + (stageLabels.has(s.stage) ? " · " + scene(s) : "");
       if (hasPrecision(s)) {
         const name = "Precision · " + fmt("precision_stage", s.precision_stage);
-        if (hasParkPhase(s)) return name + " · " + parkPhases.get(s.park_phase);
+        if (hasParkPhase(s)) return name + " · " + parkPhases.get(s.park_phase) +
+          (["park-v3", "park-v4"].includes(s.park_reward) ? " · " + s.park_reward : "");
         if (shortPark(s)) return name + " · 空场短距预热";
         return stageLabels.has(s.stage) ? name + " · " + scene(s) : name;
       }
@@ -1164,6 +1193,23 @@
       if (Number.isFinite(s.park_settled_episodes)) parts.push("站稳局 / 结算局 " + num(s.park_settled_episodes, 0) + " / " + num(s.episodes, 0));
       return parts.join("　");
     }
+    function parkDiagnostics(s) {
+      if (!hasParkPhase(s) || s.park_phase === "walk" || s.mixed) return [];
+      const lines = [];
+      for (const [prefix, label] of [["park_", "常规"], ["park_drill_", "近距练习"]]) {
+        if (!(s[prefix + "pose_ticks"] > 0) || !Number.isFinite(s[prefix + "lock_anomaly_ticks"])) continue;
+        const counts = (...keys) => keys.map(k => num(s[prefix + k], 0)).join(" / ");
+        lines.push(label + " · 达标帧 " + counts("pose_ticks") + "，已锁停 " + counts("locked_ticks") +
+          "。动作前未锁停（仅距离 / 仅航向 / 两项超限 / 均合格仍未锁停） " +
+          counts("lock_distance_ticks", "lock_yaw_ticks", "lock_both_ticks", "lock_anomaly_ticks"));
+        lines.push(label + " · 动作后速度（仅线速 / 仅偏航角速度 / 两项超限 / 均合格） " +
+          counts("speed_ticks", "yaw_rate_ticks", "speed_both_ticks", "stopped_ticks"));
+        lines.push(label + " · 停稳中断 " + counts("hold_breaks") +
+          " 次（位置 / 航向 / 线速 / 偏航角速度 / 失败，可重叠） " +
+          counts("break_position", "break_heading", "break_speed", "break_yaw_rate", "break_failure"));
+      }
+      return lines;
+    }
     function precisionPanel(s) {
       if (!hasPrecision(s)) return "";
       const f = (k) => fmt(k, s[k], s);
@@ -1171,6 +1217,16 @@
         (Number.isFinite(s.field_gain) ? "<div>Field 排序与附加输入增益 " + f("field_gain") + "</div>" : "");
       if (shortPark(s) && !hasParkPhase(s)) return title;
       const lines = [];
+      if (hasParkPhase(s) && s.park_control === "brake-v4") lines.push("停车控制器 · brake-v4");
+      if (hasParkPhase(s) && Number.isFinite(s.park_fmn_windows)) {
+        let line = "FMN 接管达标 " + num(s.park_fmn_windows, 0) + " / 2 窗";
+        if (Number.isFinite(s.park_fmn_switch)) line += "　本统计段切换 " + num(s.park_fmn_switch, 0) + " 次";
+        if (Number.isFinite(s.odo_gain)) line += "　末轮增益 " + num(s.odo_gain, 2);
+        lines.push(line);
+        if ("odo_gru_yaw_100_rad" in s || "odo_gru_yaw_400_rad" in s)
+          lines.push("GRU 航向误差（本统计段均值，2 s / 8 s） " +
+            f("odo_gru_yaw_100_rad") + " / " + f("odo_gru_yaw_400_rad") + " rad");
+      }
       if (shortPark(s)) {
         if (s.park_phase === "walk") {
           lines.push("最近子阶段窗 · 稳定前进 " + f("park_stage_forward") + "　失败 " + f("park_stage_failure"));
@@ -1185,6 +1241,7 @@
         lines.push("到达且航向达标 " + f("park_pose_rate") + "　每局最长停稳均值 " + f("park_hold_s") +
           " s　真值位姿达标帧中未锁停 " + f("park_moving_pose_fraction"));
       if (parkCounts(s)) lines.push(parkCounts(s));
+      lines.push(...parkDiagnostics(s));
       if (s.precision_stage !== "park") {
         lines[0] += "　选点覆盖 " + f("precision_gate_coverage") + "（已选 " + f("precision_gate_selected") + "）";
         lines.push("已选落点 2 cm 命中 " + f("precision_gate_hit") +
@@ -1268,6 +1325,7 @@
       if ((k.startsWith("warmup_") && k.endsWith("_passed")) || k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
       if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
       if (k === "actor_control") return v === "foot-head-v1" ? v : "—";
+      if (k === "park_control") return v === "brake-v4" ? v : "—";
       if (k === "actor_variant") return actorVariants.has(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
       if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";

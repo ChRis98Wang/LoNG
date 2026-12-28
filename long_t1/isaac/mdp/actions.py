@@ -59,7 +59,8 @@ class T1JointPositionAction(ActionTerm):
             # The same pre-action sensor estimate drives the actor's lock gate,
             # the clock preview and the clock update at the end of this tick.
             state.parked, state.clock_target = parking_control(
-                goal, state.parked, state.task["pos_tol_m"], state.task["yaw_tol_rad"]
+                goal, state.parked, state.task["pos_tol_m"], state.task["yaw_tol_rad"],
+                control=getattr(state, "park_control", None),
             )
             state.moving = ~state.parked
             state.step_zone = placement_zone(goal) & (state.precision_stage != "park")

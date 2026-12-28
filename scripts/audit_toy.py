@@ -38,7 +38,7 @@ def episode_stage(row):
     )
 
 
-def window(folder, samples, end=None, *, iterations=None):
+def window(folder, samples, end=None, *, iterations=None, include_drills=False):
     if iterations is not None:
         if iterations < 1 or samples is not None:
             raise ValueError("select a positive iteration window or a sample count")
@@ -71,13 +71,15 @@ def window(folder, samples, end=None, *, iterations=None):
             if row["iteration"] <= last:
                 episodes.append(row)
     counts = Counter(row["iteration"] for row in episodes)
-    # Park-v3 latches a phase at each lane reset. Older lanes completing
+    # Park latches a phase at each lane reset. Older lanes completing
     # after a transition are logged, but excluded from the new phase rates.
     phases = {m["iteration"]: m["park_phase"] for m in metrics if "park_phase" in m}
+    drill_rows = []
     if phases:
         episodes = [r for r in episodes if r["iteration"] not in phases
                     or r.get("park_phase") == phases[r["iteration"]]]
-        drills = Counter(r["iteration"] for r in episodes if r.get("park_drill"))
+        drill_rows = [r for r in episodes if r.get("park_drill")]
+        drills = Counter(r["iteration"] for r in drill_rows)
         episodes = [r for r in episodes if not r.get("park_drill")]
         active = Counter(r["iteration"] for r in episodes)
         for m in metrics:
@@ -100,7 +102,7 @@ def window(folder, samples, end=None, *, iterations=None):
         for m in mixed:
             if toys[m["iteration"]] != m["episodes"] or m.get("toy_episodes", m["episodes"]) != m["episodes"]:
                 raise ValueError("toy episode counts do not match mixed metrics")
-    return metrics, episodes
+    return metrics, episodes + drill_rows if include_drills else episodes
 
 
 def stage_rows(folder, stage, count=1024, end=None):
@@ -273,17 +275,28 @@ def check_goal(r):
 
 
 def park_report(rows):
-    """Audit Park-v3 using saved observations, without rerunning the policy."""
-    for phase in ("brake", "full"):
-        data = [r for r in rows if r.get("park_phase") == phase]
+    """Audit the gate that was active on each action, without replay."""
+    by_gain = defaultdict(list)
+    for row in rows:
+        by_gain[row.get("odo_episode_gain")].append(row)
+    for gain, group in by_gain.items():
+        if gain is not None or len(by_gain) > 1:
+            print(f"Park · 本局里程计增益 {gain if gain is not None else '未记录'}")
+        _park_report_group(group)
+
+
+def _park_report_group(rows):
+    for phase, drill in (("brake", False), ("brake", True), ("full", False)):
+        data = [r for r in rows if r.get("park_phase") == phase and bool(r.get("park_drill")) == drill]
         if not data:
             continue
         pose = [r for r in data if r["pose_ticks"] > 0]
         frames = sum(r["pose_ticks"] for r in data)
         locked = frames - sum(r["moving_in_pose_ticks"] for r in data)
-        print(f"Park {phase}  {len(data)} 局  到达 {sum(r['reached'] for r in data)}"
+        group = "drill（不计验收）" if drill else phase
+        print(f"Park {group}  {len(data)} 局  到达 {sum(r['reached'] for r in data)}"
               f"  位姿达标 {len(pose)}  站稳 {sum(r['settled'] for r in data)}")
-        if phase == "brake":
+        if phase == "brake" and not drill:
             bins = defaultdict(list)
             for r in data:
                 x = r["goal_x_m"]
@@ -298,6 +311,15 @@ def park_report(rows):
         print(f"位姿达标帧中已锁停 {locked}/{frames}  "
               f"达标局平均累计在区 {0.02 * frames / len(pose):.3f} s  "
               f"达标局平均最长连续停稳 {fmean(r['longest_hold_s'] for r in pose):.3f} s")
+        if all("park_pose_counts" in r for r in pose):
+            c = totals(pose, "park_pose_counts")
+            print(f"全部达标帧 · 动作前未锁停  仅距离 {c['lock_distance_ticks']}"
+                  f"  仅航向 {c['lock_yaw_ticks']}  两项均超 {c['lock_both_ticks']}"
+                  f"  均合格仍未锁停（异常） {c['lock_anomaly_ticks']}")
+            print(f"全部达标帧 · 动作后真值  仅线速度超限 {c['speed_ticks']}"
+                  f"  仅偏航角速度超限 {c['yaw_rate_ticks']}  两项均超 {c['speed_both_ticks']}"
+                  f"  两项均合格 {c['stopped_ticks']}")
+            print(f"连续停稳中断 {sum(r['hold_breaks'] for r in pose)} 次")
         print("连续停稳中断原因（可重叠）", totals(pose, "hold_break_causes"))
         for key, name in (("first_capture", "首次位姿达标"), ("closest", "最近点且位姿达标")):
             samples = []
@@ -316,25 +338,29 @@ def park_report(rows):
                 print(f"{name}  无可用快照")
                 continue
             # The action was selected one tick before the post-step truth.
-            # Only classify unlatched actions against the tighter entry gate.
+            # Prefer exact device comparisons. Legacy snapshots only have floats.
             gates, motion = Counter(), Counter()
             inner = mismatch = late = 0
             for r, s in samples:
-                d, yaw = 0.70 * r["position_tolerance_m"], 0.70 * r["yaw_tolerance_rad"]
+                scale = r.get("park_entry_scale", 0.70)
+                d, yaw = scale * r["position_tolerance_m"], scale * r["yaw_tolerance_rad"]
                 if s["moving"]:
-                    gates[s["actor_pre_distance_m"] > d, abs(s["actor_pre_yaw_rad"]) > yaw] += 1
+                    distance_ok = s.get("actor_pre_distance_ok", s["actor_pre_distance_m"] <= d)
+                    yaw_ok = s.get("actor_pre_yaw_ok", abs(s["actor_pre_yaw_rad"]) <= yaw)
+                    gates[not distance_ok, not yaw_ok] += 1
                 motion[s["speed_m_s"] >= 0.15, abs(s["yaw_rate_rad_s"]) >= 0.30] += 1
                 if s["distance_m"] <= d and abs(s["heading_rad"]) <= yaw:
                     inner += 1
                     mismatch += int(s["moving"])
                 late += s["remaining_s"] + 1e-6 < (r["hold_required_ticks"] - 1) * 0.02
+            ring = "锁停范围" if any(r.get("park_entry_scale") == 1 for r, _ in samples) else "内圈"
             print(f"{name}  快照 {len(samples)}/{len(pose)}  已锁停 {len(samples) - gates.total()}"
-                  f"  剩余时间不足 {late}  动作后真值进入内圈 {inner}，其中本拍未锁停 {mismatch}")
+                  f"  剩余时间不足 {late}  动作后真值进入{ring} {inner}，其中本拍未锁停 {mismatch}")
             print(f"  动作前估计未锁停 {gates.total()}  仅距离 {gates[True, False]}"
-                  f"  仅航向 {gates[False, True]}  两项均超 {gates[True, True]}  两项均在内圈 {gates[False, False]}")
+                  f"  仅航向 {gates[False, True]}  两项均超 {gates[True, True]}  两项均在{ring} {gates[False, False]}")
             print(f"  动作后真值  仅线速度超限 {motion[True, False]}  仅偏航角速度超限 {motion[False, True]}"
                   f"  两项均超 {motion[True, True]}  两项均合格 {motion[False, False]}")
-        print("每组每局至多一帧，两组可重复。动作前后相差一拍，内圈差异不能直接归因于里程计。")
+        print("每组每局至多一帧，两组可重复。动作前后相差一拍，锁停差异不能直接归因于里程计。")
 
 
 def report(rows, metrics=()):
@@ -544,7 +570,7 @@ def main():
     window_args = p.add_mutually_exclusive_group()
     window_args.add_argument("--samples", type=int)
     window_args.add_argument("--park-window", type=int, metavar="N",
-                             help="Read N completed Park-v3 iterations, printing only parking diagnostics")
+                             help="Read N completed Park-v3 or Park-v4 iterations, printing only parking diagnostics")
     window_args.add_argument("--stage", choices=("walk", "brake", "full", "toys"))
     p.add_argument("--recent-episodes", type=int, help="Last N episodes of --stage (default 1024)")
     p.add_argument("--end", type=int, help="last training iteration, inclusive")
@@ -573,9 +599,15 @@ def main():
         if args.park_window is not None:
             if not path.is_dir() or args.park_window < 1:
                 p.error("--park-window expects a training directory and a positive count")
-            metrics, rows = window(path, None, args.end, iterations=args.park_window)
-            if not all(m.get("park_reward") == "park-v3" and m.get("park_phase") for m in metrics):
-                p.error("Expected Park-v3 logs with park_phase, select a window within one run")
+            metrics, rows = window(path, None, args.end, iterations=args.park_window, include_drills=True)
+            reward = metrics[0].get("park_reward")
+            if reward not in ("park-v3", "park-v4") or not all(
+                m.get("park_reward") == reward and m.get("park_phase") for m in metrics
+            ):
+                p.error("Expected Park-v3 or Park-v4 logs with park_phase, select a window within one run")
+            if reward == "park-v4":
+                for row in rows:
+                    row.setdefault("park_entry_scale", 1.0)
             print(f"轮次 {metrics[-1]['iteration']}–{metrics[0]['iteration']}  "
                   f"排除跨阶段旧回合 {sum(m.get('park_excluded_episodes', 0) for m in metrics)}")
             drills = sum(m.get("park_drill_episodes", 0) for m in metrics)

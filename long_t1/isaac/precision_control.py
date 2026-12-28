@@ -16,15 +16,50 @@ def placement_zone(goal):
     return goal[:, 2] > math.log1p(BRAKE_M)
 
 
-def parking_control(goal, parked, pos_tol_m, yaw_tol_rad):
-    """Return the new stop latch and a fractional target for PhaseClock.
+BRAKE_CONTROL = "brake-v4"
 
-    Stop inside the success region, leaving room for estimator noise. A small
-    motion floor permits final yaw corrections even at zero range. PhaseClock
-    applies its normal slew limit to both stopping and restarting.
+
+def _errors(goal):
+    # The action and the clock must use the very same pre-action sensor sample.
+    return goal[:, 2].expm1(), safe_atan2(goal[:, 4], goal[:, 3]).abs()
+
+
+def _entry(distance, yaw_error, pos_tol_m, yaw_tol_rad, control):
+    if control == BRAKE_CONTROL:
+        return distance <= pos_tol_m, yaw_error <= yaw_tol_rad
+    if control is not None:
+        raise ValueError(f"Unknown parking controller: {control}")
+    # Use the same scalar precision as the legacy torch.where threshold.
+    limit = distance.new_full((), 0.70)
+    return distance <= limit * pos_tol_m, yaw_error <= limit * yaw_tol_rad
+
+
+def parking_entry(goal, pos_tol_m, yaw_tol_rad, control=None):
+    """Entry conditions only, independent of the previous latch state."""
+    return _entry(*_errors(goal), pos_tol_m, yaw_tol_rad, control)
+
+
+def brake_activity(distance, tolerance):
+    """Fraction of cruise speed for the last 40 cm. Zero inside the goal."""
+    return ((distance - tolerance) / (BRAKE_M - tolerance)).clamp(0.0, 1.0).sqrt()
+
+
+def parking_control(goal, parked, pos_tol_m, yaw_tol_rad, control=None):
+    """Select the next clock target from actor-visible goal features only.
+
+    With v4, the phase slew limiter smooths entry and exit. Keep correcting
+    heading in the position circle when necessary. Do not latch the robot
+    outside the region, where it cannot complete a two-second hold.
     """
-    distance = goal[:, 2].expm1()
-    yaw_error = safe_atan2(goal[:, 4], goal[:, 3]).abs()
+    distance, yaw_error = _errors(goal)
+    if control is not None:
+        position, heading = _entry(distance, yaw_error, pos_tol_m, yaw_tol_rad, control)
+        translation = brake_activity(distance, pos_tol_m)
+        turn = ((yaw_error - yaw_tol_rad) / yaw_tol_rad).clamp(0.0, 1.0)
+        # This is a ceiling for in-place turning, never a minimum step rate.
+        return position & heading, torch.maximum(translation, 0.35 * turn)
+
+    # Checkpoints predating v4 keep their original latch, hysteresis and floor.
     limit = torch.where(parked, 0.95, 0.70)
     stop = (distance <= limit * pos_tol_m) & (yaw_error <= limit * yaw_tol_rad)
     inner = 0.70 * pos_tol_m

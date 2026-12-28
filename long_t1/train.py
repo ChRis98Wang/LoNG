@@ -264,6 +264,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             env.curriculum = Curriculum(**saved)
     readiness = None
     park_course = None
+    park_fmn = None
     if cfg.get("precision_stage"):
         from .isaac.precision_course import Readiness
 
@@ -290,6 +291,10 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
                 task.park_course = park_course = ParkCourse(
                     task.levels, brake_drill=cfg.get("park_practice", {}).get("brake_drill", False)
                 )
+                if cfg.get("park_fmn"):
+                    from .isaac.park_fmn import ParkFMN
+
+                    park_fmn = ParkFMN(cfg["park_fmn"])
         if cfg["gru_odom"].get("joint"):
             if schema == FMN_SCHEMA:
                 from .fmn_supervision import FmnSupervisor
@@ -350,6 +355,13 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.perf_counter()
+        if park_fmn is not None:
+            reset_obs = park_fmn.activate(park_course, supervisor, cfg, env)
+            if reset_obs is not None:
+                obs = on_device(reset_obs, device)
+                state = model.initial_state(n)
+            switched = reset_obs is not None
+            del reset_obs
         if mixed:
             env.curriculum.mix_iteration = it
         if readiness is not None and readiness.stage == "field" and cfg.get("field_ramp"):
@@ -382,6 +394,11 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             metrics["odo_schema"] = schema
             if cfg.get("park_reward"):
                 metrics["park_reward"] = cfg["park_reward"]
+            if cfg.get("park_control"):
+                metrics["park_control"] = cfg["park_control"]
+            if park_fmn is not None:
+                park_fmn.observe(park_course.phase, metrics)
+                metrics.update(park_fmn_windows=park_fmn.windows, park_fmn_switch=int(switched))
             metrics.update(odo_gain=supervisor.runtime.gain, odo_updates=supervisor.updates)
         if "toy" in cfg:
             metrics["geometry_weight"] = policy_snapshot.get("geometry_weight", 1.0)

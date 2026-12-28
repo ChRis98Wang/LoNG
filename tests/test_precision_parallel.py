@@ -10,8 +10,10 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from long_t1 import parallel
+from long_t1.fmn_supervision import _reduce_validation
 from long_t1.isaac import precision_train as cli
 from long_t1.isaac.park_course import ParkCourse
+from long_t1.isaac.park_fmn import ParkFMN, thresholds
 from long_t1.isaac.precision_course import Readiness
 from scripts import monitor_long
 
@@ -112,6 +114,29 @@ def _worker(rank, path):
         result = parallel.rollout_summary(local, keys)
         torch.testing.assert_close(result, torch.tensor([2.0, 0.8, 0.75, 0.25, 8.0]))
         park = ParkCourse(torch.zeros(256, dtype=torch.long))
+        # Neither rank has enough segments on its own. The same weighted
+        # global report must arm (and reset) both workers on the same rollout.
+        handover = ParkFMN(thresholds())
+        park.phase = "brake"
+        for _ in range(2):
+            values = {}
+            for h in (100, 400):
+                values[f"odo_n_{h}"] = torch.tensor(3000.0 if rank else 1200.0)
+                values[f"odo_base_xy_{h}_m"] = torch.tensor(0.05)
+                values[f"odo_gru_xy_{h}_m"] = torch.tensor(0.01 if rank else 0.05)
+                for method in ("base", "gru"):
+                    values[f"odo_{method}_yaw_{h}_rad"] = torch.tensor(0.01)
+            _reduce_validation(values)
+            metrics = {k: v.item() for k, v in values.items()}
+            assert metrics["odo_n_400"] == 4200
+            handover.observe(park.phase, dict(metrics, odo_buffer_steps=0))
+        rt = SimpleNamespace(replaces_step=True, gain=0.0, defer_shadow=True)
+        supervisor = SimpleNamespace(runtime=rt, samples=[], start=None)
+        cfg = {"gru_odom": {"gain": 0.0}}
+        fake_env = SimpleNamespace(reset=lambda: rt.gain)
+        assert handover.activate(park, supervisor, cfg, fake_env) == 1.0
+        assert parallel.global_levels(torch.tensor([rt.gain])).tolist() == [1.0, 1.0]
+        park.phase = "walk"
         gate = Readiness("park", False)
         course = SimpleNamespace(level=0, scene_name="toy_l0_4")
         for i, phase in enumerate(("walk", "walk", "brake", "brake", "full", "full")):

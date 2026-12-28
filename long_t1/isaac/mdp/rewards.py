@@ -44,12 +44,15 @@ def _rates(env):
         if (
             getattr(s, "staged", False)
             and precision == "park"
-            and env.cfg.settings.get("park_reward") in ("park-v2", "park-v3")
+            and env.cfg.settings.get("park_reward") in ("park-v2", "park-v3", "park-v4")
         ):
             # Replace both historical approach terms, never stack them.
             course = getattr(s, "park_course", None)
             walking = course.lanes == 0 if course is not None else None
-            s.rates[:, 1] += park_rate(s, env.cfg.settings["ppo"]["gamma"][1], walking=walking)
+            s.rates[:, 1] += park_rate(
+                s, env.cfg.settings["ppo"]["gamma"][1],
+                walking=walking, control=getattr(s, "park_control", None),
+            )
             s.park_best = s.park_best.minimum(s.previous_distance).minimum(s.distance)
         elif getattr(s, "staged", False):
             s.rates[:, 1] += step_rate(s)

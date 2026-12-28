@@ -74,6 +74,7 @@ class T1State:
         settings = cfg.settings
         self.leg_trial = settings.get("leg_trial")
         self.precision_stage = settings.get("precision_stage")
+        self.park_control = settings.get("park_control")
         self.step_requests = None
         if self.precision_stage:
             self.parked = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)

@@ -1,6 +1,7 @@
 """One independent evaluation episode per parallel Isaac Lab world."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -20,6 +21,60 @@ from .toy_register import launch_toy
 from .toy_world import BOOTSTRAP_SCENES, TOY_SCENES
 
 EVAL_SCENES = TOY_SCENES + BOOTSTRAP_SCENES
+
+
+def _park_ab_config(data, version, scene, gain):
+    """Counterfactual only. The model and saved checkpoint stay unchanged."""
+    from ..odom_runtime import FMN_SCHEMA
+    from .precision_control import BRAKE_CONTROL
+
+    cfg = data["config"]
+    if (
+        version not in ("v3", "v4")
+        or scene != "toy_empty_full"
+        or gain not in (0, 1)
+        or cfg.get("precision_stage") != "park"
+        or cfg.get("park_reward") not in ("park-v3", "park-v4")
+        or cfg.get("gru_odom", {}).get("schema") != FMN_SCHEMA
+        or (data.get("gru_odom") or {}).get("updates", 0) < 1
+    ):
+        raise ValueError("Brake A/B needs Park v3/v4 with trained FMN, toy_empty_full and gain 0 or 1")
+    cfg["park_reward"] = "park-" + version
+    cfg.pop("park_control", None)
+    if version == "v4":
+        cfg["park_control"] = BRAKE_CONTROL
+
+
+def _park_initial_digest(task, runtime):
+    """Hash ordered lanes before action 0. Ground truth never enters model.act."""
+    phase = task.clock.observe().phase
+    if (
+        not runtime.replaces_step
+        or runtime.defer_shadow
+        or runtime.clock_tick.any()
+        or not torch.equal(runtime.clock_origin, phase[:, :2])
+        or not torch.isfinite(runtime.hidden).all()
+    ):
+        raise RuntimeError("FMN recurrence was not primed from the initial sensor frame")
+    robot = task._robot.data
+    tensors = [
+        task.goals,
+        task.limit,
+        phase,
+        robot.root_link_pose_w.torch,
+        robot.root_link_vel_w.torch,
+        robot.joint_pos.torch,
+        robot.joint_vel.torch,
+        runtime.last_features,
+    ]
+    if task.dr is not None:
+        dr = task.dr
+        tensors.extend([dr.goal_bias, dr.bias, dr.lag, dr.friction, dr.restitution, dr.next_push])
+        tensors.extend([task.camera.params, task.camera.lag])
+    digest = hashlib.sha256()
+    for tensor in tensors:
+        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
 
 
 def evaluation_ticks(cfg, iteration, mode):
@@ -50,6 +105,7 @@ def evaluate(
     random_shapes=None,
     episode_report=None,
     knee_ab=False,
+    park_ab=None,
     disable_event_ranking=False,
     expected_iteration=None,
     **overrides,
@@ -60,6 +116,8 @@ def evaluate(
         raise ValueError("expected a .json result file")
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
+    if park_ab is not None:
+        _park_ab_config(data, park_ab, scene, odom_gain)
     cfg.pop("warmup_stage", None)  # Evaluation uses its own independent layout bank.
     if cfg.get("leg_trial") == "precision" and scene not in BOOTSTRAP_SCENES:
         raise ValueError("Commanded foothold test needs an empty scene such as toy_empty_full")
@@ -114,6 +172,11 @@ def evaluate(
         if "toy" in cfg:
             from ..odom_runtime import attach_odom
             task = env.command_manager.get_term("goal").state
+            if park_ab is not None:
+                from .park_course import ParkCourse
+
+                task.park_course = ParkCourse(task.levels, brake_drill=False)
+                task.park_course.phase = "brake"
             runtime = attach_odom(task.odom, odom_data, gain=odom_gain)
             if runtime is not None:
                 cfg["isaac"]["evaluation_odom_gain"] = runtime.gain
@@ -122,6 +185,8 @@ def evaluate(
             camera.total_steps = evaluation_ticks(cfg, iteration, dr_mode)
             cfg["isaac"]["evaluation_camera_ticks"] = camera.total_steps
         obs, _ = env.reset()
+        if park_ab is not None:
+            initial_digest = _park_initial_digest(task, runtime)
         state = model.initial_state(episodes)
         if "pff" not in cfg:
             state = model.initial_actor_state(episodes)
@@ -182,6 +247,8 @@ def evaluate(
             summary["rear_clean_min"] = cfg["toy"]["curriculum"]["rear_clean_min"]
     if "evaluation_odom_gain" in cfg["isaac"]:
         summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
+    if park_ab is not None:
+        summary.update(park_ab=park_ab, park_initial_sha256=initial_digest)
     if cfg.get("precision_stage"):
         if cfg.get("actor_control"):
             for key in ("actor_control", "actor_variant", "actor_condition_width"):
@@ -239,6 +306,7 @@ def main(argv=None):
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--scene", choices=SCENES + EVAL_SCENES, default="flat")
     p.add_argument("--output", type=Path)
+    p.add_argument("--park-ab", choices=("v3", "v4"), help="Fixed short Park brake evaluation")
     p.add_argument("--disable-event-ranking", action="store_true",
                    help="Field only. Remove empirical reranking for this evaluation.")
     p.add_argument("--odom-gain", type=float, help="Evaluate a fitted GRU at a different gain without changing its checkpoint.")

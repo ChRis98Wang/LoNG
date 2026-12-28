@@ -49,7 +49,8 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         method = "leg19-" + cfg["leg_trial"]
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": ("T1-20261228-MULTI" if cfg.get("distributed") else
+        "experiment_id": ("T1-20261228-BRAKE4" if practice and cfg.get("park_control") else
+                          "T1-20261228-MULTI" if cfg.get("distributed") else
                           "T1-20261228-WALK" if practice else
                           "T1-20261228-GRAD" if cfg.get("warmup_schema") else "T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
                           if precision else EXPERIMENT_ID if staged else "legacy"),
@@ -67,6 +68,8 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "precision_stage": precision,
         "distributed": cfg.get("distributed"),
         "park_reward": cfg.get("park_reward"),
+        "park_control": cfg.get("park_control"),
+        "park_fmn": cfg.get("park_fmn"),
         "precision_source": cfg.get("precision_source"),
         "leg_trial": cfg.get("leg_trial"),
         "gru_odom": cfg.get("gru_odom"),
@@ -86,7 +89,7 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         "scene": toy.get("scene", {}).get("name", "curriculum"),
         "staged": staged,
         "contact_pair_trace": os.environ.get("LONG_CONTACT_PAIRS") == "1",
-        "course_profile": "park-v3" if practice else schedule.get("profile", "default"),
+        "course_profile": cfg.get("park_reward", "park-v3") if practice else schedule.get("profile", "default"),
         "random_shapes": toy.get("scene", {}).get("random_shapes", False),
         "course_limits": practice or _select(schedule, "brake_limit full_limit brake_settle_rate full_settle_rate"),
         "stage": "walk" if practice else getattr(curriculum, "stage_name", stage),

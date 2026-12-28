@@ -99,6 +99,7 @@ WARMUP_RUN = {
     "layout_seed", "random_shapes",
 }
 LAST = {
+    "park_fmn_windows",
     *PARK_SNAPSHOTS,
     *WARMUP_SNAPSHOTS,
     "field_gain",
@@ -139,7 +140,22 @@ LAST = {
     "target_kl",
     "optimizer_steps_planned",
 }
+PARK_DETAIL = {
+    prefix + key: denominator
+    for prefix, denominator in (("park_", "episodes"), ("park_drill_", "park_drill_episodes"))
+    for key in (
+        "locked_ticks", "lock_distance_ticks", "lock_yaw_ticks", "lock_both_ticks",
+        "lock_anomaly_ticks", "speed_ticks", "yaw_rate_ticks", "speed_both_ticks",
+        "stopped_ticks", "hold_breaks", "break_position", "break_heading", "break_speed",
+        "break_yaw_rate", "break_failure",
+    )
+}
+PARK_DETAIL.update({k: "park_drill_episodes" for k in (
+    "park_drill_reached", "park_drill_pose_episodes", "park_drill_pose_ticks",
+)})
 SUM = {
+    "park_fmn_switch",
+    *PARK_DETAIL,
     "park_drill_episodes", "park_drill_settled",
     "park_pose_ticks",
     "leg_attempts", "leg_accepted", "leg_supervised", "leg_positive",
@@ -244,7 +260,9 @@ MEAN = {
 }
 COLUMNS = EPISODE | PEAK | LAST | SUM | WEIGHTED.keys() | MEAN | {"iteration", "accepted_samples"}
 # Gate and actor metadata are validated together with their settings defaults.
-ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS - PARK_SNAPSHOTS - WARMUP_SNAPSHOTS - ACTOR_FIELDS - {"field_gain"}
+ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS - PARK_SNAPSHOTS - WARMUP_SNAPSHOTS - ACTOR_FIELDS - {
+    "field_gain", "park_fmn_windows", "park_fmn_switch",
+}
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
 STAGES = ("walk", "brake", "full", "toys")
@@ -276,10 +294,19 @@ def precision_fields(raw, params):
         return {}
     defaults = params if stage == params.get("precision_stage") else {}
     fields = {"precision_stage": stage}
+    reward = raw.get("park_reward", defaults.get("park_reward"))
+    if stage == "park" and reward in ("park-v3", "park-v4"):
+        fields["park_reward"] = reward
+    if stage == "park" and raw.get("park_control", defaults.get("park_control")) == "brake-v4":
+        fields["park_control"] = "brake-v4"
     # Walk and brake share the old short-goal flag. Never infer the current
     # phase or borrow its previous window from a checkpoint's settings.
     if stage == "park" and raw.get("park_phase") in ("walk", "brake", "full"):
         fields["park_phase"] = raw["park_phase"]
+        for key, maximum in (("park_fmn_windows", 2), ("park_fmn_switch", 1)):
+            value = raw.get(key)
+            if type(value) in (int, float) and value in range(maximum + 1):
+                fields[key] = int(value)
         for key in PARK_SNAPSHOTS:
             value = raw.get(key)
             if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
@@ -472,6 +499,13 @@ def settings(directory):
                 k: train.get(k)
                 for k in ("lr", "epochs", "steps", "minibatches", "num_envs")
             }
+            # Stage settings record local environments. The dashboard's
+            # throughput and denominator are global even on older DDP logs.
+            dist = config.get("distributed")
+            if isinstance(dist, dict):
+                world, local, total = (dist.get(k) for k in ("world_size", "num_envs_per_rank", "global_num_envs"))
+                if all(type(n) is int and n > 0 for n in (world, local, total)) and world * local == total:
+                    params.update(world_size=world, num_envs_per_rank=local, num_envs=total)
             params["target_kl"] = config.get("ppo", {}).get("target_kl")
             params["adaptive_kl"] = train.get("adaptive_kl", False)
             params["spatial_ttl_s"] = config.get("spatial_ttl_s")
@@ -651,7 +685,7 @@ class Log:
                 self.park_phase = course.pop("park_phase", None)
                 self.actor = {
                     key: course.pop(key)
-                    for key in ("actor_control", "actor_variant", "warmup_schema")
+                    for key in ("actor_control", "actor_variant", "warmup_schema", "park_reward", "park_control")
                     if key in course
                 }
                 row.update(course)
@@ -671,6 +705,9 @@ class Log:
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
                     run_start, stage, self.leg_trial, self.precision_stage, self.park_phase,
+                    # FMN activation resets the Park lanes and acceptance window
+                    # before this rollout. Its episodes start a fresh segment.
+                    row.get("odo_gain") if "park_fmn_windows" in row else None,
                     self.warmup.get("warmup_stage"), row.get("warmup_limit"),
                     self.actor, row.get("actor_condition_width"),
                     self.precision_stage == "park" and row.get("precision_short_goal") == 1,
@@ -699,6 +736,11 @@ class Log:
                     result[key] = val
                 continue
             vals = c[key][start:end]
+            if key in PARK_DETAIL:
+                # Missing telemetry must never count as zero in a mixed log.
+                ns = c[PARK_DETAIL[key]][start:end]
+                if any(n > 0 and not (v.is_integer() and v >= 0) for v, n in zip(vals, ns)):
+                    continue
             if key in EPISODE or key in WEIGHTED:
                 weights = c[WEIGHTED.get(key, "episodes")][start:end]
                 if key == "pff_land_brier":
@@ -784,6 +826,9 @@ class Log:
             summary["park_phase"] = self.park_phase
             if self.park_phase != "walk" and start >= current:
                 summary.update(park_counts(self.columns, start, end))
+        if start < current:
+            for key in PARK_DETAIL:
+                summary.pop(key, None)
         summary.update(self.actor)
         summary.update(self.warmup)
         summary.update(

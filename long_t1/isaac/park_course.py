@@ -54,6 +54,20 @@ def record_walk(row):
     )
 
 
+def _park_diagnostics(rows, metrics, prefix):
+    """Sum exact episode counts. Do not infer zero from an older trace."""
+    if not rows or not all("park_pose_counts" in r for r in rows):
+        return
+    totals = Counter()
+    breaks = Counter()
+    for row in rows:
+        totals.update(row["park_pose_counts"])
+        totals["hold_breaks"] += row["hold_breaks"]
+        breaks.update(row["hold_break_causes"])
+    metrics.update({prefix + k: v for k, v in totals.items()})
+    metrics.update({prefix + "break_" + k: v for k, v in breaks.items()})
+
+
 class ParkCourse:
     """Advance only at rollout boundaries. Each lane changes on its next reset."""
 
@@ -100,6 +114,15 @@ class ParkCourse:
                     r["settled"] and r["reason"] == "success" for r in drills
                 ),
             )
+            if drills:
+                metrics.update(
+                    park_drill_pose_ticks=sum(r["pose_ticks"] for r in drills),
+                    park_drill_pose_episodes=sum(r["pose_ticks"] > 0 for r in drills),
+                    park_drill_reached=sum(r["reached"] for r in drills),
+                )
+                _park_diagnostics(drills, metrics, "park_drill_")
+        if self.phase != "walk":
+            _park_diagnostics(rows, metrics, "park_")
         ticks = sum(r["pose_ticks"] for r in rows)
         metrics.update(
             park_phase=self.phase,

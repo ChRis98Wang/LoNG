@@ -109,9 +109,9 @@ def test_park_metadata_and_shadow_metrics_are_separate(tmp_path):
 
     cfg = settings(parse(["--stage", "park", "--root", str(tmp_path)]))
     result = record_run(tmp_path, cfg, 0, 200)
-    assert result["experiment_id"] == "T1-20261228-WALK"
+    assert result["experiment_id"] == "T1-20261228-BRAKE4"
     assert result["stage"] == "walk"
-    assert result["course_profile"] == result["park_reward"] == "park-v3"
+    assert result["course_profile"] == result["park_reward"] == "park-v4"
     assert result["course_limits"]["walk_forward_rate"] == 0.70
     assert result["course_limits"]["brake_settle_rate"] == 0.60
     assert result["train"]["initial_std"] == 0.16

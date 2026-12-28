@@ -15,7 +15,7 @@ GAMMA = 0.997
 def test_only_park_requests_the_new_objective():
     for stage in STAGES:
         cfg = settings(parse(["--root", "unused", "--stage", stage]))
-        assert (cfg.get("park_reward") == "park-v3") == (stage == "park")
+        assert (cfg.get("park_reward") == "park-v4") == (stage == "park")
         if stage == "park":
             assert cfg["ppo"]["gamma"][1] == GAMMA
 
