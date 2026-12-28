@@ -138,8 +138,8 @@ class T1ToyState(T1State):
             x = torch.full_like(yaw, 1.80)
             yaw *= 0.025
         elif course is not None and course.phase == "brake":
-            x = 0.65 + torch.rand(n, device=self.device, generator=self.rng)
-            yaw *= 0.08
+            rnd_x = torch.rand(n, device=self.device, generator=self.rng)
+            x, yaw = course.brake_goals(rnd_x, yaw)
         elif stage in ("walk", "brake"):
             low, span, radius = (0.65, 0.40, 0.04) if stage == "walk" else (0.85, 1.0, 0.12)
             x = low + span * torch.rand(n, device=self.device, generator=self.rng)

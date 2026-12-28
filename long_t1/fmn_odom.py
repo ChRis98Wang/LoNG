@@ -233,6 +233,7 @@ def fmn_loss(
     valid: Tensor | None = None,
     *,
     anchor: Tensor | None = None,
+    transition_weight: Tensor | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """FMN LT-pose objective, with a static reference at the episode origin.
 
@@ -285,4 +286,8 @@ def fmn_loss(
     total = (xy + yaw).masked_fill(~valid, 0.0).sum() / (4 * valid.sum()).clamp_min(1)
     error = (steps - torch.cat((labels, torch.zeros_like(labels)), -1)) / SCALE
     inc = error.square().sum() / (6 * transition.sum()).clamp_min(1)
+    if transition_weight is not None:
+        # Distributed ranks have equal observation counts but may have
+        # different numbers of labelled transitions after masking resets.
+        inc = inc * transition_weight.detach()
     return 10 * total + inc, {"odo_sum": total.detach(), "odo_inc": inc.detach()}

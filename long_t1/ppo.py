@@ -4,10 +4,13 @@ from dataclasses import dataclass
 from math import isfinite
 
 import torch
+import torch.distributed as dist
 from torch.nn import functional as F
 
 from .geometry_mask import frame_mean
 from .model import mirror_action
+from .parallel import active as parallel_active
+from .parallel import sync_gradients
 
 
 @dataclass(frozen=True)
@@ -110,7 +113,7 @@ def _legacy_clip_grads(params, max_norm, norm):
 
 
 @torch.no_grad()
-def _clip_groups(groups, max_norm, *, supervised=None):
+def _clip_groups(groups, max_norm, *, supervised=None, invalid_loss=None):
     """Keep independent clip coefficients with one host check per accepted batch.
 
     The trainable groups are disjoint and colocated. Skip groups with no grads
@@ -126,10 +129,12 @@ def _clip_groups(groups, max_norm, *, supervised=None):
     if not norms:
         return norms
     finite = torch.isfinite(torch.stack(tuple(norms.values()))).all()
+    if invalid_loss is not None:
+        finite = finite & (invalid_loss == 0)
     supervised = supervised or {}
     ok, *enabled = torch.stack((finite, *supervised.values())).tolist()
     if not ok:
-        raise RuntimeError("The total gradient norm of a PPO parameter group is non-finite")
+        raise RuntimeError("PPO loss or gradient norm is non-finite")
     # Slicing concatenated logits can produce zero gradients for unrelated
     # heads. Only grad=None also skips Adam momentum and the step counter.
     for key, active in zip(supervised, enabled, strict=True):
@@ -145,6 +150,9 @@ def _clip_groups(groups, max_norm, *, supervised=None):
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
            terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None, geometry_weight=1.0):
     """Use whole environments as minibatch units, never shuffled time steps."""
+    parallel = parallel_active()
+    if parallel:
+        from . import ppo_parallel
     if cfg.epochs < 1 or cfg.minibatches < 1:
         raise ValueError("epochs and minibatches must be positive")
     if logp.shape != terminated.shape or actions.shape != (*logp.shape, 12):
@@ -257,6 +265,15 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             ratio = logratio.exp()
             k3 = ratio.detach() - 1 - logratio.detach()
             kl = k3.mean()
+            a = adv[:, ids]
+            mask = geometry[:, ids] if geometry is not None else None
+            geometry_scale = event_scale = lead_scale = 1.0
+            if parallel:
+                kl, a, scales, active_heads = ppo_parallel.minibatch(
+                    kl, a, mask, targets[:, ids] if targets is not None else None,
+                    k_targets[:, ids] if k_targets is not None else None,
+                )
+                geometry_scale, event_scale, lead_scale = scales.unbind()
             kl_value = kl.item()
             if not isfinite(kl_value):
                 raise FloatingPointError("non-finite PPO ratio")
@@ -267,7 +284,10 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             if reject:
                 stop_kl = kl_value
                 mass = k3.clamp_min(0)
-                rollout["stop_kl_top_share"] = mass.amax() / mass.sum()
+                if parallel:
+                    rollout.update(stop_kl_max=mass.amax(), stop_kl_mass=mass.sum())
+                else:
+                    rollout["stop_kl_top_share"] = mass.amax() / mass.sum()
                 # No backward pass will release the saved activations of rejected batches.
                 if placement is not None:
                     m._seq_placement = None
@@ -276,8 +296,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 if risk is not None:
                     m._seq_risk_logits = None
                 break
-            a = adv[:, ids]
-            if a.size(0) * a.size(1) > 1:
+            if not parallel and a.size(0) * a.size(1) > 1:
                 a = (a - a.mean((0, 1))) / (a.std((0, 1), unbiased=False) + 1e-8)
             policy = clipped_policy(ratio, a, cfg.clip)
             old, target = values[:, ids], returns[:, ids]
@@ -287,7 +306,6 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             rec = terrain_loss(prediction, batch["terrain"])
             sym = F.mse_loss(mirrored, mirror_action(out.mean.detach()))
             entropy = out.dist.entropy().mean()
-            mask = geometry[:, ids] if geometry is not None else None
             if mask is not None:
                 toy_counts.append(mask.sum())
             supervised = {}
@@ -307,7 +325,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 rf_brier = rec.new_zeros(())
             loss = (policy.sum() + value.sum() - cfg.entropy * entropy
                     + cfg.reconstruction * rec + cfg.symmetry * sym
-                    + geometry_weight * cfg.risk_field * rf_loss)
+                    + geometry_weight * cfg.risk_field * rf_loss * geometry_scale)
 
             if getattr(m, "precision_stage", None):
                 # Discourage action saturation. Log-probs still
@@ -315,12 +333,12 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 loss = loss + 0.02 * (out.mean.abs() - 0.85).relu().square().mean()
             if placement is not None and placement.predict is not None:
                 aux, diagnostics = placement.auxiliary_loss(m._seq_placement, batch["placement_labels"], mask=mask)
-                loss = loss + geometry_weight * cfg.placement_weight * aux
+                loss = loss + geometry_weight * cfg.placement_weight * aux * geometry_scale
                 diagnostics["placement_loss"] = aux.detach()
                 if targets is not None:
                     target = targets[:, ids]
                     event = placement.event_loss(m._seq_placement, batch["lock_route"], target)
-                    loss = loss + 0.5 * cfg.placement_weight * event
+                    loss = loss + 0.5 * cfg.placement_weight * event * event_scale
                     diagnostics["leg_event_loss"] = event.detach()
                     diagnostics["leg_loss_count"] = (target >= 0).sum().float()
                     if head_steps:
@@ -335,13 +353,24 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             if k_targets is not None:
                 labels = k_targets[:, ids]
                 warning = lead_loss(m._lead_logits, labels)
-                loss = loss + 0.01 * warning
+                loss = loss + 0.01 * warning * lead_scale
                 diagnostics["k_lead_loss"] = warning.detach()
                 diagnostics["k_lead_loss_count"] = (labels >= 0).sum().float()
                 if head_steps:
                     supervised["lead"] = diagnostics["k_lead_loss_count"] > 0
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            invalid_loss = None
+            if parallel:
+                # A missing label must not advance Adam on only some ranks.
+                for j, head in enumerate(("geometry", "event", "lead")):
+                    if head in supervised:
+                        supervised[head] = active_heads[j]
+                if "geometry" in supervised and geometry_weight <= 0:
+                    supervised["geometry"] = torch.zeros_like(supervised["geometry"])
+                invalid_loss = (~torch.isfinite(loss.detach())).int()
+                dist.all_reduce(invalid_loss)
+                sync_gradients(m.parameters())
             if getattr(m, "actor_variant", None):
                 grad = m.policy_head[0].weight.grad.detach()[:, m.hidden:]
                 diagnostics["actor_command_grad"] = grad[:, :12].norm()
@@ -357,7 +386,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             if pff:
                 diagnostics["pff_grad"] = m.field.weight.grad.detach().norm()
                 m._seq_pff_logits = None
-            norms = _clip_groups(groups, cfg.max_grad_norm, supervised=supervised)
+            norms = _clip_groups(groups, cfg.max_grad_norm, supervised=supervised, invalid_loss=invalid_loss)
             for key in head_steps:
                 head_steps[key] += int(key in norms)
             rf_grad_norm = norms.get("risk_field")
@@ -378,6 +407,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             "reconstruction", "symmetry", "entropy", "approx_kl", "clip_fraction",
             "risk_field_loss", "risk_field_brier", "risk_head_grad_norm")
     pooled = torch.stack(totals)
+    if parallel:
+        pooled, toy_counts, rollout = ppo_parallel.pool(pooled, toy_counts, rollout)
+        counts *= dist.get_world_size()
     # Aggregate on device, then transfer one summary including conditional
     # diagnostics. Preserve the environment weights for uneven tensor_split.
     summary = pooled.mean(0)
@@ -386,7 +418,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
         if n % minibatches:
             weights = pooled.new_tensor(counts)
         else:
-            weights = pooled.new_full((len(totals),), n // minibatches)
+            weights = pooled.new_full((len(counts),), n // minibatches)
         if placement is not None:
             summary[len(keys):] = (pooled[:, len(keys):] * weights[:, None]).sum(0) / weights.sum()
         if pff:
@@ -400,7 +432,10 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                     conditional.append(key)
                     summary[i] = (pooled[:, i] * valid).sum() / denominator
     if targets is not None:
-        placement.count_executions(obs["lock_route"], targets)
+        if parallel:
+            ppo_parallel.count_executions(placement, obs["lock_route"], targets)
+        else:
+            placement.count_executions(obs["lock_route"], targets)
     for name, count_key in (("leg_event_loss", "leg_loss_count"), ("k_lead_loss", "k_lead_loss_count")):
         if name in diagnostics:
             j = len(keys) + list(diagnostics).index(name)

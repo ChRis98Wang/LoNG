@@ -1,6 +1,6 @@
 # LoNG · T1 Precision
 
-**从新版 Park 重新开始。** 旧残差 GRU 和采用旧奖励的 Park 只留作历史基线。先单卡验证 Park，公共模型通过 Predict 后再从同一存档比较 Field。详见 [FMN 源码对照与复核](docs/FMNAudit.md)。 训练器会提前停下达标的预热模块。用完预算仍未达标时，它会保留诊断存档并停止，不会强行切换阶段。
+**从新版 Park 重新开始。** 旧残差 GRU 和采用旧奖励的 Park 只留作历史基线。用单卡或多卡联合训练公共模型，公共模型通过 Predict 后再从同一存档比较 Field。详见 [FMN 源码对照与复核](docs/FMNAudit.md)。 训练器会提前停下达标的预热模块。用完预算仍未达标时，它会保留诊断存档并停止，不会强行切换阶段。
 
 [梯度核查](docs/ExperimentLog.md#precision-gradients) · [预热记录](docs/ExperimentLog.md#precision-warmup) · [训练入口](long_t1/isaac/precision_train.py) · [冻结预热](long_t1/isaac/precision_warmup.py) · [预热验收](long_t1/isaac/warmup_gate.py) · [运动验收](long_t1/isaac/precision_course.py) · [触地配对](long_t1/isaac/placement_tracking.py)
 
@@ -12,6 +12,43 @@
 | 4 | `memory` | 使用几何选点的动作头 | 在随机玩具场利用空间记忆落足 |
 | 5 | **`predict`** | 冻结的 Memory | 同时预热实际碰撞概率场和 K Lead，各自验收 |
 | 6 | `field` | 六组单动作头 | 比较哪些输入能够减少碰撞、提高后脚精度 |
+
+## 多卡一起训练一份模型
+
+`precision_train --gpus` 在一台机器上调用 torchrun。每张卡一个 Manager 环境进程，每轮共同更新一个 Actor、Critic 和 FMN 里程计。多卡数与实验数无关。原有 `scripts.train_head` 仍然用于已通过 Predict 之后的独立 Field 对照。
+
+以下在已安装 Isaac Lab 3.1、Newton 和 GPU 版 PyTorch 的环境中执行。卡号是示例，先检查所选卡空闲。命令会设置子进程的 `CUDA_VISIBLE_DEVICES`，在调度系统已分配 GPU 时用下方的外部 torchrun 入口。不要将不同训练指向同一输出目录。多卡任务使用新目录，无法在线加入已经运行的单卡进程。
+
+```bash
+nvidia-smi --query-gpu=index,memory.used,memory.free,utilization.gpu --format=csv
+
+# 一轮通信与仿真短测，每卡最多 8 环境。存档不可用于正式训练。
+python -u -m long_t1.isaac.precision_train --gpus 1,3,4,5 \
+  --root runs/precision_multi/check --stage park --brake-drill --smoke --iterations 1
+
+# 正式训练。加 --dry-run 可仅打印各阶段命令。
+python -u -m long_t1.isaac.precision_train --gpus 1,3,4,5 \
+  --root runs/precision_multi/common --stage park --through predict \
+  --brake-drill --num-envs 512 --epochs 3 --minibatches 4 --lr 2e-5 --iterations 50000
+```
+
+- `--num-envs` 是**每卡**环境数，贯穿所有阶段。4 × 512 × 64 = 131,072 步/轮，3 遍 × 4 批仍为最多 12 次全局 PPO 更新。先按 512 留出通信显存，单卡历史 608 环境的 19.41 GiB 不能当作多卡峰值。若要严格对照原 608 环境总量，四卡用 `--num-envs 152`。每卡环境数必须是分批数的整数倍。大批次改变采样与优化比，比较相同环境步数下的到达、站稳、有效更新数和总墙钟时间。
+- `--brake-drill` 单卡、多卡均可用。仅 Brake 重置时按 25% 概率抽取 X=0.20–0.45 m、航向 ±0.025 rad 的制动练习，其余仍用原分布。练习从 14 cm 目标圈外起步。练习会产生训练梯度，排除在常规回合统计、晋级窗口和正式验收之外。看板分列 `park_drill_settled` 和 `park_drill_episodes`，原始回合标记 `park_drill`。不加该参数就保留原分布。未放宽 2 s 停稳条件。
+- 各进程使用 `seed + 全局 rank` 采样，共用布局库种子。PPO 每批合并优势统计和 KL，各卡统一接受或拒绝。梯度平均后再裁剪。FMN 每条序列留在本卡，监督权重与验证误差按实际有效数量合并。Geometry 和 Predict 由多卡采样，主进程汇总冻结特征并训练小头，保留每卡各自的训练及留出划分。此时主卡显存可能更高。
+- 主进程写一套 `metrics.jsonl`、`episodes.jsonl`、`experiment.jsonl` 和存档。看板指向每阶段目录一次。核对 `world_size=4`、`num_envs_per_rank=512`、`num_envs=2048`、`samples=131072`。环境编号按进程偏移。主卡分段计时、显存只代表该卡，全局吞吐使用总步数。课程每轮统一结算，已开始的环境在下一次重置时换级。正式阶段仅通过验收才产生 `passed.pt`，未过门槛不会启动下一阶段。
+
+### 外部 torchrun 与跨机
+
+已有卡分配可以直接在相同的 Python 环境中运行 `python -m torch.distributed.run --standalone --nproc-per-node=2 -m long_t1.isaac.precision_train --root runs/pair --stage park --brake-drill --num-envs 512`。外部启动一次只跑一个阶段，不要再传 `--gpus` 或 `--through`。
+
+若需要跨机共同训练，两机用同一版本代码、相同可见卡数、相同命令参数和同路径共享输出目录。确认两台机器能互通 NCCL、Gloo 和主节点端口。以下两机分别执行一次。需要先设置 `MASTER_ADDR` 为主机内网地址、`NODE_RANK` 为主机 0 或另一台 1，并设置各机的 `CUDA_VISIBLE_DEVICES` 选择本机两张空闲卡。跨机通信尚未实测。
+
+```bash
+python -u -m torch.distributed.run --nnodes=2 --nproc-per-node=2 \
+  --node-rank="${NODE_RANK:?}" --master-addr="${MASTER_ADDR:?}" --master-port=29520 \
+  -m long_t1.isaac.precision_train --root /mnt/cfs/wangshuai/precision_pair \
+  --stage park --brake-drill --num-envs 512 --iterations 50000
+```
 
 ## 先看直行能力
 

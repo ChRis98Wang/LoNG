@@ -670,6 +670,8 @@
       park_stage_failure: "Park 最近窗失败率",
       park_stage_reach: "Park 最近窗到达率",
       park_stage_settle: "Park 最近窗站稳率",
+      park_drill_episodes: "近距练习局数（不计验收）",
+      park_drill_settled: "近距练习站稳局数",
       park_pose_rate: "到达且航向达标回合比例",
       park_forward_m: "沿目标方向净前进 · m",
       park_abs_lateral_m: "终点绝对侧偏 · m",
@@ -759,6 +761,8 @@
       episodes: "结算回合",
       samples: "采集步数",
       num_envs: "环境数",
+      world_size: "同步训练进程数",
+      num_envs_per_rank: "每进程环境数",
       steps: "采样长度",
       lr: "学习率",
       minibatches: "每遍分批数",
@@ -1153,6 +1157,7 @@
     function parkCounts(s) {
       if (!hasParkPhase(s) || s.park_phase === "walk" || s.mixed) return "";
       const parts = [];
+      if (s.park_drill_episodes > 0) parts.push("另计近距练习站稳 " + num(s.park_drill_settled, 0) + " / " + num(s.park_drill_episodes, 0) + " 局（不计验收）");
       if (Number.isFinite(s.park_pose_episodes)) parts.push("真值位姿达标 " + num(s.park_pose_episodes, 0) + " 局");
       if (Number.isFinite(s.park_pose_hold_s)) parts.push("达标局平均最长停稳 " + num(s.park_pose_hold_s, 4) + " s");
       if (Number.isFinite(s.park_locked_ticks)) parts.push("已锁停帧 / 达标帧 " + num(s.park_locked_ticks, 0) + " / " + num(s.park_pose_ticks, 0));
@@ -1282,7 +1287,7 @@
     }
     const displayStage = (s) => hasWarmup(s) ? warmStages.get(s.warmup_stage) : hasParkPhase(s) ? parkPhases.get(s.park_phase) :
       shortPark(s) ? "空场短距预热" : isMix(s) ? "混合课程" : fmt("stage", s.stage);
-    const warmRunKeys = new Set("stage iteration samples episodes steps num_envs lr level toy_count random_shapes layout_seed collect_s update_s cycle_s samples_per_s collect_share peak_cuda_mib peak_reserved_mib odo_gain".split(" "));
+    const warmRunKeys = new Set("stage iteration samples episodes steps num_envs world_size num_envs_per_rank lr level toy_count random_shapes layout_seed collect_s update_s cycle_s samples_per_s collect_share peak_cuda_mib peak_reserved_mib odo_gain".split(" "));
     const visibleLabel = (k, s) => hasWarmup(s)
       ? k in s && (warmRunKeys.has(k) || k in warmLabels)
       : !(k in warmLabels) && (k !== "field_gain" || k in s) && (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels))
@@ -1518,6 +1523,7 @@
         f("iteration") +
         (total ? " / " + num(total, 0) : "") +
         " 轮</b><small>" +
+        (s.world_size > 1 ? f("world_size") + " 进程 × " + f("num_envs_per_rank") + " 环境，共 " : "") +
         f("num_envs") +
         " × " +
         f("steps") +

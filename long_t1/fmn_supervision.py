@@ -7,11 +7,13 @@ height feature is passed into the 47-channel T1 sensor and clock adapter.
 import math
 
 import torch
+import torch.distributed as dist
 
 from .fmn_odom import fmn_loss
 from .gru_odom import HORIZONS, odom_loss
 from .odom_runtime import FMN_SCHEMA
 from .odom_supervision import LONG_HORIZONS, OdomSupervisor, local_increment
+from .parallel import sync_gradients, world_size
 
 # amazon-far/forget-me-not b67573a, configs/stones/fgn.yaml
 STEPS, EPOCHS, BATCHES = 512, 4, 32
@@ -20,6 +22,40 @@ STEPS, EPOCHS, BATCHES = 512, 4, 32
 def scheduled_lr(step):
     u = min(step / (6000 * EPOCHS * BATCHES - 1), 1.0)
     return 1.0e-5 + (4.0e-4 - 1.0e-5) * (1 + math.cos(math.pi * u)) / 2
+
+
+def _transition_weights(reset, order, batches, world):
+    """One vector reduction per epoch, including lanes with no transitions."""
+    if world == 1:
+        return (None,) * batches
+    # All observations are valid. LT uses the same T*B denominator on each
+    # rank. Inc excludes t0 and resets, so scale its gradient before averaging.
+    counts = (~reset[1:]).sum(0)[order]
+    local = torch.stack([part.sum() for part in counts.tensor_split(batches)])
+    total = local.clone()
+    dist.all_reduce(total)
+    return (world * local / total.clamp_min(1)).unbind()
+
+
+def _reduce_validation(values):
+    """Combine holdout errors by actual valid segments at each horizon."""
+    keys = [
+        (
+            f"odo_n_{h}",
+            f"odo_base_xy_{h}_m",
+            f"odo_base_yaw_{h}_rad",
+            f"odo_gru_xy_{h}_m",
+            f"odo_gru_yaw_{h}_rad",
+        )
+        for h in HORIZONS + LONG_HORIZONS
+        if f"odo_n_{h}" in values
+    ]
+    rows = torch.stack([torch.stack([values[k] for k in row]) for row in keys])
+    rows[:, 1:] *= rows[:, :1]
+    dist.all_reduce(rows)
+    rows[:, 1:] /= rows[:, :1].clamp_min(1)
+    for row, result in zip(keys, rows, strict=True):
+        values.update(zip(row, result.unbind(), strict=True))
 
 
 class FmnSupervisor(OdomSupervisor):
@@ -125,37 +161,45 @@ class FmnSupervisor(OdomSupervisor):
         start, self.start = self.start.detach(), None
         k = self.split
         batches = 1 if self.smoke else min(k, BATCHES)
+        world = world_size()
         stats = []
         for _ in range(1 if self.smoke else EPOCHS):
             order = torch.randperm(k, device=x.device, generator=self.rng)
-            for ids in order.tensor_split(batches):
+            weights = _transition_weights(reset[:, :k], order, batches, world)
+            for ids, weight in zip(order.tensor_split(batches), weights, strict=True):
                 pred, _ = self.runtime.model(x[:, ids], start[:, ids], reset[:, ids])
                 loss, terms = fmn_loss(
-                    pred, target[:, ids], reset[:, ids], anchor=anchor[:, ids]
+                    pred,
+                    target[:, ids],
+                    reset[:, ids],
+                    anchor=anchor[:, ids],
+                    transition_weight=weight,
                 )
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
+                report = torch.stack(
+                    (loss.detach(), terms["odo_sum"], terms["odo_inc"])
+                )
+                if world > 1:
+                    # Clip the global mean once. Report the same loss and make
+                    # the same finite-loss decision on every worker.
+                    sync_gradients(self.runtime.model.parameters())
+                    dist.all_reduce(report)
+                    report.div_(world)
                 norm = torch.nn.utils.clip_grad_norm_(
                     self.runtime.model.parameters(), 3.0, error_if_nonfinite=True
                 )
-                if not torch.isfinite(loss):
+                if not torch.isfinite(report[0]):
                     raise FloatingPointError("Nonfinite FMN loss")
                 self.lr = scheduled_lr(self.updates)
                 for group in self.optimizer.param_groups:
                     group["lr"] = self.lr
                 self.optimizer.step()
                 self.updates += 1
-                stats.append(
-                    torch.stack(
-                        (
-                            loss.detach(),
-                            terms["odo_sum"].detach(),
-                            terms["odo_inc"].detach(),
-                            norm.detach(),
-                        )
-                    )
-                )
+                stats.append(torch.cat((report, norm.detach().reshape(1))))
         values = self._validate(x, base, target, reset, start)
+        if world > 1:
+            _reduce_validation(values)
         means = torch.stack(stats).mean(0)
         values.update(
             zip(("odo_loss", "odo_sum", "odo_inc", "odo_grad"), means.unbind())
@@ -174,7 +218,7 @@ class FmnSupervisor(OdomSupervisor):
             odo_steps=len(x),
             odo_lr=self.lr,
             odo_updates=self.updates,
-            odo_holdout_envs=self.n - k,
+            odo_holdout_envs=world * (self.n - k),
             odo_optimizer_steps=len(stats),
             odo_buffer_steps=0,
         )

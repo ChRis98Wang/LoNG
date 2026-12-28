@@ -93,6 +93,7 @@ WARMUP_METRICS = {
 WARMUP_BASE = {"warmup_passed", "warmup_limit", "warmup_holdout_envs"}
 WARMUP_SNAPSHOTS = WARMUP_BASE.union(*WARMUP_METRICS.values())
 WARMUP_RUN = {
+    "world_size", "num_envs_per_rank",
     "iteration", "samples", "episodes", "num_envs", "steps", "collect_s", "update_s", "lr",
     "odo_gain", "peak_cuda_mib", "peak_reserved_mib", "level", "toy_count",
     "layout_seed", "random_shapes",
@@ -130,6 +131,8 @@ LAST = {
     "odo_updates",
     "lr",
     "num_envs",
+    "world_size",
+    "num_envs_per_rank",
     "steps",
     "minibatches",
     "epochs",
@@ -137,6 +140,7 @@ LAST = {
     "optimizer_steps_planned",
 }
 SUM = {
+    "park_drill_episodes", "park_drill_settled",
     "park_pose_ticks",
     "leg_attempts", "leg_accepted", "leg_supervised", "leg_positive",
     "k_lead_valid", "k_lead_positive",
@@ -255,6 +259,8 @@ CONFIG_KEYS = (
     "mixed_course",
     "samples",
     "num_envs",
+    "world_size",
+    "num_envs_per_rank",
     "steps",
     "minibatches",
     "lr",

@@ -130,7 +130,8 @@ def episode_records(state, ids):
                 stage=rows[-1].get("park_phase", scene_stage(name)),
                 toy_count=TOY_COUNTS[TOY_SCENES.index(name)] if name in TOY_SCENES else 0,
             )
-        if state.scene_name == "curriculum" and int(j) == state.curriculum.level:
+        if (state.scene_name == "curriculum" and int(j) == state.curriculum.level
+                and not getattr(state, "defer_curriculum", False)):
             # Only count completed rows from the active stage. Surviving rows retain
             # their previous lane, deadline, goal and scoring until their own reset.
             if scene_stage(name) == "walk":

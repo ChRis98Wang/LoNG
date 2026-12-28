@@ -112,3 +112,25 @@ def test_unknown_snapshots_and_empty_denominators(capsys):
     audit.park_report([r])
     output = capsys.readouterr().out
     assert "位姿达标 0" in output and "平均累计" not in output
+
+
+def test_drill_is_not_a_regular_brake_or_a_stale_lane(tmp_path):
+    ordinary = row(0.12, 0, 0, 0)
+    drill = dict(ordinary, park_drill=True, goal_x_m=0.30)
+    stale = dict(ordinary, park_phase="walk")
+    metrics = {
+        "iteration": 2,
+        "samples": 256,
+        "park_phase": "brake",
+        "episodes": 1,
+        "park_excluded_episodes": 1,
+        "park_drill_episodes": 1,
+    }
+    (tmp_path / "metrics.jsonl").write_text(json.dumps(metrics) + "\n")
+    episodes = tmp_path / "episodes.jsonl"
+    episodes.write_text("".join(json.dumps(r) + "\n" for r in (drill, stale, ordinary)))
+    assert audit.window(tmp_path, 256)[1] == [ordinary]
+    assert audit.stage_rows(tmp_path, "brake") == [ordinary]
+    episodes.write_text("".join(json.dumps(r) + "\n" for r in (stale, stale, ordinary)))
+    with pytest.raises(ValueError, match="Park phase"):
+        audit.window(tmp_path, 256)

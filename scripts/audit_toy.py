@@ -77,11 +77,14 @@ def window(folder, samples, end=None, *, iterations=None):
     if phases:
         episodes = [r for r in episodes if r["iteration"] not in phases
                     or r.get("park_phase") == phases[r["iteration"]]]
+        drills = Counter(r["iteration"] for r in episodes if r.get("park_drill"))
+        episodes = [r for r in episodes if not r.get("park_drill")]
         active = Counter(r["iteration"] for r in episodes)
         for m in metrics:
             i = m["iteration"]
             if i in phases and (active[i] != m["episodes"]
-                                or counts[i] - active[i] != m.get("park_excluded_episodes", 0)):
+                                or drills[i] != m.get("park_drill_episodes", 0)
+                                or counts[i] - active[i] - drills[i] != m.get("park_excluded_episodes", 0)):
                 raise ValueError(f"Park phase episode counts do not match at iteration {i}")
         counts = active
     # Mixed training writes every lane to episodes.jsonl. Only toy lanes
@@ -112,7 +115,7 @@ def stage_rows(folder, stage, count=1024, end=None):
     for row in newest(folder / "episodes.jsonl"):
         if row["iteration"] > last:
             continue
-        if episode_stage(row) == stage:
+        if episode_stage(row) == stage and not row.get("park_drill", False):
             rows.append(row)
             if len(rows) == count:
                 break
@@ -575,6 +578,10 @@ def main():
                 p.error("Expected Park-v3 logs with park_phase, select a window within one run")
             print(f"轮次 {metrics[-1]['iteration']}–{metrics[0]['iteration']}  "
                   f"排除跨阶段旧回合 {sum(m.get('park_excluded_episodes', 0) for m in metrics)}")
+            drills = sum(m.get("park_drill_episodes", 0) for m in metrics)
+            if drills:
+                settled = sum(m.get("park_drill_settled", 0) for m in metrics)
+                print(f"另有近距练习 {drills} 局，站稳 {settled} 局，均不计入验收")
             if not any(r["park_phase"] in ("brake", "full") for r in rows):
                 print("当前窗口没有短停或全程的结算回合。")
             park_report(rows)

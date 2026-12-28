@@ -1,10 +1,13 @@
 """Supervised warm-ups with an immutable source actor and disjoint layout banks."""
 
 import time
+from contextlib import contextmanager
 
 import torch
+import torch.distributed as dist
 from torch.nn import functional as F
 
+from .. import parallel
 from ..experiment import record_run
 from ..k_lead import lead_loss, lead_targets
 from ..odom_runtime import attach_odom
@@ -96,13 +99,14 @@ def _loss(kind, raw, data):
 class Supervision:
     """Never update PPO, the GRU, a passed predictor, or support from validation rows."""
 
-    def __init__(self, cfg, model):
+    def __init__(self, cfg, model, *, shards=1):
         train = cfg["train"]
         self.n = train["num_envs"]
         self.batches = train["minibatches"]
         self.device = train["device"]
         self.head = model.placement
-        holdout = warmup_holdout(self.n, self.device)
+        # The layout sampler splits by local ID, not by global ID modulo five.
+        holdout = warmup_holdout(self.n, self.device).repeat(shards)
         self.train = (~holdout).nonzero().flatten()
         self.val = holdout.nonzero().flatten()
         model.eval().requires_grad_(False)
@@ -187,108 +191,180 @@ class Supervision:
         return metrics
 
 
+@contextmanager
+def _sync(device, phase):
+    """Resolve continue (0), pass (1), or local error (2) before the next collective."""
+    if not parallel.active():
+        yield [0]
+        return
+    status = torch.zeros(1, dtype=torch.int32, device=device)
+    try:
+        yield status
+    except Exception:
+        status.fill_(2)
+        dist.all_reduce(status, op=dist.ReduceOp.MAX)
+        raise
+    dist.all_reduce(status, op=dist.ReduceOp.MAX)
+    if status.item() == 2:
+        raise RuntimeError(f"Warm-up failed on another rank during {phase}")
+
+
+def _gather_features(data, n, steps, device):
+    """Gather complete local trajectories on rank 0, without copying global data to peers."""
+    world = parallel.world_size()
+    root = parallel.rank() == 0
+    # Allocate before entering gather so a local OOM also aborts the other ranks.
+    with _sync(device, "feature preparation"):
+        send, recv = {}, {}
+        for key, value in sorted(data.items()):
+            if value.shape[:2] != (steps, n) or value.requires_grad:
+                raise ValueError(f"Invalid frozen warm-up features: {key}")
+            t = value.transpose(0, 1).contiguous()
+            send[key] = t
+            if root:
+                recv[key] = t.new_empty((world, *t.shape))
+    for key, t in send.items():
+        dist.gather(t, list(recv[key].unbind()) if root else None, dst=0)
+    # [rank, env, time, ...] -> [time, rank * env, ...]; no global cat allocation.
+    return {k: v.flatten(0, 1).transpose(0, 1) for k, v in recv.items()}
+
+
 def warmup(env, cfg, model, controller, out, initial_odom):
     stage, train = cfg["warmup_stage"], cfg["train"]
     n, steps, device = train["num_envs"], train["steps"], train["device"]
     smoke = cfg["precision_smoke"]
-    task = env.env.command_manager.get_term("goal").state
-    if (
-        task.scene_name != "toy_l0_4"
-        or task.mixed
-        or task.layouts is None
-        or task.layouts.holdout is None
-        or not torch.equal(task.layouts.holdout, warmup_holdout(n, device))
-    ):
-        raise RuntimeError("Warm-up requires disjoint randomized L0 layout banks")
-    runtime = attach_odom(task.odom, {"config": cfg, "gru_odom": initial_odom})
-    runtime.model.requires_grad_(False)
-    task.camera.total_steps = cfg.get("camera_ticks", 0)
-    requests = StepRequests(n, device, train["seed"]) if stage == "geometry" else None
-    fit = Supervision(cfg, model)
-    cfg["toy_outcome_schema"] = "settled-v1"
-    record_run(out, cfg, 0, train["iterations"], curriculum=env.curriculum)
-    write_json(out / "settings_0000000.json", cfg)
-    obs = on_device(env.reset(), device)
-    state = controller.initial_actor_state(n)
-    gpu = torch.device(device).type == "cuda"
+    world = parallel.world_size()
+    root = parallel.rank() == 0
+    if world > 1:
+        specs = [None] * world
+        dist.all_gather_object(
+            specs,
+            (stage, n, steps, train["iterations"], smoke, cfg["isaac"]["layout_seed"]),
+        )
+        if len(set(specs)) != 1:
+            raise ValueError(
+                "Warm-up requires identical stages, sizes and layout seeds"
+            )
+    with _sync(device, "setup"):
+        task = env.env.command_manager.get_term("goal").state
+        if (
+            task.scene_name != "toy_l0_4"
+            or task.mixed
+            or task.layouts is None
+            or task.layouts.holdout is None
+            or not torch.equal(task.layouts.holdout, warmup_holdout(n, device))
+        ):
+            raise RuntimeError("Warm-up requires disjoint randomized L0 layout banks")
+        runtime = attach_odom(task.odom, {"config": cfg, "gru_odom": initial_odom})
+        runtime.model.requires_grad_(False)
+        task.camera.total_steps = cfg.get("camera_ticks", 0)
+        requests = (
+            StepRequests(n, device, train["seed"]) if stage == "geometry" else None
+        )
+        cfg["toy_outcome_schema"] = "settled-v1"
+        if root:
+            fit = Supervision(cfg, model, shards=world)
+            record_run(out, cfg, 0, train["iterations"], curriculum=env.curriculum)
+            write_json(out / "settings_0000000.json", cfg)
+        obs = on_device(env.reset(), device)
+        state = controller.initial_actor_state(n)
+        gpu = torch.device(device).type == "cuda"
     for it in range(1, train["iterations"] + 1):
-        if gpu:
-            torch.cuda.synchronize(device)
-            torch.cuda.reset_peak_memory_stats(device)
-        start = time.perf_counter()
-        data, obs, state, records = rollout(
-            env, controller, obs, state, requests, steps
-        )
-        if gpu:
-            torch.cuda.synchronize(device)
+        with _sync(device, "rollout"):
+            if gpu:
+                torch.cuda.synchronize(device)
+                torch.cuda.reset_peak_memory_stats(device)
+            start = time.perf_counter()
+            data, obs, state, records = rollout(
+                env, controller, obs, state, requests, steps
+            )
+            if gpu:
+                torch.cuda.synchronize(device)
+        if world > 1:
+            data = _gather_features(data, n, steps, device)
+            records = parallel.gather_episodes(records, n, device)
         split = time.perf_counter()
-        metrics = fit.update(data, it)
-        del data
-        if gpu:
-            torch.cuda.synchronize(device)
-            metrics.update(
-                peak_cuda_mib=torch.cuda.max_memory_allocated(device) / 2**20,
-                peak_reserved_mib=torch.cuda.max_memory_reserved(device) / 2**20,
-            )
-        passed = fit.passed
-        last = it == train["iterations"]
-        status = (
-            "smoke"
-            if smoke
-            else "passed"
-            if passed
-            else "exhausted"
-            if last
-            else "training"
-        )
-        metrics.update(
-            iteration=it,
-            samples=n * steps,
-            steps=steps,
-            num_envs=n,
-            episodes=len(records),
-            collect_s=split - start,
-            update_s=time.perf_counter() - split,
-            lr=train["lr"],
-            warmup_stage=stage,
-            warmup_schema=cfg["warmup_schema"],
-            random_shapes=True,
-            layout_seed=cfg["isaac"]["layout_seed"],
-            warmup_limit=cfg["warmup_limit"],
-            warmup_status=status,
-            warmup_passed=int(passed),
-            toy_count=4,
-            level=0,
-            stage="toys",
-            odo_gain=runtime.gain,
-            odo_updates=initial_odom.get("updates", 0),
-            actor_control=cfg["actor_control"],
-            actor_variant=cfg["actor_variant"],
-            actor_condition_width=cfg["actor_condition_width"],
-        )
-        if records:
-            append_episodes(out / "episodes.jsonl", it, records)
-        print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
-        if passed or last or it % train["save_every"] == 0:
-            cfg["warmup_iteration"] = it
-            cfg.setdefault("warmup_gates", {}).update(
-                {k: g.snapshot() for k, g in fit.gates.items()}
-            )
-            cfg["camera_ticks"] = task.camera.total_steps
-            for name in ("latest", "passed") if passed else ("latest",):
-                save(
-                    out / (name + ".pt"),
-                    cfg,
-                    it,
-                    model,
-                    fit.optimizer,
-                    env.curriculum,
-                    gru_odom=initial_odom,
+        with _sync(device, "supervision or checkpoint") as result:
+            if root:
+                metrics = fit.update(data, it)
+                del data
+                if gpu:
+                    torch.cuda.synchronize(device)
+                    metrics.update(
+                        peak_cuda_mib=torch.cuda.max_memory_allocated(device) / 2**20,
+                        peak_reserved_mib=torch.cuda.max_memory_reserved(device)
+                        / 2**20,
+                    )
+                passed = fit.passed
+                last = it == train["iterations"]
+                status = (
+                    "smoke"
+                    if smoke
+                    else "passed"
+                    if passed
+                    else "exhausted"
+                    if last
+                    else "training"
                 )
-        if passed:
+                metrics.update(
+                    iteration=it,
+                    samples=n * world * steps,
+                    steps=steps,
+                    num_envs=n * world,
+                    episodes=len(records),
+                    collect_s=split - start,
+                    update_s=time.perf_counter() - split,
+                    lr=train["lr"],
+                    warmup_stage=stage,
+                    warmup_schema=cfg["warmup_schema"],
+                    random_shapes=True,
+                    layout_seed=cfg["isaac"]["layout_seed"],
+                    warmup_limit=cfg["warmup_limit"],
+                    warmup_status=status,
+                    warmup_passed=int(passed),
+                    toy_count=4,
+                    level=0,
+                    stage="toys",
+                    odo_gain=runtime.gain,
+                    odo_updates=initial_odom.get("updates", 0),
+                    actor_control=cfg["actor_control"],
+                    actor_variant=cfg["actor_variant"],
+                    actor_condition_width=cfg["actor_condition_width"],
+                )
+                if world > 1:
+                    metrics.update(
+                        global_num_envs=n * world, world_size=world, num_envs_per_rank=n
+                    )
+                if records:
+                    append_episodes(out / "episodes.jsonl", it, records)
+                print(
+                    write_json(out / "metrics.jsonl", metrics, append=True), flush=True
+                )
+                if passed or last or it % train["save_every"] == 0:
+                    cfg["warmup_iteration"] = it
+                    cfg.setdefault("warmup_gates", {}).update(
+                        {k: g.snapshot() for k, g in fit.gates.items()}
+                    )
+                    cfg["camera_ticks"] = task.camera.total_steps
+                    for name in ("latest", "passed") if passed else ("latest",):
+                        save(
+                            out / (name + ".pt"),
+                            cfg,
+                            it,
+                            model,
+                            fit.optimizer,
+                            env.curriculum,
+                            gru_odom=initial_odom,
+                        )
+                result[0] = int(passed)
+        if result[0]:
             return
     if not smoke:
-        missing = ", ".join(k for k, g in fit.gates.items() if not g.passed)
+        missing = (
+            ", ".join(k for k, g in fit.gates.items() if not g.passed)
+            if root
+            else "see rank 0"
+        )
         raise SystemExit(
             f"{stage} exhausted its budget. Not ready: {missing}. See {out / 'metrics.jsonl'}"
         )

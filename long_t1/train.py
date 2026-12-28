@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 
+from . import parallel
 from .experiment import record_run
 from .isaac.staged import tune_lr
 from .ppo import PPOConfig, update
@@ -234,6 +235,11 @@ def main(argv=None, *, isaac=False):
 def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None):
     train = cfg["train"]
     n, steps, device = train["num_envs"], train["steps"], train["device"]
+    root = parallel.rank() == 0
+    world = parallel.world_size()
+    total_n = n * world
+    if world > 1 and not cfg.get("precision_stage"):
+        raise ValueError("Use precision_train for distributed training")
     latest = out / "latest.pt"
     physics = "MuJoCo-CPU"
     if cfg["backend"] == "isaaclab":
@@ -274,12 +280,16 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         source = ckpt if initial_odom is None else {"config": cfg, "gru_odom": initial_odom}
         schema = cfg.get("gru_odom", {}).get("schema")
         runtime = attach_odom(task.odom, source, create=source is None, schema=schema)
+        if parallel.active():
+            parallel.sync_module(runtime.model)
         if readiness is not None:
             task.camera.total_steps = cfg.get("camera_ticks", 0)
             if readiness.stage == "park":
                 from .isaac.park_course import ParkCourse
 
-                task.park_course = park_course = ParkCourse(task.levels)
+                task.park_course = park_course = ParkCourse(
+                    task.levels, brake_drill=cfg.get("park_practice", {}).get("brake_drill", False)
+                )
         if cfg["gru_odom"].get("joint"):
             if schema == FMN_SCHEMA:
                 from .fmn_supervision import FmnSupervisor
@@ -300,6 +310,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         from .isaac.mixed_odom import Handover
         if supervisor is None or not task.mixed:
             raise ValueError("Mixed training requires joint odometry and the mixed Manager task")
+        if parallel.active():
+            task.defer_curriculum = True
         scene_levels = task.levels
         env.curriculum.mix_iteration = start + 1
         if readiness is None:
@@ -311,17 +323,19 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             runtime.episode_gain = runtime.hidden.new_full((n,), runtime.gain)
     if "toy" in cfg:
         cfg["toy_outcome_schema"] = "settled-v1"
-    out.mkdir(exist_ok=True, parents=True)
-    experiment = record_run(
-        out, cfg, start, train["iterations"], baseline="risk",
-        curriculum=env.curriculum, resume=ckpt is not None,
-    )
-    if experiment:
-        print(f"experiment={experiment['experiment_id']} method={experiment['method']} "
-              f"stage={experiment['stage']} revision={experiment['git']['commit']}", flush=True)
-    write_json(out / f"settings_{start:07d}.json", cfg)
+    experiment = None
+    if root:
+        out.mkdir(exist_ok=True, parents=True)
+        experiment = record_run(
+            out, cfg, start, train["iterations"], baseline="risk",
+            curriculum=env.curriculum, resume=ckpt is not None,
+        )
+        if experiment:
+            print(f"experiment={experiment['experiment_id']} method={experiment['method']} "
+                  f"stage={experiment['stage']} revision={experiment['git']['commit']}", flush=True)
+        write_json(out / f"settings_{start:07d}.json", cfg)
     print(f"device={device} physics={physics} camera=tof_main "
-          f"resolution={camera['width']}x{camera['height']} n={n} H={steps} hidden={model.hidden} "
+          f"rank={parallel.rank()}/{world} global_n={total_n} resolution={camera['width']}x{camera['height']} n={n} H={steps} hidden={model.hidden} "
           f"parameters={sum(p.numel() for p in model.parameters()):,}", flush=True)
     obs = on_device(env.reset(), device)
     if mixed:
@@ -350,6 +364,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             )
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
+        if world > 1:
+            torch.distributed.barrier()
         t1 = time.perf_counter()
         # Do not train the field to predict constant "safe" on empty courses.
         # Empty stages only advance, so ending a rollout in one implies all
@@ -379,22 +395,27 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             metrics.update(ppo_s=round(after_ppo-t1, 5), odo_update_s=round(t2-after_ppo, 5))
         if timings is not None:
             metrics.update(timings.metrics())
-        metrics.update(collect_samples_per_s=round(n*steps/(t1-t0),1),
-                       update_samples_per_s=round(n*steps/(t2-t1),1))
+        if world > 1:
+            metrics.update(world_size=world, num_envs_per_rank=n, global_num_envs=total_n)
+            metrics["accepted_samples"] *= world
+        metrics.update(collect_samples_per_s=round(total_n*steps/(t1-t0),1),
+                       update_samples_per_s=round(total_n*steps/(t2-t1),1))
         # Null means no rejected minibatch. Older logs may omit the fields entirely.
         for key in ("stop_kl", "stop_exact_kl", "stop_kl_top_share"):
             metrics.setdefault(key, None)
-        all_records = records
-        if park_course is not None:
+        all_records = records = parallel.gather_episodes(records, n, device)
+        if park_course is not None and root:
             records = park_course.update(all_records, metrics)
         if mixed:
-            records = mixed_metrics(metrics, all_records, scene_levels, it)
+            if world > 1 and root:
+                parallel.record_mixed(task, all_records)
+            records = mixed_metrics(metrics, all_records, parallel.global_levels(scene_levels), it)
             if readiness is None:
                 gate.finish(runtime, metrics, records, env.curriculum.toy_count, cfg)
-        metrics.update(iteration=it, samples=n*steps, episodes=len(records),
-                       num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
+        metrics.update(iteration=it, samples=total_n*steps, episodes=len(records),
+                       num_envs=total_n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
-                       update_s=round(t2-t1, 4), samples_per_s=round(n*steps/(t2-t0), 1),
+                       update_s=round(t2-t1, 4), samples_per_s=round(total_n*steps/(t2-t0), 1),
                        foothold_control=cfg.get("foothold_control", "free"))
         summary = torch.stack((batch[5][..., 0].mean(), batch[5][..., 1].mean(),
                                batch[0]["grid"][:, :, 1].mean(), batch[0]["timing"][..., 1].mean(),
@@ -418,6 +439,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             if readiness is not None:
                 summary = torch.cat((summary, batch[0]["_toy_mask"].sum().reshape(1)))
                 keys += ("precision_toy_frames",)
+        summary = parallel.rollout_summary(summary, keys)
         metrics.update(zip(keys, summary.tolist(), strict=True))
         if cfg.get("foothold_control") == "spatial":
             # The second channel includes remembered evidence in this mode.
@@ -466,7 +488,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
 
                 metrics.update(aggregate(records))
         passed = False
-        if readiness is not None:
+        if readiness is not None and root:
             for key in ("actor_control", "actor_variant", "actor_condition_width", "field_gain", "warmup_schema"):
                 if key in cfg:
                     metrics[key] = cfg[key]
@@ -474,19 +496,21 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             formal = [] if metrics["precision_short_goal"] else records
             passed = readiness.update(formal, metrics)
             cfg["precision_gate"] = readiness.snapshot()
-        if all_records:
-            append_episodes(out / "episodes.jsonl", it, all_records)
-        print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
-        if passed or it % train["save_every"] == 0 or it == end:
-            if "toy" in cfg:
-                cfg["camera_ticks"] = env.env.command_manager.get_term("goal").state.camera.total_steps
-            save(latest, cfg, it, model, optimizer, env.curriculum,
-                 gru_odom=supervisor.checkpoint() if supervisor is not None else odom_saved)
-            if passed:
-                save(out / "passed.pt", cfg, it, model, optimizer, env.curriculum,
-                     gru_odom=supervisor.checkpoint())
-                if readiness.stage != "field":
-                    break
+        if root:
+            if all_records:
+                append_episodes(out / "episodes.jsonl", it, all_records)
+            print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
+            if passed or it % train["save_every"] == 0 or it == end:
+                if "toy" in cfg:
+                    cfg["camera_ticks"] = env.env.command_manager.get_term("goal").state.camera.total_steps
+                save(latest, cfg, it, model, optimizer, env.curriculum,
+                     gru_odom=supervisor.checkpoint() if supervisor is not None else odom_saved)
+                if passed:
+                    save(out / "passed.pt", cfg, it, model, optimizer, env.curriculum,
+                         gru_odom=supervisor.checkpoint())
+        passed = parallel.finish_iteration(passed, park_course, env.curriculum)
+        if passed and readiness.stage != "field":
+            break
         del batch, policy_snapshot
 
 

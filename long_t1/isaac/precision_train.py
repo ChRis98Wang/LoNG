@@ -2,6 +2,8 @@
 
 import argparse
 import math
+import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -41,8 +43,15 @@ def parse(argv=None):
         help="Maximum joint event and K Lead rollouts",
     )
     p.add_argument("--device", default="cuda:0")
+    p.add_argument("--gpus", help="One shared policy on a single host, e.g. 1,3,4,5")
     p.add_argument(
-        "--num-envs", type=int, help="Override all stages (default 608 empty, 544 toy)"
+        "--brake-drill",
+        action="store_true",
+        help="Draw 25%% extra-close practice goals during Brake. Excluded from gates.",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Print launch commands only")
+    p.add_argument(
+        "--num-envs", type=int, help="Environments PER GPU (default 608 empty, 544 toy)"
     )
     p.add_argument(
         "--iterations",
@@ -65,6 +74,8 @@ def parse(argv=None):
         p.error("--through precedes --stage")
     if a.variant and (a.through or a.stage) != "field":
         p.error("--variant selects field inputs only")
+    if a.brake_drill and a.stage != "park":
+        p.error("--brake-drill applies only when starting at Park")
     if a.stage == "park" and a.source:
         p.error("Park must start from scratch")
     if (
@@ -75,6 +86,22 @@ def parse(argv=None):
         p.error("Invalid training parameters")
     if a.num_envs is not None and a.num_envs < 2:
         p.error("GRU supervision needs train and held-out environments")
+    worker = "LOCAL_RANK" in os.environ or int(os.environ.get("WORLD_SIZE", "1")) > 1
+    if worker and (a.gpus is not None or a.through or a.dry_run):
+        p.error(
+            "External torchrun launches one stage at a time without --gpus or --through"
+        )
+    if a.gpus is not None:
+        ids = [x.strip() for x in a.gpus.split(",")]
+        if (
+            len(ids) < 2
+            or any(not x.isascii() or not x.isdecimal() for x in ids)
+            or len({int(x) for x in ids}) != len(ids)
+        ):
+            p.error("--gpus needs two or more distinct GPU indices")
+        if a.device not in ("cuda", "cuda:0"):
+            p.error("Use --gpus alone to select CUDA devices")
+        a.gpus = ",".join(str(int(x)) for x in ids)
     return a
 
 
@@ -126,6 +153,8 @@ def settings(a):
 
         cfg["park_reward"] = "park-v3"
         cfg["park_practice"] = practice_settings()
+        if a.brake_drill:
+            cfg["park_practice"]["brake_drill"] = True
         # Only the initial Gaussian changes. PPO still learns its variance.
         cfg["train"]["initial_std"] = 0.16
     if spatial:
@@ -328,6 +357,7 @@ def transfer(cfg, model, parent):
 def train_stage(a):
     import torch
 
+    from .. import parallel
     from ..run import make_model, setup
     from ..train import run
     from .env import PPOAdapter
@@ -336,7 +366,19 @@ def train_stage(a):
 
     cfg = settings(a)
     out = a.root / a.stage
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+    root = parallel.rank() == 0
+    if parallel.active():
+        parallel.validate_workers(dict(vars(a), device=torch.device(a.device).type))
+        n = cfg["train"]["num_envs"]
+        cfg["distributed"] = {
+            "world_size": parallel.world_size(),
+            "num_envs_per_rank": n,
+            "global_num_envs": n * parallel.world_size(),
+            "base_seed": a.seed,
+        }
+        cfg["train"]["seed"] = a.seed + parallel.rank()
+    occupied = root and out.exists() and (not out.is_dir() or any(out.iterdir()))
+    if parallel.broadcast_state(occupied):
         raise FileExistsError(f"Refusing to overwrite {out}")
     setup(a.device, cfg["train"]["threads"], a.seed)
     model = make_model(cfg, a.device)
@@ -356,9 +398,13 @@ def train_stage(a):
             controller.eval().requires_grad_(False)
         del parent
     # Changing input width must not advance environment/action sampling RNG.
-    torch.manual_seed(a.seed)
-    out.mkdir(parents=True, exist_ok=True)
-    with launch_toy(cfg, a.seed) as raw:
+    parallel.sync_module(model)
+    parallel.sync_module(controller)
+    seed = cfg["train"]["seed"]
+    torch.manual_seed(seed)
+    if root:
+        out.mkdir(parents=True, exist_ok=True)
+    with launch_toy(cfg, seed) as raw:
         if controller is not None:
             from .precision_warmup import warmup
 
@@ -375,7 +421,9 @@ def train_stage(a):
             None,
             initial_odom=initial_odom,
         )
-    if not a.smoke and not (out / "passed.pt").is_file():
+    if not a.smoke and not parallel.broadcast_state(
+        root and (out / "passed.pt").is_file()
+    ):
         raise SystemExit(
             f"{a.stage} reached the iteration cap without passing. Check {out / 'metrics.jsonl'}."
         )
@@ -383,26 +431,54 @@ def train_stage(a):
 
 def main(argv=None):
     a = parse(argv)
-    if not a.through:
-        return train_stage(a)
+    if not (a.through or a.gpus or a.dry_run):
+        if int(os.environ.get("WORLD_SIZE", "1")) == 1:
+            return train_stage(a)
+        from ..parallel import workers
+
+        with workers(a.device) as a.device:
+            return train_stage(a)
     # Newton and Isaac Lab own process-global state. Release it between stages.
-    stages = STAGES[STAGES.index(a.stage) : STAGES.index(a.through) + 1]
+    stages = STAGES[STAGES.index(a.stage) : STAGES.index(a.through or a.stage) + 1]
     for stage in stages:
         options = dict(
             vars(a),
             through=None,
+            gpus=None,
+            dry_run=False,
+            brake_drill=a.brake_drill and stage == "park",
             variant=a.variant if stage == "field" else None,
             stage=stage,
             source=a.source if stage == a.stage else None,
         )
-        cmd = [sys.executable, "-u", "-m", "long_t1.isaac.precision_train"]
+        cmd = [sys.executable, "-u"]
+        if a.gpus:
+            count = len(a.gpus.split(","))
+            cmd.extend(
+                [
+                    "-m",
+                    "torch.distributed.run",
+                    "--standalone",
+                    f"--nproc-per-node={count}",
+                ]
+            )
+        cmd.extend(["-m", "long_t1.isaac.precision_train"])
         for key, value in options.items():
             if value is None or value is False:
                 continue
             cmd.append("--" + key.replace("_", "-"))
             if value is not True:
                 cmd.append(str(value))
-        subprocess.run(cmd, check=True)
+        if a.dry_run:
+            prefix = f"CUDA_VISIBLE_DEVICES={a.gpus} " if a.gpus else ""
+            print(prefix + shlex.join(cmd))
+            continue
+        if a.gpus:
+            subprocess.run(
+                cmd, check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=a.gpus)
+            )
+        else:
+            subprocess.run(cmd, check=True)
         if (
             stage != stages[-1]
             and not a.smoke

@@ -57,12 +57,21 @@ def record_walk(row):
 class ParkCourse:
     """Advance only at rollout boundaries. Each lane changes on its next reset."""
 
-    def __init__(self, levels):
+    def __init__(self, levels, *, brake_drill=False):
         self.lanes = torch.full_like(levels, -1)
+        self.brake_drill = brake_drill
         self.phase = "walk"
         self.window = Counter()
         self.streak = 0
         self.last = {}
+
+    def brake_goals(self, rnd_x, yaw):
+        """Split one uniform draw per reset, preserving both conditional uniforms."""
+        if not self.brake_drill:
+            return 0.65 + rnd_x, yaw * 0.08
+        drill = rnd_x < 0.25
+        x = torch.where(drill, 0.20 + rnd_x, 0.65 + (rnd_x - 0.25) / 0.75)
+        return x, torch.where(drill, yaw * 0.025, yaw * 0.08)
 
     def reset(self, state, ids):
         # Called after the default deadline and DR (including the next push)
@@ -76,12 +85,25 @@ class ParkCourse:
             state.limit[ids] = round(BRAKE_SECONDS / DT)
 
     def update(self, records, metrics):
-        """Keep all episode logs, exclude stragglers from current phase metrics."""
+        """Keep raw rows and count stale lanes separately from current practice."""
         rows = [r for r in records if r["park_phase"] == self.phase]
+        excluded = len(records) - len(rows)
+        if self.brake_drill:
+            # Tag stale brake lanes too, but never count them a second time.
+            for r in records:
+                r["park_drill"] = r["park_phase"] == "brake" and r["goal_x_m"] < 0.55
+            drills = [r for r in rows if r["park_drill"]]
+            rows = [r for r in rows if not r["park_drill"]]
+            metrics.update(
+                park_drill_episodes=len(drills),
+                park_drill_settled=sum(
+                    r["settled"] and r["reason"] == "success" for r in drills
+                ),
+            )
         ticks = sum(r["pose_ticks"] for r in rows)
         metrics.update(
             park_phase=self.phase,
-            park_excluded_episodes=len(records) - len(rows),
+            park_excluded_episodes=excluded,
             precision_short_goal=self.phase != "full",
             park_pose_ticks=ticks,
             park_pose_rate=ratio(sum(r["pose_ticks"] > 0 for r in rows), len(rows)),
