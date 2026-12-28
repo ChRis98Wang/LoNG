@@ -60,6 +60,7 @@ def evaluate(
         raise ValueError("expected a .json result file")
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
+    cfg.pop("warmup_stage", None)  # Evaluation uses its own independent layout bank.
     if cfg.get("leg_trial") == "precision" and scene not in BOOTSTRAP_SCENES:
         raise ValueError("Commanded foothold test needs an empty scene such as toy_empty_full")
     if expected_iteration is not None and data["iteration"] != expected_iteration:

@@ -9,7 +9,7 @@ from torch.distributions import Independent, Normal
 from torch.nn import functional as F
 
 from .angles import safe_atan2
-from .foot_head import LEAD, RISK, condition, condition_width, mirror_condition
+from .foot_head import CORE, LEAD, RISK, condition, condition_width, mirror_condition
 from .lock import LockedPlacementHead, mirror_route
 from .placement import PlacementHead
 
@@ -360,6 +360,13 @@ class LoNG(nn.Module):
         y, recurrent = self.cell.sequence(seq, initial, done.repeat(1, 2))
         return y.chunk(2, 1), mid.chunk(2), recurrent.chunk(2, 1), mirror
 
+    def _foot_mean(self, y, features):
+        # Ramp only the optional Field channels. Preserve the unscaled lock
+        # and rollout snapshots so replay applies the same gain exactly once.
+        if self.actor_variant != "target" and self.placement.field_gain != 1.0:
+            features = torch.cat((features[..., :CORE], features[..., CORE:] * self.placement.field_gain), -1)
+        return self.policy_head(torch.cat((y, features), -1))
+
     def _heads(self, y, mid, recurrent, obs, state, done, *, replay=None, trace=None):
         if self.actor_variant:
             if "foot_condition" in obs and replay is None:
@@ -373,7 +380,7 @@ class LoNG(nn.Module):
                 self.actor_variant, self.placement, obs, state, done, placement, route,
                 lock, self._lead_logits,
             )
-            mean = self.policy_head(torch.cat((y, self._actor_condition), -1))
+            mean = self._foot_mean(y, self._actor_condition)
             if trace is not None:
                 if getattr(self.placement, "event", None) is not None:
                     self.placement.collection_logits = placement[0, ..., 50:].detach()
@@ -455,7 +462,7 @@ class LoNG(nn.Module):
         self._seq_risk_logits = risk_logits
         if self.actor_variant:
             reflected_input = mirror_condition(self._actor_condition, self.actor_variant)
-            reflected = self.policy_head(torch.cat((other, reflected_input), -1))
+            reflected = self._foot_mean(other, reflected_input)
         elif self.locked:
             # The reflected branch optimizes symmetry only. Its route is
             # fixed, so the predictive MLP and local convolutions are unused.

@@ -115,6 +115,11 @@ def make_model(cfg, device):
         if cfg.get("precision_schema") != COURSE_SCHEMA or stage not in TRIAL or TRIAL[stage] != trial:
             raise ValueError("Incompatible Precision stage and placement head")
         model.precision_stage = model.placement.precision_stage = stage
+        if stage == "field":
+            gain = float(cfg.get("field_gain", 1.0))
+            if not 0.0 <= gain <= 1.0:
+                raise ValueError("Invalid event and actor conditioning gain")
+            model.placement.field_gain = gain
         if stage in ("park", "place"):
             model.placement.predict = None
         if stage == "park":

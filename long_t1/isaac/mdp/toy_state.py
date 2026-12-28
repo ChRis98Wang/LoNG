@@ -81,8 +81,11 @@ class T1ToyState(T1State):
         scene = settings["toy"].get("scene", {})
         randomized = scene.get("random_shapes", False)
         variant = scene.get("layout_variant", -1)
+        warmup = settings.get("warmup_stage") in ("geometry", "predict")
+        if warmup and not randomized:
+            raise ValueError("Warmup requires random_shapes for held-out layouts")
         if randomized:
-            self.layouts = EpisodeLayouts(self.num_envs, self.device, key, variant)
+            self.layouts = EpisodeLayouts(self.num_envs, self.device, key, variant, warmup=warmup)
         y, boxes, count = physical_courses(key, cfg.layout_seed, random_shapes=randomized, variant=variant)
         offsets = torch.zeros(count, 3)
         offsets[:, 1] = torch.from_numpy(y)

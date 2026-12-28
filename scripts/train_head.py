@@ -1,4 +1,4 @@
-"""Preview or launch this host's Precision Field comparisons from one Memory checkpoint.
+"""Preview or launch this host's Precision Field comparisons from one Predict checkpoint.
 
 Run with python -m scripts.train_head from the repository root. Preview is
 read-only and needs neither a trained checkpoint nor a GPU.
@@ -24,9 +24,9 @@ CARDS = {
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, choices=CARDS)
-    parser.add_argument("--root", type=Path, default=Path("runs/head"))
+    parser.add_argument("--root", type=Path, default=Path("runs/warm"))
     parser.add_argument(
-        "--source", type=Path, help="Default ROOT/common/memory/passed.pt"
+        "--source", type=Path, help="Default ROOT/common/predict/passed.pt"
     )
     parser.add_argument("--only", choices=precision_train.VARIANTS, nargs="+")
     parser.add_argument("--num-envs", type=int, default=544)
@@ -41,14 +41,14 @@ def main(argv=None):
     if args.num_envs < 4 or args.num_envs % 4:
         parser.error("--num-envs must be a positive multiple of 4")
     root = args.root.expanduser().resolve()
-    source = (args.source or root / "common/memory/passed.pt").expanduser().resolve()
+    source = (args.source or root / "common/predict/passed.pt").expanduser().resolve()
     if args.launch:
         import torch
 
         from long_t1.run import make_model
 
         with source.open("rb") as stream:
-            print("Memory SHA256", hashlib.file_digest(stream, "sha256").hexdigest())
+            print("Predict SHA256", hashlib.file_digest(stream, "sha256").hexdigest())
         parent = torch.load(source, map_location="cpu", weights_only=True)
 
     jobs = []

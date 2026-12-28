@@ -47,6 +47,8 @@ def build(variant, stage="field"):
     args = precision_train.parse(flags)
     cfg = precision_train.settings(args)
     cfg["train"].update(hidden=32, num_envs=2, epochs=1, minibatches=1, device="cpu")
+    if stage == "field":
+        cfg["field_gain"] = 1.0  # Exercise the fully active post-ramp actor.
     torch.manual_seed(23)
     model = make_model(cfg, "cpu")
     with torch.no_grad():

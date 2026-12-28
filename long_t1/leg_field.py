@@ -41,6 +41,7 @@ class LegPlacementHead(LockedPlacementHead):
             nn.init.zeros_(self.context.bias)
             self.register_buffer("support", torch.zeros(4, N_GRID, dtype=torch.long))
         self.event_ranking = True
+        self.field_gain = 1.0
         self.collection_logits = None
 
     def scores(self, y, obs):
@@ -71,7 +72,7 @@ class LegPlacementHead(LockedPlacementHead):
             # executed offset cannot become safe by extrapolating the event head.
             risk = raw[..., 2 * N_GRID :].sigmoid()
             weight = self.support.float() / (self.support.float() + 64.0)
-            score = score + weight * (risk - path).clamp_min(0.0)
+            score = score + self.field_gain * weight * (risk - path).clamp_min(0.0)
         idx = score.masked_fill(~safe, torch.inf).argmin(-1)
         conf = (gap / 0.02).clamp(0, 1)
         gate = conf.gather(-1, idx.unsqueeze(-1)).squeeze(-1) * safe.any(-1)

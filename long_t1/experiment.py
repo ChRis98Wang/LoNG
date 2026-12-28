@@ -48,11 +48,15 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         method = "leg19-" + cfg["leg_trial"]
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": ("T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
+        "experiment_id": ("T1-20261228-WARM" if cfg.get("warmup_schema") else "T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
                           if precision else EXPERIMENT_ID if staged else "legacy"),
         "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
-        "method": (f"precision-{precision}-{cfg['actor_variant']}" if cfg.get("actor_variant")
+        "warmup_stage": cfg.get("warmup_stage"),
+        "warmup_schema": cfg.get("warmup_schema"),
+        "warmup_limit": cfg.get("warmup_limit"),
+        "warmup_gates": cfg.get("warmup_gates"),
+        "method": (f"warmup-{cfg['warmup_stage']}" if cfg.get("warmup_stage") else f"precision-{precision}-{cfg['actor_variant']}" if cfg.get("actor_variant")
                    else "precision20-" + precision if precision else method),
         "actor_control": cfg.get("actor_control"),
         "actor_variant": cfg.get("actor_variant"),

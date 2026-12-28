@@ -71,7 +71,30 @@ PRECISION_SNAPSHOTS = {
     "precision_gate_coverage", "precision_gate_clean", "precision_gate_evidence",
     "precision_gate_odo_ratio",
 }
+# Warm-up statistics are snapshots of validation windows, never per-step counts.
+# Keep this allowlist independent of torch for CPU-only monitoring hosts.
+WARMUP_KINDS = {"geometry": ("geometry",), "predict": ("event", "lead")}
+WARMUP_STATUS = ("training", "passed", "exhausted", "smoke")
+WARMUP_COMMON = ("windows", "passed", "pending", "updates", "iteration", "iterations",
+                 "positive", "negative", "brier", "loss")
+WARMUP_METRICS = {
+    kind: {f"warmup_{kind}_{k}" for k in WARMUP_COMMON + extra}
+    for kind, extra in (
+        ("geometry", ("known", "rear_known", "gap_mae_mm", "safe_recall", "unsafe_recall")),
+        ("event", ("train_count", "rate", "predicted", "skill", "lift")),
+        ("lead", ("train_count", "rate", "predicted", "skill", "lift")),
+    )
+}
+WARMUP_BASE = {"warmup_passed", "warmup_limit", "warmup_holdout_envs"}
+WARMUP_SNAPSHOTS = WARMUP_BASE.union(*WARMUP_METRICS.values())
+WARMUP_RUN = {
+    "iteration", "samples", "episodes", "num_envs", "steps", "collect_s", "update_s", "lr",
+    "odo_gain", "peak_cuda_mib", "peak_reserved_mib", "level", "toy_count",
+    "layout_seed", "random_shapes",
+}
 LAST = {
+    *WARMUP_SNAPSHOTS,
+    "field_gain",
     *MIX_SNAPSHOTS,
     *PRECISION_SNAPSHOTS,
     "level",
@@ -209,7 +232,7 @@ MEAN = {
 }
 COLUMNS = EPISODE | PEAK | LAST | SUM | WEIGHTED.keys() | MEAN | {"iteration", "accepted_samples"}
 # Gate and actor metadata are validated together with their settings defaults.
-ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS - ACTOR_FIELDS
+ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS - WARMUP_SNAPSHOTS - ACTOR_FIELDS - {"field_gain"}
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
 STAGES = ("walk", "brake", "full", "toys")
@@ -239,6 +262,11 @@ def precision_fields(raw, params):
         return {}
     defaults = params if stage == params.get("precision_stage") else {}
     fields = {"precision_stage": stage}
+    if raw.get("warmup_schema", defaults.get("warmup_schema")) == "heldout-l0-v1":
+        fields["warmup_schema"] = "heldout-l0-v1"
+    gain = raw.get("field_gain")
+    if stage == "field" and type(gain) in (int, float) and 0 <= gain <= 1:
+        fields["field_gain"] = gain
     for key in PRECISION_SNAPSHOTS:
         # An explicit null means the measurement is unavailable, even if a
         # previous checkpoint recorded a value in settings.
@@ -270,8 +298,39 @@ def actor_fields(raw, params):
     return fields
 
 
+def warmup_fields(raw, params):
+    stage = raw.get("warmup_stage", params.get("warmup_stage"))
+    if stage not in ("geometry", "predict"):
+        return {}
+    # Never use a previous checkpoint's validation state to grant clearance.
+    result = {"warmup_stage": stage}
+    if raw.get("warmup_status") in WARMUP_STATUS:
+        result["warmup_status"] = raw["warmup_status"]
+    keys = WARMUP_BASE.union(*(WARMUP_METRICS[k] for k in WARMUP_KINDS[stage]))
+    for key in keys:
+        default = params.get(key) if key == "warmup_limit" and stage == params.get("warmup_stage") else None
+        value = raw.get(key, default)
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            continue
+        if key.endswith("_passed"):
+            if value in (0, 1):
+                result[key] = int(value)
+        elif isinstance(value, bool) or (value < 0 and not key.endswith("_skill")):
+            continue
+        elif key.endswith(("_limit", "_envs", "_windows", "_pending", "_updates", "_iteration", "_iterations",
+                           "_positive", "_negative", "_train_count")):
+            if int(value) == value:
+                result[key] = int(value)
+        elif value <= 1 or key.endswith(("_loss", "_mm", "_lift")):
+            result[key] = float(value)
+    return result
+
+
 def course_fields(raw, params=None):
     params = params or {}
+    warmup = warmup_fields(raw, params)
+    if warmup:
+        return {**scene_fields(raw, params), **warmup}
     return {
         **scene_fields(raw, params),
         **precision_fields(raw, params),
@@ -340,7 +399,7 @@ def latest_course(path):
                 if (
                     ACTOR_FIELDS.issubset(raw)
                     and PRECISION_SNAPSHOTS.issubset(raw)
-                    and "precision_stage" in raw
+                    and "warmup_schema" in raw and "precision_stage" in raw
                     and "stage" in raw
                     and (raw["stage"] != "toys" or "mixed_course" in raw)
                 ):
@@ -391,6 +450,7 @@ def settings(directory):
             params["spatial_ttl_s"] = config.get("spatial_ttl_s")
             params["leg_trial"] = config.get("leg_trial")
             params.update(precision_fields(config, {}))
+            params.update(warmup_fields(config, {}))
             params.update(actor_fields(config, {}))
             toy = config.get("toy", {})
             scene = toy.get("scene", {}).get("name")
@@ -463,6 +523,7 @@ class Log:
         self.leg_trial = None
         self.precision_stage = None
         self.actor = {}
+        self.warmup = {}
 
     def read(self):
         st = self.path.stat()
@@ -501,15 +562,23 @@ class Log:
                     continue
                 j = bisect_left(starts, it)
                 params, self.target = configs[starts[j - 1]] if j else ({}, None)
-                enrich(row, params)
+                course = course_fields(raw, params)
+                self.warmup = {k: course.pop(k) for k in ("warmup_stage", "warmup_status") if k in course}
+                if self.warmup:
+                    # These jobs use the same base config as Memory/Field, but never run PPO.
+                    row = {k: row.get(k, params.get(k)) for k in WARMUP_RUN
+                           if isinstance(row.get(k, params.get(k)), (float, int))
+                           and math.isfinite(row.get(k, params.get(k)))}
+                    self.target = course.get("warmup_limit", self.target)
+                else:
+                    enrich(row, params)
                 if raw.get("scene") in FIXED_SCENES:
                     row["curriculum_fixed"] = 1
-                course = course_fields(raw, params)
                 stage = course.pop("stage", None)
                 self.precision_stage = course.pop("precision_stage", None)
                 self.actor = {
                     key: course.pop(key)
-                    for key in ("actor_control", "actor_variant")
+                    for key in ("actor_control", "actor_variant", "warmup_schema")
                     if key in course
                 }
                 row.update(course)
@@ -524,11 +593,12 @@ class Log:
                         self.segments.pop()
                 run_start = starts[j - 1] if j else None
                 trial = raw.get("leg_trial", params.get("leg_trial"))
-                self.leg_trial = trial if trial in ("precision", "geometry", "field") else None
+                self.leg_trial = trial if not self.warmup and trial in ("precision", "geometry", "field") else None
                 # The controller changes LR per rollout. These are not restarts.
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
                     run_start, stage, self.leg_trial, self.precision_stage,
+                    self.warmup.get("warmup_stage"), row.get("warmup_limit"),
                     self.actor, row.get("actor_condition_width"),
                     self.precision_stage == "park" and row.get("precision_short_goal") == 1,
                     row.get("level") if row.get("curriculum_fixed") else None,
@@ -638,6 +708,7 @@ class Log:
         if self.precision_stage:
             summary["precision_stage"] = self.precision_stage
         summary.update(self.actor)
+        summary.update(self.warmup)
         summary.update(
             begin=int(self.iters[start]),
             rows=end - start,
@@ -647,8 +718,9 @@ class Log:
             mixed=start < current,
             current_begin=int(self.iters[current]),
         )
-        for k in ("stop_kl", "first_kl", "kl_stop", "profile_env_ms"):
-            summary[k + "_n"] = sum(map(math.isfinite, self.columns[k][start:end]))
+        if not self.warmup:
+            for k in ("stop_kl", "first_kl", "kl_stop", "profile_env_ms"):
+                summary[k + "_n"] = sum(map(math.isfinite, self.columns[k][start:end]))
         # A few extreme likelihood ratios can dominate a mean KL.
         rejected = sorted(
             v for v in self.columns["stop_kl"][start:end] if math.isfinite(v)

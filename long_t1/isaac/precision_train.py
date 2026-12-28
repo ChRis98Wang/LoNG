@@ -6,7 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .precision_course import REQUIRED, SCHEMA, STAGES, TRIAL, VARIANTS, qualifies
+from .precision_course import REQUIRED, SCHEMA, TRIAL, VARIANTS, qualifies
+
+STAGES = ("park", "place", "geometry", "memory", "predict", "field")
+WARMUPS = {"geometry": "memory", "predict": "field"}
+WARMUP_SCHEMA = "heldout-l0-v1"
 
 
 def parse(argv=None):
@@ -24,12 +28,27 @@ def parse(argv=None):
         "--through", choices=STAGES, help="Last stage, inclusive. Never skip a gate."
     )
     p.add_argument("--source", type=Path, help="Default is ROOT/PREVIOUS/passed.pt")
+    p.add_argument(
+        "--geometry-limit",
+        type=int,
+        default=500,
+        help="Maximum frozen geometry rollouts",
+    )
+    p.add_argument(
+        "--predict-limit",
+        type=int,
+        default=1000,
+        help="Maximum joint event and K Lead rollouts",
+    )
     p.add_argument("--device", default="cuda:0")
     p.add_argument(
         "--num-envs", type=int, help="Override all stages (default 608 empty, 544 toy)"
     )
     p.add_argument(
-        "--iterations", type=int, default=50000, help="Per-stage limit, not a promotion"
+        "--iterations",
+        type=int,
+        default=50000,
+        help="Per PPO stage. Warm-ups have their own limits.",
     )
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--layout-seed", type=int, default=2026)
@@ -48,7 +67,11 @@ def parse(argv=None):
         p.error("--variant selects field inputs only")
     if a.stage == "park" and a.source:
         p.error("Park must start from scratch")
-    if min(a.iterations, a.epochs, a.minibatches) < 1 or not 0 < a.lr < math.inf:
+    if (
+        min(a.iterations, a.epochs, a.minibatches, a.geometry_limit, a.predict_limit)
+        < 1
+        or not 0 < a.lr < math.inf
+    ):
         p.error("Invalid training parameters")
     if a.num_envs is not None and a.num_envs < 2:
         p.error("GRU supervision needs train and held-out environments")
@@ -65,8 +88,12 @@ def settings(a):
         load_settings,
     )
 
-    stage = a.stage
-    variant = (a.variant or "full") if stage == "field" else "target"
+    stage = WARMUPS.get(a.stage, a.stage)
+    variant = (
+        (a.variant or "full")
+        if a.stage == "field"
+        else ("full" if a.stage == "predict" else "target")
+    )
     spatial = stage in ("memory", "field")
     package = Path(__file__).resolve().parents[1]
     path = package / "configs" / "toy_isaac.yaml"
@@ -79,6 +106,7 @@ def settings(a):
     cfg.update(
         actor_schema="t1-odo-z-v1",
         actor_control=CONTROL,
+        warmup_schema=WARMUP_SCHEMA,
         actor_variant=variant,
         actor_condition_width=condition_width(variant),
         leg_trial=TRIAL[stage],
@@ -117,37 +145,88 @@ def settings(a):
         minibatches=batches,
         iterations=min(3, a.iterations) if a.smoke else a.iterations,
     )
+    if a.stage == "field":
+        cfg.update(field_gain=0.0, field_ramp=200)
+    if a.stage in WARMUPS:
+        # A distinct bank for each warm-up. Never validate a predictor on
+        # the layouts used to fit its upstream motion policy.
+        geom = a.stage == "geometry"
+        limit = a.geometry_limit if geom else a.predict_limit
+        seed = a.layout_seed + (10001 if geom else 20001)
+        cfg.update(warmup_stage=a.stage, warmup_limit=limit)
+        cfg["toy"]["scene"].update(
+            name="toy_l0_4", layout_seed=seed, random_shapes=True, layout_variant=-1
+        )
+        cfg["isaac"]["layout_seed"] = seed
+        schedule.update(profile="fresh12", start_stage="toys", start_level=0)
+        cfg["gru_odom"]["joint"] = False
+        cfg["train"].update(
+            lr=1e-3 if geom else 3e-4,
+            epochs=1,
+            iterations=min(limit, a.iterations, 3) if a.smoke else limit,
+        )
     return cfg
+
+
+def _validate_warmups(cfg, previous, old):
+    from .warmup_gate import verified
+
+    required = {
+        "geometry": ("geometry",),
+        "memory": ("geometry",),
+        "predict": ("geometry", "event", "lead"),
+    }.get(previous, ())
+    if not required:
+        return
+    if old.get("warmup_schema") != WARMUP_SCHEMA:
+        raise ValueError(
+            "Missing compatible warm-up provenance. Start at geometry with a passed Place."
+        )
+    gates = old.get("warmup_gates", {})
+    if not cfg["precision_smoke"]:
+        for name in required:
+            gate = gates.get(name, {})
+            if not verified(name, gate):
+                raise ValueError(f"{name} warm-up did not pass its held-out gate")
+            current = previous == "geometry" or (
+                previous == "predict" and name != "geometry"
+            )
+            if current and gate["last"]["iteration"] > old.get("warmup_iteration", 0):
+                raise ValueError(f"Inconsistent {name} gate timestamp")
+    cfg.update(warmup_schema=WARMUP_SCHEMA, warmup_gates=dict(gates))
 
 
 def transfer(cfg, model, parent):
     """Copy an entire stage. Added actor inputs are initially neutral."""
     import torch
 
-    from ..foot_head import CONTROL, CORE, LEAD
+    from ..foot_head import CONTROL, CORE, LEAD, condition_width
 
-    stage = cfg["precision_stage"]
+    stage = cfg.get("warmup_stage", cfg["precision_stage"])
     if stage == "park":
         raise ValueError("Park has no parent")
     previous = STAGES[STAGES.index(stage) - 1]
     old = parent["config"]
-
+    base = WARMUPS.get(previous, previous)
     gate = old.get("precision_gate") or {}
     # The original Park had no residual controller. Only it can cross schemas.
     legacy = previous == "park" and not any(
         k in old for k in ("actor_control", "actor_variant", "actor_condition_width")
     )
+    variant = "full" if previous == "predict" else "target"
+
     if not legacy and (
         old.get("actor_control") != CONTROL
-        or old.get("actor_variant") != "target"
-        or old.get("actor_condition_width") != CORE
+        or old.get("actor_variant") != variant
+        or old.get("actor_condition_width") != condition_width(variant)
     ):
-        raise ValueError(f"Expected compatible {previous} with direct target head")
+        raise ValueError(f"Expected compatible {previous} with direct {variant} head")
     odom = parent.get("gru_odom") or {}
     if (
         old.get("precision_schema") != SCHEMA
-        or old.get("precision_stage") != previous
-        or old.get("leg_trial") != TRIAL[previous]
+        or old.get("precision_stage") != base
+        or old.get("warmup_stage") != (previous if previous in WARMUPS else None)
+        or old.get("leg_trial") != TRIAL[base]
         or old.get("actor_schema") != cfg["actor_schema"]
         or old.get("precision_smoke") != cfg["precision_smoke"]
         or old.get("robot") != cfg["robot"]
@@ -161,49 +240,72 @@ def transfer(cfg, model, parent):
         raise ValueError(
             f"Expected a compatible {previous} checkpoint with GRU weights"
         )
-    if not cfg["precision_smoke"] and (
-        gate.get("stage") != previous
-        or not gate.get("passed")
-        or gate.get("windows", 0) < REQUIRED
-        or not qualifies(previous, gate["last"])
-        or odom.get("updates", 0) < 1
-    ):
-        raise ValueError(f"{previous} did not pass its readiness gate")
-    expected = {
-        "place": set(),
-        "memory": {
+    if not cfg["precision_smoke"]:
+        if odom.get("updates", 0) < 1:
+            raise ValueError("Expected supervised GRU weights")
+        if previous in WARMUPS:
+            if parent["iteration"] != old.get("warmup_iteration"):
+                raise ValueError("Inconsistent warm-up checkpoint iteration")
+        elif (
+            gate.get("stage") != previous
+            or not gate.get("passed")
+            or gate.get("windows", 0) < REQUIRED
+            or not qualifies(previous, gate["last"])
+        ):
+            raise ValueError(f"{previous} did not pass its readiness gate")
+    _validate_warmups(cfg, previous, old)
+    if stage in WARMUPS and cfg["isaac"]["layout_seed"] == old["isaac"]["layout_seed"]:
+        raise ValueError("Warm-up layouts must differ from parent training layouts")
+    expected = set()
+    if stage == "geometry":
+        expected = {
             f"placement.{name}.{key}"
             for name in ("predict", "path", "local.0", "local.2")
             for key in ("weight", "bias")
-        },
-        "field": {
-            "placement.support",
-            "placement.event.weight",
-            "placement.event.bias",
-            "placement.context.weight",
-            "placement.context.bias",
-        },
-    }[stage]
-    if cfg["actor_variant"] in LEAD:
-        expected.update(("placement.lead.weight", "placement.lead.bias"))
+        }
+    if stage == "predict":
+        expected = {"placement.support"} | {
+            f"placement.{name}.{key}"
+            for name in ("event", "context", "lead")
+            for key in ("weight", "bias")
+        }
     target = model.state_dict()
     source = dict(parent["model"])
+    if stage == "field" and not cfg["precision_smoke"]:
+        support = source.get("placement.support")
+        if support is None or (support < 0).any() or not support.any():
+            raise ValueError("Predict requires training-lane execution support")
+    if stage == "field" and cfg["actor_variant"] not in LEAD:
+        # Only lead-enabled actors retain the shared warning weights.
+        for k in ("placement.lead.weight", "placement.lead.bias"):
+            if k not in source:
+                raise ValueError("Missing warmed K Lead head")
+            del source[k]
     if source.keys() - target.keys() or target.keys() - source.keys() != expected:
         raise ValueError("Unexpected actor or critic state change")
     if not all(torch.isfinite(p).all() for p in source.values()):
         raise ValueError("Nonfinite parent weights")
     first = "policy_head.0.weight"
-    width = model.hidden + (0 if legacy else CORE)
+    width = model.hidden + (0 if legacy else condition_width(variant))
     if source[first].shape != (model.hidden, width):
         raise ValueError("Wrong input width for parent actor")
+    if stage == "field":
+        # Predict used a frozen Memory actor. No trained feature columns may be lost.
+        width = model.hidden + CORE
+        if source[first][:, width:].count_nonzero():
+            raise ValueError("Predict checkpoint modified the frozen actor")
+        source[first] = source[first][:, :width]
     source[first] = torch.nn.functional.pad(
         source[first], (0, target[first].size(1) - width)
     )
-    # A neutral path logit refuses new locks until the swept head has learned.
-    # In field, zero support recovers exactly the memory-stage selector.
+    # Only initialize genuinely new heads. Never erase warm weights or support.
     for key in expected:
         if not key.startswith("placement.local.0."):
             target[key].zero_()
+    if stage == "predict":
+        # Conservative trainable priors keep the rare-event logits off the 50% plateau.
+        target["placement.event.bias"].fill_(math.log(0.05 / 0.95))
+        target["placement.lead.bias"].fill_(math.log(0.001 / 0.999))
     model.load_state_dict({**target, **source}, strict=True)
     cfg["camera_ticks"] = old.get("camera_ticks", 0)
     cfg["precision_source"] = {
@@ -229,7 +331,7 @@ def train_stage(a):
         raise FileExistsError(f"Refusing to overwrite {out}")
     setup(a.device, cfg["train"]["threads"], a.seed)
     model = make_model(cfg, a.device)
-    initial_odom = None
+    controller = initial_odom = None
     if a.stage != "park":
         previous = STAGES[STAGES.index(a.stage) - 1]
         source = a.source or a.root / previous / (
@@ -238,12 +340,21 @@ def train_stage(a):
         parent = torch.load(source, weights_only=True, map_location="cpu")
         initial_odom = transfer(cfg, model, parent)
         cfg["precision_source"]["path"] = str(source)
+        if a.stage in WARMUPS:
+            # Never let the heads being fitted influence their own data collection.
+            controller = make_model(parent["config"], a.device)
+            controller.load_state_dict(parent["model"], strict=True)
+            controller.eval().requires_grad_(False)
         del parent
     # Changing input width must not advance environment/action sampling RNG.
     torch.manual_seed(a.seed)
-    optimizer = torch.optim.Adam(model.parameters(), lr=a.lr)
     out.mkdir(parents=True, exist_ok=True)
     with launch_toy(cfg, a.seed) as raw:
+        if controller is not None:
+            from .precision_warmup import warmup
+
+            return warmup(PPOAdapter(raw), cfg, model, controller, out, initial_odom)
+        optimizer = torch.optim.Adam(model.parameters(), lr=a.lr)
         run(
             PPOAdapter(raw),
             cfg,
@@ -256,7 +367,7 @@ def train_stage(a):
             initial_odom=initial_odom,
         )
     if not a.smoke and not (out / "passed.pt").is_file():
-        print(
+        raise SystemExit(
             f"{a.stage} reached the iteration cap without passing. Check {out / 'metrics.jsonl'}."
         )
 

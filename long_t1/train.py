@@ -328,6 +328,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
             env.curriculum.mix_iteration = it
         if readiness is not None and readiness.stage == "park":
             task.precision_warmup = it <= SHORT_GOAL_ITERS
+        if readiness is not None and readiness.stage == "field" and cfg.get("field_ramp"):
+            gain = min(1.0, (it - 1) / max(1, cfg["field_ramp"] - 1))
+            cfg["field_gain"] = model.placement.field_gain = gain
         policy_snapshot = {}
         if supervisor is not None:
             supervisor.begin()
@@ -449,7 +452,7 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
                 metrics.update(aggregate(records))
         passed = False
         if readiness is not None:
-            for key in ("actor_control", "actor_variant", "actor_condition_width"):
+            for key in ("actor_control", "actor_variant", "actor_condition_width", "field_gain", "warmup_schema"):
                 if key in cfg:
                     metrics[key] = cfg[key]
             metrics["precision_short_goal"] = task.precision_warmup

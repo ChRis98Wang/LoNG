@@ -19,6 +19,14 @@ from .toy_world import (
 
 # More layouts on sparse levels. Limit the number of static bodies and ray triangles.
 VARIANTS = (8, 6, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2)
+WARMUP_TRAIN_LAYOUTS = 6
+
+
+def warmup_holdout(num_envs, device):
+    """Stable environment IDs shared by the sampler and validation masks."""
+    if num_envs < 2:
+        raise ValueError("Warmup needs training and held-out environments")
+    return torch.arange(num_envs, device=device) % 5 == 0
 
 
 def scenes_for(key):
@@ -60,7 +68,7 @@ def physical_courses(key, seed, *, random_shapes=False, variant=-1):
 class EpisodeLayouts:
     """Independent per-env selection. Only reset lanes are modified."""
 
-    def __init__(self, n, device, key, variant=-1):
+    def __init__(self, n, device, key, variant=-1, *, warmup=False):
         self.counts = lanes_per_level(key, variant)
         self.starts = tuple(int(v) for v in np.cumsum((0, *self.counts[:-1])))
         self.scenes = scenes_for(key)
@@ -76,8 +84,19 @@ class EpisodeLayouts:
         self.variants = torch.full_like(self.rows, -1)
         self.shift = torch.zeros(n, 3, device=device)
         self.span = self.shift.new_tensor([0.05, 0.04, 0.0])
+        self.holdout = None
+        if warmup:
+            if key != TOY_SCENES[0] or variant != -1:
+                raise ValueError("Warmup requires all random toy_l0_4 layouts")
+            self.holdout = warmup_holdout(n, device)
+            self._start = self.holdout.long() * WARMUP_TRAIN_LAYOUTS
+            self._size = torch.where(
+                self.holdout, self.counts[0] - WARMUP_TRAIN_LAYOUTS, WARMUP_TRAIN_LAYOUTS
+            )
 
     def reset(self, ids, level, rng):
+        if isinstance(ids, slice):
+            ids = torch.arange(self.rows.numel(), device=self.rows.device)[ids]
         if torch.is_tensor(level):
             first, count, empty = self._first[level], self._count[level], self._empty[level]
         else:
@@ -93,6 +112,9 @@ class EpisodeLayouts:
             self.variants[ids] = torch.where(empty, -1, self.pin) if torch.is_tensor(level) else self.pin
             self.shift[ids] = 0
             return
+        if self.holdout is not None:
+            # Keep the same partition on every automatic or partial reset.
+            first, count = self._start[ids], self._size[ids]
         # Draw uniformly. If the previous layout belongs to this level, exclude it.
         u = torch.rand((ids.numel(), 4), device=self.rows.device, generator=rng)
         old = self.rows[ids] - first
@@ -100,6 +122,9 @@ class EpisodeLayouts:
         pick = (u[:, 0] * (count - skip.long())).long()
         pick += (skip & (pick >= old)).long()
         self.rows[ids] = pick + first
+        if self.holdout is not None:
+            # Diagnostics and replay need the physical layout, not the subset index.
+            pick = self.rows[ids]
         shift = (2 * u[:, 1:] - 1) * self.span
         if torch.is_tensor(level):
             pick.masked_fill_(empty, -1)

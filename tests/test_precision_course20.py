@@ -106,44 +106,72 @@ def test_field_cannot_pass_on_empty_or_one_class():
 
 
 def parent_for(stage):
+    from test_warmup_gate import good_stats
+
+    from long_t1.isaac.warmup_gate import MIN_UPDATES, Gate
+    from long_t1.isaac.warmup_gate import WINDOW as GATE_WINDOW
+
     cfg = settings(stage)
-    gate = Readiness(stage)
-    for _ in range(2):
-        gate.update([episode(stage in ("memory", "field"))] * WINDOW, stats())
-    cfg["precision_gate"] = gate.snapshot()
+    it = 200
+    if stage not in cli.WARMUPS:
+        gate = Readiness(stage)
+        for _ in range(2):
+            gate.update([episode(stage in ("memory", "field"))] * WINDOW, stats())
+        cfg["precision_gate"] = gate.snapshot()
+    else:
+        cfg["warmup_iteration"] = it
+    if stage in ("geometry", "memory", "predict"):
+        cfg["warmup_gates"] = {}
+        for kind in (
+            ("geometry", "event", "lead") if stage == "predict" else ("geometry",)
+        ):
+            gate = Gate(kind)
+            values = good_stats(kind)
+            for i in range(MIN_UPDATES[kind] + GATE_WINDOW):
+                gate.update(values, i + 1)
+            cfg["warmup_gates"][kind] = gate.snapshot()
+    model = make_model(cfg, "cpu")
+    if stage == "predict":
+        model.placement.support.fill_(66)
+        with torch.no_grad():
+            model.placement.lead.bias.fill_(-4)
     return {
         "config": cfg,
-        "model": make_model(cfg, "cpu").state_dict(),
-        "iteration": 20,
+        "model": model.state_dict(),
+        "iteration": it,
         "gru_odom": {"model": {"a": torch.zeros(1)}, "updates": 10},
     }
 
 
-@pytest.mark.parametrize("stage", STAGES[1:])
+@pytest.mark.parametrize("stage", cli.STAGES[1:])
 def test_strict_parent_preserves_all_existing_weights(stage):
     cfg = settings(stage)
-    parent = parent_for(STAGES[STAGES.index(stage) - 1])
+    previous = cli.STAGES[cli.STAGES.index(stage) - 1]
+    parent = parent_for(previous)
     model = make_model(cfg, "cpu")
     assert cli.transfer(cfg, model, parent) is parent["gru_odom"]
-    assert model.placement.precision_stage == stage
+    assert model.placement.precision_stage == cli.WARMUPS.get(stage, stage)
     for name, value in parent["model"].items():
         actual = model.state_dict()[name]
         if name == "policy_head.0.weight":
             assert not actual[:, value.size(1) :].count_nonzero()
             actual = actual[:, : value.size(1)]
         torch.testing.assert_close(actual, value)
-    if stage == "memory":
+    if stage == "geometry":
         assert not model.placement.path.weight.count_nonzero()
         assert not model.placement.local[-1].weight.count_nonzero()
-    if stage == "field":
+    if stage == "predict":
         assert not model.placement.support.count_nonzero()
         assert not model.placement.event.weight.count_nonzero()
     bad = deepcopy(parent)
     bad["model"].pop("log_std")
     with pytest.raises(ValueError, match="state change"):
         cli.transfer(cfg, model, bad)
-    parent["config"]["precision_gate"]["windows"] = 1
-    with pytest.raises(ValueError, match="readiness"):
+    if previous in cli.WARMUPS:
+        parent["config"]["warmup_gates"]["geometry"]["windows"] = 1
+    else:
+        parent["config"]["precision_gate"]["windows"] = 1
+    with pytest.raises(ValueError, match="readiness|held-out"):
         cli.transfer(cfg, model, parent)
 
 
@@ -229,14 +257,14 @@ def test_legacy_park_is_neutral_and_later_residual_stages_are_rejected():
     weight = model.policy_head[0].weight
     torch.testing.assert_close(weight[:, :32], original)
     assert not weight[:, 32:].count_nonzero()
-    for stage, old in (("memory", "place"), ("field", "memory")):
+    for stage, old in (("geometry", "place"), ("predict", "memory")):
         cfg = settings(stage)
         with pytest.raises(ValueError, match="direct target"):
             cli.transfer(cfg, make_model(cfg, "cpu"), legacy_parent(old))
 
 
 def test_field_variants_start_from_identical_memory_outputs():
-    parent = parent_for("memory")
+    parent = parent_for("predict")
     y = torch.randn(2, 32)
     previous = make_model(parent["config"], "cpu")
     previous.load_state_dict(parent["model"])
@@ -249,9 +277,14 @@ def test_field_variants_start_from_identical_memory_outputs():
         cli.transfer(cfg, model, parent)
         x = torch.cat((y, torch.randn(2, cfg["actor_condition_width"])), -1)
         torch.testing.assert_close(
-            model.policy_head(x), previous.policy_head(x[:, :52])
+            model.policy_head(x),
+            previous.policy_head(torch.nn.functional.pad(x[:, :52], (0, 52))),
         )
         assert model.placement.adjust is None
+        assert (model.placement.support == 66).all()
+        assert hasattr(model.placement, "lead") == (v in ("lead", "map-lead", "full"))
+        if hasattr(model.placement, "lead"):
+            assert (model.placement.lead.bias == -4).all()
     with pytest.raises(SystemExit):
         cli.parse(["--root", "unused", "--stage", "memory", "--variant", "lead"])
 
@@ -262,8 +295,8 @@ def test_only_field_child_receives_variant(tmp_path, monkeypatch):
     cli.main(
         ["--root", str(tmp_path), "--through", "field", "--variant", "map", "--smoke"]
     )
-    assert len(calls) == 4
-    assert all("--variant" not in cmd for cmd in calls[:3])
+    assert tuple(cli.parse(cmd[4:]).stage for cmd in calls) == cli.STAGES
+    assert all("--variant" not in cmd for cmd in calls[:-1])
     assert cli.parse(calls[-1][4:]).variant == "map"
 
 
@@ -280,7 +313,7 @@ def test_multi_gpu_preview_and_busy_guard(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         train_head.main(["--host", "2101", "--only", "full"])
     source = tmp_path / "passed.pt"
-    torch.save(parent_for("memory"), source)
+    torch.save(parent_for("predict"), source)
     # The fixture is a small network. Preserve the normal transfer checks.
     settings_fn = cli.settings
 

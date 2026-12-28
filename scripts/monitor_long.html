@@ -635,10 +635,29 @@
     };
     const hasLead = (s) => Object.keys(leadLabels).some((k) => Number.isFinite(s[k]));
     const leadGuide = "K 预警仅统计玩具场每腿非地面冲击。正例指该腿各连杆的非地面外力残差最大值在未来 80–120 ms 首次超过 60 N，接触对象可能未确认。样本数为窗口合计，正例率、预测概率与 Brier 按各自有记录的有效样本数加权。";
+    const warmStages = new Map([["geometry", "几何预测预热"], ["predict", "碰撞概率场与 K 预警预热"]]);
+    const warmStatus = new Map([["training", "预热中"], ["passed", "已通过"], ["exhausted", "到达上限，停止晋级"], ["smoke", "短测，不晋级"]]);
+    const hasWarmup = (s) => warmStages.has(s.warmup_stage);
+    const warmKinds = (s) => s.warmup_stage === "geometry" ? ["geometry"] : ["event", "lead"];
+    const warmHeads = {geometry: "几何预测", event: "碰撞概率场", lead: "K 预警"};
+    const withPretraining = (s) => hasWarmup(s) || s.warmup_schema === "heldout-l0-v1";
+    const warmGuide = "停车 → 精准落足 → 几何预测预热 → GRU 空间记忆 → 概率场与 K 预警预热 → 六组 Field";
+    const warmScope = "留出验证每窗至少 25 次更新。样本不足时延长窗口，每个预测头须连续通过两窗。指标取末轮的当前窗，关窗时显示已结算窗。";
+    const warmLabels = {warmup_limit: "预热轮数上限", warmup_holdout_envs: "留出环境数", warmup_passed: "预热总验收"};
+    for (const [kind, name] of Object.entries(warmHeads)) {
+      const special = kind === "geometry"
+        ? {known:"已知点比例", rear_known:"后脚已知点比例", gap_mae_mm:"间隙 MAE · mm", safe_recall:"安全点召回率", unsafe_recall:"危险点召回率"}
+        : {train_count:"本轮训练样本数", rate:"正例率", predicted:"预测均值", skill:"Brier 技能分", lift:"正例提升倍数"};
+      const common = {windows:"连续达标窗数", passed:"是否通过", pending:"待结算更新数", updates:"累计更新数",
+        iteration:"验证截止轮", iterations:"本窗更新数", loss:"最新训练损失", brier:"留出 Brier",
+        positive:kind === "geometry" ? "危险点数" : "正例数", negative:kind === "geometry" ? "安全点数" : "负例数"};
+      for (const [k, label] of Object.entries({...common, ...special}))
+        warmLabels["warmup_" + kind + "_" + k] = name + " · " + label;
+    }
     const precisionStages = new Map([
       ["park", "停车"], ["place", "精准落足"], ["memory", "GRU 空间记忆"], ["field", "概率场"],
     ]);
-    const hasPrecision = (s) => precisionStages.has(s.precision_stage);
+    const hasPrecision = (s) => !hasWarmup(s) && precisionStages.has(s.precision_stage);
     const shortPark = (s) => s.precision_stage === "park" && s.precision_short_goal === 1;
     const precisionGuide = "Precision · " + [...precisionStages.values()].join(" → ");
     const precisionLabels = {
@@ -668,9 +687,11 @@
       level: "课程等级",
       toy_count: "玩具数",
       actor_condition_width: actorLabels.actor_condition_width,
+      field_gain: "Field 排序与附加输入增益",
       actor_command_grad: "动作头落点输入梯度范数",
       actor_extra_grad: "动作头附加输入梯度范数",
       ...leadLabels,
+      ...warmLabels,
       ...precisionLabels,
       ...mixLabels,
       random_shapes: "随机组合玩具（1 开启）",
@@ -727,7 +748,7 @@
       accepted_sps: "采纳样本 / 秒（含重复）",
       cycle_s: "采样 + 更新 · s",
       collect_s: "采样耗时 · s",
-      update_s: "PPO 耗时 · s",
+      update_s: "训练更新耗时 · s",
       collect_share: "采样耗时占比",
       optimizer_steps: "更新次数 / 轮",
       single_step_rate: "只更新一次的轮次占比",
@@ -827,7 +848,7 @@
       终止原因: ["failure_rate", "nonfoot_rate", "lane_exit_rate", "tilt_failure_rate", "low_base_rate", "toy_hit_rate"],
       非足接触: ["nonfoot_rate", "nonfoot_floor_rate", "nonfoot_base_rate", "nonfoot_hard_rate", "nonfoot_peak_n"],
       整腿碰撞: Object.keys(legLabels),
-      "Actor Head": ["actor_command_grad", "actor_extra_grad", "selected_hit_rate_2cm", "rear_clean_per_moving", "toy_zero_rate", "raw_action_saturation"],
+      "Actor Head": ["field_gain", "actor_command_grad", "actor_extra_grad", "selected_hit_rate_2cm", "rear_clean_per_moving", "toy_zero_rate", "raw_action_saturation"],
       "K 预警": Object.keys(leadLabels),
       玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
       混合课程: ["mix_toy", "active_toy", "active_walk", "active_stop", "toy_episodes", "collision_scale"],
@@ -838,6 +859,10 @@
       "GRU 长时漂移": ["odo_base_xy_200_m", "odo_gru_xy_200_m", "odo_base_xy_300_m", "odo_gru_xy_300_m", "odo_base_xy_400_m", "odo_gru_xy_400_m"],
       "GRU 监督": ["odo_updates", "odo_gain", "odo_loss", "seconds"],
       精准落足: ["selected_hit_rate_2cm", "selected_error_mm", "selected_coverage", "selected_tracked"],
+      "几何预热": ["warmup_geometry_windows", "warmup_geometry_gap_mae_mm", "warmup_geometry_brier", "warmup_geometry_rear_known", "warmup_geometry_safe_recall", "warmup_geometry_unsafe_recall"],
+      "双头预热": ["warmup_event_windows", "warmup_lead_windows", "warmup_event_skill", "warmup_lead_skill"],
+      "概率场预热": ["warmup_event_windows", "warmup_event_positive", "warmup_event_skill", "warmup_event_lift", "warmup_event_rate", "warmup_event_predicted"],
+      "K 预警预热": ["warmup_lead_windows", "warmup_lead_positive", "warmup_lead_skill", "warmup_lead_lift", "warmup_lead_rate", "warmup_lead_predicted"],
       "Precision 验收": ["precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage"],
       候选观测: ["front_evidence_fraction", "rear_evidence_fraction", "candidate_overlap_fraction"],
       后脚落足: ["rear_selected_coverage", "rear_selected_error_mm", "rear_selected_clean_hit_rate_2cm", "rear_clean_per_moving"],
@@ -868,10 +893,12 @@
     const odoOnly = (s) => s.odo_only === 1;
     const hasOdo = (s) => odoOnly(s) || Number.isFinite(s.odo_updates) || Number.isFinite(s.odo_gain);
     function runType(s) {
+      if (hasWarmup(s)) return "独立监督预热";
       return odoOnly(s) ? "独立 GRU 监督" : hasOdo(s) ? "PPO 与 GRU" : "PPO";
     }
     function coursePath(s, html = false) {
-      if (hasPrecision(s)) return precisionGuide + (isMix(s) ? "。 " + mixGuide : "");
+      if (hasWarmup(s)) return warmGuide;
+      if (hasPrecision(s)) return (withPretraining(s) ? warmGuide : precisionGuide) + (isMix(s) ? "。 " + mixGuide : "");
       if (odoOnly(s) || s.curriculum_fixed === 1) return "固定采样 · " + course(s);
       if (!stageLabels.has(s.stage)) return "";
       if (isMix(s)) return mixGuide;
@@ -888,6 +915,7 @@
       }).join("");
     }
     function course(s) {
+      if (hasWarmup(s)) return warmStages.get(s.warmup_stage) + (stageLabels.has(s.stage) ? " · " + scene(s) : "");
       if (hasPrecision(s)) {
         const name = "Precision · " + fmt("precision_stage", s.precision_stage);
         if (shortPark(s)) return name + " · 空场短距预热";
@@ -903,6 +931,7 @@
       return "阶段未知" + (level ? " · " + level : "") + count;
     }
     function geometry(s) {
+      if (hasWarmup(s)) return "Actor 冻结";
       if (odoOnly(s)) return "Actor 冻结";
       if (Number.isFinite(s.geometry_loss_coefficient))
         return s.geometry_loss_coefficient > 0 ? "几何监督开启" : "几何监督关闭";
@@ -910,6 +939,7 @@
       return s.geometry_weight > 0 ? "几何监督开启" : "几何监督关闭";
     }
     function nextStage(s) {
+      if (hasWarmup(s)) return warmResult(s);
       if (odoOnly(s)) return "固定采样，不参与晋级";
       if (hasPrecision(s) && s.curriculum_fixed !== 0) return s.curriculum_fixed === 1 ? "固定采样场景" : "";
       if (s.curriculum_fixed === 1) return "固定场景，不晋级";
@@ -922,7 +952,7 @@
       return "下一阶段未知";
     }
     function gateNames(s) {
-      if (odoOnly(s)) return ["", ""];
+      if (hasWarmup(s) || odoOnly(s)) return ["", ""];
       if (s.stage === "walk") return ["到达且未失败", "未失败"];
       if (s.stage === "toys" && s.rear_clean_min > 0) return ["站稳", "逐局精准达标"];
       if (s.stage === "toys" && s.strict_zero_collision === 1) return ["站稳", "零碰撞且站稳"];
@@ -930,7 +960,7 @@
       return ["主指标", "合格指标"];
     }
     function qualification(s) {
-      if (odoOnly(s) || s.stage !== "toys") return "";
+      if (hasWarmup(s) || odoOnly(s) || s.stage !== "toys") return "";
       if (s.rear_clean_min > 0)
         return "逐局精准达标要求站稳、零碰撞，且后脚 2 cm 无碰命中数占该局全部后脚运动落地数 ≥ " +
           fmt("rear_clean_min", s.rear_clean_min) + "。未选点也计入分母。";
@@ -939,7 +969,7 @@
       return "碰撞条件未记录。";
     }
     function gateProgress(s) {
-      if (odoOnly(s)) return [];
+      if (hasWarmup(s) || odoOnly(s)) return [];
       const conditions = qualification(s) ? [qualification(s)] : [];
       if (s.curriculum_fixed === 1) return conditions;
       if (Number.isFinite(s.curriculum_stage_episodes)) {
@@ -977,6 +1007,7 @@
         "　失败 " + f("toy_failure_rate") + "　碰撞惩罚系数 " + f("collision_scale") + "</div>";
     }
     function gateStatus(s, html = false) {
+      if (hasWarmup(s)) return "";
       if (!isMix(s) || !Number.isFinite(s.odo_gate_passed)) return "";
       const f = (k) => fmt(k, s[k]);
       const active = s.odo_gate_passed === 1;
@@ -988,6 +1019,61 @@
         lines.push("当前比较 · 对照组 " + f("odo_control_episodes") + " / 256 局　试验组 " + f("odo_probe_episodes") + " / 256 局");
       lines.push("上轮闭环到达率差（试验 − 对照） " + f("odo_gate_delta"));
       return lines.join(html ? "<br>" : "　");
+    }
+    function warmResult(s) {
+      if (!hasWarmup(s)) return "";
+      if (s.warmup_status !== "passed") return warmStatus.get(s.warmup_status) ?? "待记录验收状态";
+      const ready = s.warmup_passed === 1 && warmKinds(s).every((k) =>
+        s["warmup_" + k + "_passed"] === 1 && s["warmup_" + k + "_windows"] >= 2);
+      if (!ready) return "验收记录不完整";
+      return s.warmup_stage === "geometry" ? "已通过，可进入 Memory" : "已通过，可启动 Field";
+    }
+    function warmLines(s) {
+      if (!hasWarmup(s)) return [];
+      const lines = [];
+      for (const kind of warmKinds(s)) {
+        const key = (k) => "warmup_" + kind + "_" + k, f = (k) => fmt(key(k), s[key(k)]);
+        const geom = kind === "geometry", passed = s[key("passed")] === 1;
+        lines.push(warmHeads[kind] + " · " + f("passed") + "　连续达标 " + f("windows") + " / 2 窗" +
+          "　" + (s[key("pending")] === 0 ? "已结算窗" : "当前窗") + " " + f("iterations") + " 次更新");
+        lines.push((geom ? "危险点 / 安全点 " : "正例 / 负例 ") + f("positive") + " / " + f("negative") +
+          "　Brier " + f("brier") + "　训练损失 " + f("loss"));
+        lines.push(geom ? "间隙 MAE " + f("gap_mae_mm") + " mm　已知 " + f("known") + "　后脚已知 " + f("rear_known") +
+          "　危险 / 安全召回 " + f("unsafe_recall") + " / " + f("safe_recall")
+          : "正例率 " + f("rate") + "　预测均值 " + f("predicted") + "　技能分 " + f("skill") + "　正例提升 " + f("lift") + " 倍");
+        if (passed) continue;
+        if (!geom && s[key("train_count")] === 0)
+          lines.push("本轮无有效训练样本，暂不更新");
+        // Informational checks mirror warmup_gate.py. Only the trainer grants passage.
+        const needs = [];
+        const check = (k, min, max = Infinity) => {
+          const v = s[key(k)];
+          if (v == null || v < min || v > max) {
+            const prefix = warmLabels[key(k)].split(" · ")[1];
+            const condition = v == null ? "待测" : v < min ? " ≥ " + fmt(key(k), min) : " ≤ " + fmt(key(k), max);
+            needs.push(prefix + condition);
+          }
+        };
+        check("updates", geom ? 100 : 150);
+        check("iterations", 25);
+        check("positive", geom ? 128 : 32);
+        check("negative", geom ? 2048 : 512);
+        if (geom) {
+          check("known", .25);
+          check("rear_known", .15);
+          check("gap_mae_mm", 0, 18);
+          check("brier", 0, .10);
+          check("safe_recall", .70);
+          check("unsafe_recall", .30);
+        } else {
+          if (!(s[key("skill")] > 0)) needs.push("技能分需 > 0");
+          check("lift", 1.25);
+          const rate = s[key("rate")], bias = Math.abs(s[key("predicted")] - rate);
+          if (bias > Math.max(.0005, .5 * rate)) needs.push("预测均值偏差过大");
+        }
+        if (needs.length) lines.push("待满足 · " + needs.join("、"));
+      }
+      return lines;
     }
     function precisionStatus(s) {
       if (!hasPrecision(s)) return "";
@@ -1036,7 +1122,8 @@
     function precisionPanel(s) {
       if (!hasPrecision(s)) return "";
       const f = (k) => fmt(k, s[k]);
-      const title = "<div><strong>" + precisionStatus(s) + "</strong></div>";
+      const title = "<div><strong>" + precisionStatus(s) + "</strong></div>" +
+        (Number.isFinite(s.field_gain) ? "<div>Field 排序与附加输入增益 " + f("field_gain") + "</div>" : "");
       if (shortPark(s)) return title;
       const lines = ["最近验收窗 · 站稳 " + f("precision_gate_settle")];
       if (s.precision_stage !== "park") {
@@ -1097,7 +1184,8 @@
     );
     for (const key of [
       ...Object.keys(contactLabels).filter((k) => k.endsWith("_rate")),
-      "leg_accept_rate", "leg_positive_rate", "leg_predicted",
+      ...Object.keys(warmLabels).filter((k) => /_(known|recall|rate|predicted)$/.test(k)),
+      "field_gain", "leg_accept_rate", "leg_positive_rate", "leg_predicted",
       "k_lead_positive_rate", "k_lead_predicted",
       "precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage",
       "precision_gate_clean", "precision_gate_evidence",
@@ -1116,13 +1204,13 @@
     function fmt(k, v) {
       if (k === "stage") return stageLabels.get(v) ?? "—";
       if (k === "precision_stage") return precisionStages.has(v) ? precisionStages.get(v) + " (" + v + ")" : "—";
-      if (k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
+      if ((k.startsWith("warmup_") && k.endsWith("_passed")) || k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
       if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
       if (k === "actor_control") return v === "foot-head-v1" ? v : "—";
       if (k === "actor_variant") return actorVariants.has(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
       if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";
-      if (k.startsWith("k_lead_") && pct.has(k) && v > 0 && v < 0.001)
+      if ((k.startsWith("k_lead_") || k.startsWith("warmup_")) && pct.has(k) && v > 0 && v < 0.001)
         return (v * 100).toPrecision(2) + "%";
       if (pct.has(k)) return num(v * 100, 1) + "%";
       if (v === 0) return "0";
@@ -1132,8 +1220,11 @@
       if (Number.isInteger(v) || Math.abs(v) >= 1000) return num(v, 0);
       return num(v, Math.abs(v) < 0.1 ? 4 : 2);
     }
-    const displayStage = (s) => shortPark(s) ? "空场短距预热" : isMix(s) ? "混合课程" : fmt("stage", s.stage);
-    const visibleLabel = (k, s) => (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels))
+    const displayStage = (s) => hasWarmup(s) ? warmStages.get(s.warmup_stage) : shortPark(s) ? "空场短距预热" : isMix(s) ? "混合课程" : fmt("stage", s.stage);
+    const warmRunKeys = new Set("stage iteration samples episodes steps num_envs lr level toy_count random_shapes layout_seed collect_s update_s cycle_s samples_per_s collect_share peak_cuda_mib peak_reserved_mib odo_gain".split(" "));
+    const visibleLabel = (k, s) => hasWarmup(s)
+      ? k in s && (warmRunKeys.has(k) || k in warmLabels)
+      : !(k in warmLabels) && (k !== "field_gain" || k in s) && (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels))
       && (hasPrecision(s) || !(k === "precision_stage" || k in precisionLabels))
       && (hasActorHead(s) || (!(k in actorLabels) && k !== "actor_command_grad" && k !== "actor_extra_grad"))
       && (hasLead(s) || !(k in leadLabels))
@@ -1146,7 +1237,7 @@
       version = 0,
       loading = false;
     const choice = new Map();
-    let plots = groups["训练效率"].slice();
+    let plots = groups["训练效率"].slice(), autoPlots = true;
     const visible = () => index.runs.filter((r) => historyOn || r.live);
     const chosen = (r) => choice.get(r.id) ?? r.live;
     const mark = (r) => {
@@ -1157,12 +1248,14 @@
     function selection(r) {
       const s = runs.find((run) => run.id === r.id)?.summary ?? r;
       if (r.age == null) return "";
-      return " · " + (odoOnly(s) ? "GRU 采样 · " : "") + course(s.stage || hasPrecision(s) ? s : r);
+      return " · " + (odoOnly(s) ? "GRU 采样 · " : "") + course(s.stage || hasPrecision(s) || hasWarmup(s) ? s : r);
     }
     function tags() {
       const current = visible().filter(chosen).map((r) => runs.find((x) => x.id === r.id)?.summary ?? r);
       const multiple = "已选任务使用不同课程，晋级条件见各训练卡片。";
-      $("courseGuide").textContent = current.some(hasPrecision)
+      $("courseGuide").textContent = current.some(withPretraining)
+        ? (current.every(withPretraining) ? warmGuide : multiple)
+        : current.some(hasPrecision)
         ? (current.every(hasPrecision) ? precisionGuide : multiple)
         : current.some(isMix) ? (current.every(isMix) ? mixGuide : multiple)
         : current.some((s) => !odoOnly(s) && s.curriculum_fixed !== 1) ? stagedGuide : "";
@@ -1200,7 +1293,7 @@
       const a = [];
       if (run.bad) a.push("已跳过 " + run.bad + " 条异常日志。");
       if (run.board && run.board.used >= index.target_gib * 1024) a.push("当前整卡占用已达显存目标。");
-      if (odoOnly(s)) return a.join(" ");
+      if (hasWarmup(s) || odoOnly(s)) return a.join(" ");
       const empty = s.toy_count === 0 || (stageLabels.has(s.stage) && s.stage !== "toys");
       if (empty) a.push("当前为空场，零碰撞成功率不能证明避玩具能力。");
       if (s.toy_count > 0 && (s.geometry_loss_coefficient ?? s.geometry_weight) === 0) a.push("有玩具，但几何监督权重为零。");
@@ -1264,6 +1357,19 @@
           (100 * index.target_gib * 1024) / gpu.total +
           '%"></em></div>'
         : "";
+      if (hasWarmup(s)) {
+        const message = alerts(s, r);
+        return '<article class="card" style="--c:' + r.color + '">' + head +
+          '<div class="row between" style="margin-top:12px"><b>' + course(s) +
+          '</b><small>第 ' + f("iteration") + " / " + f("warmup_limit") + " 轮</small></div>" +
+          '<div class="course"><strong>' + warmResult(s) + '</strong>　Actor 冻结　留出环境 ' +
+          f("warmup_holdout_envs") + " / " + f("num_envs") +
+          warmLines(s).map((line) => '<div class="' + (line.startsWith("待满足") ? "warn" : "") + '">' + line + "</div>").join("") +
+          '</div><small>' + warmScope + '</small><div class="mem">' + mem +
+          "每轮 " + f("cycle_s") + " s　采样 " + f("collect_s") + " s　更新 " + f("update_s") +
+          " s　" + f("samples_per_s") + " 步 / 秒</div>" +
+          (message ? '<div class="warn">' + message + "</div>" : "") + "</article>";
+      }
       const main = odoOnly(s) ? [
         ["actor_iteration", "冻结 Actor 轮次"],
         ["odo_updates", "监督更新"],
@@ -1578,7 +1684,7 @@
               "<tr><td>" +
               v +
               "</td>" +
-              runs.map((r) => "<td>" + (k === "stage" ? displayStage(r.summary) : fmt(k, r.summary[k])) + "</td>").join("") +
+              runs.map((r) => "<td>" + (!visibleLabel(k, r.summary) ? "—" : k === "stage" ? displayStage(r.summary) : fmt(k, r.summary[k])) + "</td>").join("") +
               "</tr>",
           )
           .join("") +
@@ -1587,6 +1693,7 @@
         "每 5 秒刷新 · " +
         index.active_seconds +
         " 秒内写入视为活跃 · 续训、阶段切换或采样与优化配置变化会切分训练段。自适应学习率变化不切段。缺失值用 — 表示。回合指标按结算数加权，阶段、等级、玩具数和训练参数取末轮，峰值取窗口最大值，触发 KL 只统计拒绝批次。有效遍数计重复，覆盖率每轮最高 100%。整卡为当前快照，显存峰值来自训练进程。ToF 已含在环境步进内。剩余时间按当前训练段的采样与更新均值估算。" +
+        (runs.some((r) => hasWarmup(r.summary)) ? warmScope : "") +
         (runs.some((r) => isMix(r.summary)) ? "混合课程分组表现按各组结算数加权，目标与实际环境占比均取末轮。混合课程中的常规回合指标仅统计玩具组。" : "") +
         (runs.some((r) => hasContacts(r.summary)) ? contactGuide : "");
       setCopyEnabled(runs.some((r) => r.summary.rows));
@@ -1610,6 +1717,16 @@
         index = next;
         index.runs.forEach((r) => (r.color = colors[Number(r.id) % colors.length]));
         const active = visible().filter(chosen);
+        if (autoPlots && active.length) {
+          let group = "训练效率";
+          if (active.every(hasWarmup)) {
+            if (active.every((r) => r.warmup_stage === "geometry")) group = "几何预热";
+            else if (active.every((r) => r.warmup_stage === "predict")) group = "双头预热";
+            else group = "整轮用时";
+          }
+          $("group").value = group;
+          plots = groups[group].slice();
+        }
         const result = await Promise.all(
           active.map(async (r) => {
             const data =
@@ -1649,7 +1766,7 @@
         const text = value.replace(/[\r\n\t]/g, " ");
         return /^[\s=+@-]/.test(text) ? "'" + text : text;
       };
-      const onlyOdo = data.every((r) => odoOnly(r.summary));
+      const noPpo = data.every((r) => odoOnly(r.summary) || hasWarmup(r.summary));
       const hasMix = data.some((r) => isMix(r.summary));
       const fields = [
         ["任务", (r) => r.name],
@@ -1657,6 +1774,10 @@
         ["训练类型", (r) => runType(r.summary)],
         ["当前课程或采样场景", (r) => course(r.summary)],
         ["课程路径", (r) => coursePath(r.summary)],
+        ...(data.some((r) => hasWarmup(r.summary)) ? [
+          ["预热验收说明", (r) => hasWarmup(r.summary) ? warmScope : ""],
+          ["预热验收进度", (r) => warmLines(r.summary).join("　")],
+        ] : []),
         ...(data.some((r) => hasPrecision(r.summary)) ? [
           ["Precision 验收进度", (r) => precisionStatus(r.summary)],
           ["Precision 验收缺口", (r) => precisionBlockers(r.summary)],
@@ -1671,9 +1792,9 @@
         ["统计轮数", (r) => r.summary.rows],
         ["跨段汇总", (r) => (r.summary.mixed ? "是" : "否")],
         ["排除前段轮数", (r) => r.summary.excluded_rows],
-        ...(!onlyOdo ? [
-          ["触发 KL 有记录轮数", (r) => odoOnly(r.summary) ? null : r.summary.stop_kl_n],
-          ["分段计时轮数", (r) => odoOnly(r.summary) ? null : r.summary.profile_env_ms_n],
+        ...(!noPpo ? [
+          ["触发 KL 有记录轮数", (r) => odoOnly(r.summary) || hasWarmup(r.summary) ? null : r.summary.stop_kl_n],
+          ["分段计时轮数", (r) => odoOnly(r.summary) || hasWarmup(r.summary) ? null : r.summary.profile_env_ms_n],
         ] : []),
         ["课程进度", (r) => nextStage(r.summary)],
         ["几何监督", (r) => geometry(r.summary)],
@@ -1690,9 +1811,9 @@
           ["K 预警统计口径", (r) => hasLead(r.summary) ? leadGuide : ""],
         ] : []),
         ...Object.entries(allLabels).filter(([key]) => data.some((r) =>
-          visibleLabel(key, r.summary) && (!onlyOdo || key in r.summary))).map(([key, label]) => [
+          visibleLabel(key, r.summary) && (!noPpo || key in r.summary))).map(([key, label]) => [
           label,
-          (r) => (key === "stage" ? displayStage(r.summary) : r.summary[key]),
+          (r) => !visibleLabel(key, r.summary) ? null : key === "stage" ? displayStage(r.summary) : r.summary[key],
         ]),
       ];
       return fields
@@ -1703,8 +1824,9 @@
       const keys = Object.keys(allLabels);
       const lines = [
         "LoNG · T1 训练进度与效果　" + date(),
+        ...(data.some((r) => hasWarmup(r.summary)) ? [warmScope] : []),
         "回合比例按结算数加权，里程计平移误差按有效验证片段数加权。" +
-          (data.every((r) => odoOnly(r.summary)) ? "" : "落足指标按对应落地数加权，PFF Brier 仅统计有效样本，KL 触发值只统计有记录的拒绝批次。"),
+          (data.every((r) => odoOnly(r.summary) || hasWarmup(r.summary)) ? "" : "落足指标按对应落地数加权，PFF Brier 仅统计有效样本，KL 触发值只统计有记录的拒绝批次。"),
         ...(data.some((r) => hasContacts(r.summary)) ? [contactGuide] : []),
         ...(data.some((r) => hasLeg(r.summary)) ? [legGuide] : []),
         ...(data.some((r) => hasLead(r.summary)) ? [leadGuide] : []),
@@ -1728,9 +1850,10 @@
             ? "整卡占用 " + num(r.board.used / 1024, 2) + " GiB，GPU 利用率 " + num(r.board.util, 0) + "%"
             : "整卡快照不可用",
           s.mixed ? segment(s) : "同一训练段，排除前段 " + s.excluded_rows + " 轮",
-          ...(odoOnly(s) ? [] : ["触发 KL 有记录 " + (s.stop_kl_n ?? "—") + " 轮，分段计时 " + (s.profile_env_ms_n ?? "—") + " 轮"]),
+          ...(odoOnly(s) || hasWarmup(s) ? [] : ["触发 KL 有记录 " + (s.stop_kl_n ?? "—") + " 轮，分段计时 " + (s.profile_env_ms_n ?? "—") + " 轮"]),
           runType(s) + "　" + course(s) + "　" + geometry(s) + "　" + nextStage(s),
           ...(coursePath(s) ? ["课程路径　" + coursePath(s)] : []),
+          ...warmLines(s),
           ...(hasPrecision(s) ? [precisionStatus(s)] : []),
           ...(precisionBlockers(s) ? [precisionBlockers(s)] : []),
           ...(isMix(s) ? ["环境占比取末轮，分组表现按各组结算数加权。常规回合指标仅统计玩具组。"] : []),
@@ -1803,10 +1926,12 @@
         .map((g) => "<option>" + g + "</option>")
         .join("") + "<option disabled>自定义</option>";
     $("group").onchange = () => {
+      autoPlots = false;
       plots = groups[$("group").value].slice();
       refresh();
     };
     $("plots").onchange = (e) => {
+      autoPlots = false;
       plots[Number(e.target.dataset.index)] = e.target.value;
       $("group").value = "自定义";
       refresh();

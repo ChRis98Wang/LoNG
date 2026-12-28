@@ -564,6 +564,7 @@ def main(argv=None):
             raise
         a.saved_scene = "unknown"
     a.scene = a.scene or a.saved_scene
+    cfg.pop("warmup_stage", None)  # The viewer uses one environment and an independent scene.
     if cfg.get("precision_stage") and a.backend != "isaaclab":
         raise ValueError("Use --backend isaaclab for the Precision parking controller")
     if cfg.get("leg_trial") == "precision" and (
