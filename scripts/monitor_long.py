@@ -56,8 +56,22 @@ MIX_SNAPSHOTS = {
     "odo_gate_ratio", "odo_gate_delta",
     "odo_control_episodes", "odo_probe_episodes",
 }
+PRECISION_STAGES = ("park", "place", "memory", "field")
+PRECISION_COUNTS = {
+    "precision_gate_windows", "precision_gate_pending", "precision_gate_window_size",
+    "precision_gate_required", "precision_gate_positive", "precision_gate_negative",
+    "precision_gate_selected", "precision_gate_rear_steps", "precision_gate_odo_n",
+}
+PRECISION_FLAGS = {"precision_gate_passed", "precision_short_goal"}
+PRECISION_SNAPSHOTS = {
+    *PRECISION_COUNTS, *PRECISION_FLAGS,
+    "precision_gate_settle", "precision_gate_hit", "precision_gate_rear",
+    "precision_gate_coverage", "precision_gate_clean", "precision_gate_evidence",
+    "precision_gate_odo_ratio",
+}
 LAST = {
     *MIX_SNAPSHOTS,
+    *PRECISION_SNAPSHOTS,
     "level",
     "toy_count",
     "layout_seed", "random_shapes",
@@ -184,6 +198,8 @@ MEAN = {
     "positive_nav_fraction",
 }
 COLUMNS = EPISODE | PEAK | LAST | SUM | WEIGHTED.keys() | MEAN | {"iteration", "accepted_samples"}
+# Gate values go through precision_fields, including nulls and stage checks.
+ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
 STAGES = ("walk", "brake", "full", "toys")
@@ -206,7 +222,35 @@ CONFIG_KEYS = (
 )
 
 
+def precision_fields(raw, params):
+    """Keep a single gate snapshot. Never borrow a previous stage's results."""
+    stage = raw.get("precision_stage", params.get("precision_stage"))
+    if stage not in PRECISION_STAGES:
+        return {}
+    defaults = params if stage == params.get("precision_stage") else {}
+    fields = {"precision_stage": stage}
+    for key in PRECISION_SNAPSHOTS:
+        # An explicit null means the measurement is unavailable, even if a
+        # previous checkpoint recorded a value in settings.
+        value = raw.get(key, defaults.get(key))
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            continue
+        if key in PRECISION_COUNTS:
+            if value >= 0 and int(value) == value:
+                fields[key] = int(value)
+        elif key in PRECISION_FLAGS:
+            if value in (0, 1):
+                fields[key] = int(value)
+        elif value >= 0 and (value <= 1 or key == "precision_gate_odo_ratio"):
+            fields[key] = float(value)
+    return fields
+
+
 def course_fields(raw, params=None):
+    return {**scene_fields(raw, params), **precision_fields(raw, params or {})}
+
+
+def scene_fields(raw, params=None):
     """Expose only known stages. Bootstrap indices 12..14 are internal lane IDs."""
     params = params or {}
     stage = raw.get("stage")
@@ -264,7 +308,9 @@ def latest_course(path):
         try:
             raw = json.loads(line)
             if isinstance(raw.get("iteration"), (int, float)) and math.isfinite(raw["iteration"]):
-                if "stage" in raw and (raw["stage"] != "toys" or "mixed_course" in raw):
+                if PRECISION_SNAPSHOTS.issubset(raw) and "precision_stage" in raw and "stage" in raw and (
+                    raw["stage"] != "toys" or "mixed_course" in raw
+                ):
                     return course_fields(raw)
                 configs = log_settings(path)
                 start = max((i for i in configs if i < raw["iteration"]), default=None)
@@ -311,6 +357,7 @@ def settings(directory):
             params["adaptive_kl"] = train.get("adaptive_kl", False)
             params["spatial_ttl_s"] = config.get("spatial_ttl_s")
             params["leg_trial"] = config.get("leg_trial")
+            params.update(precision_fields(config, {}))
             toy = config.get("toy", {})
             scene = toy.get("scene", {}).get("name")
             params["_toy_scene"] = scene
@@ -329,7 +376,7 @@ def settings(directory):
 def enrich(row, params):
     """Derive rates only where the matching numerator and denominator exist."""
     for k, v in params.items():
-        if k in COLUMNS and isinstance(v, (int, float)) and math.isfinite(v):
+        if k in ROW_COLUMNS and isinstance(v, (int, float)) and math.isfinite(v):
             row.setdefault(k, v)
     if params.get("odo_only") and row.get("num_envs", 0) > 0 and row.get("steps", 0) > 0:
         row.setdefault("samples", row["num_envs"] * row["steps"])
@@ -379,6 +426,7 @@ class Log:
         self.segments = []
         self.stages = []
         self.leg_trial = None
+        self.precision_stage = None
 
     def read(self):
         st = self.path.stat()
@@ -407,7 +455,7 @@ class Log:
                     row = {
                         k: float(v)
                         for k, v in raw.items()
-                        if k in COLUMNS
+                        if k in ROW_COLUMNS
                         and isinstance(v, (float, int))
                         and math.isfinite(v)
                     }
@@ -422,6 +470,7 @@ class Log:
                     row["curriculum_fixed"] = 1
                 course = course_fields(raw, params)
                 stage = course.pop("stage", None)
+                self.precision_stage = course.pop("precision_stage", None)
                 row.update(course)
                 if stage and stage != "toys":
                     row.pop("level", None)
@@ -438,7 +487,9 @@ class Log:
                 # The controller changes LR per rollout. These are not restarts.
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
-                    run_start, stage, self.leg_trial, row.get("level") if row.get("curriculum_fixed") else None,
+                    run_start, stage, self.leg_trial, self.precision_stage,
+                    self.precision_stage == "park" and row.get("precision_short_goal") == 1,
+                    row.get("level") if row.get("curriculum_fixed") else None,
                     *(None if adaptive and k == "lr" else row.get(k) for k in CONFIG_KEYS),
                 )
                 self.stages.append(stage)
@@ -542,6 +593,8 @@ class Log:
             summary["stage"] = self.stages[-1]
         if self.leg_trial:
             summary["leg_trial"] = self.leg_trial
+        if self.precision_stage:
+            summary["precision_stage"] = self.precision_stage
         summary.update(
             begin=int(self.iters[start]),
             rows=end - start,

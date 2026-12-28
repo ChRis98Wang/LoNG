@@ -266,7 +266,11 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                     + cfg.reconstruction * rec + cfg.symmetry * sym
                     + geometry_weight * cfg.risk_field * rf_loss)
 
-            if placement is not None:
+            if getattr(m, "precision_stage", None):
+                # Keep headroom for the bounded FK correction. Log-probs still
+                # describe the raw Gaussian action, including near the goal.
+                loss = loss + 0.02 * (out.mean.abs() - 0.85).relu().square().mean()
+            if placement is not None and placement.predict is not None:
                 aux, diagnostics = placement.auxiliary_loss(m._seq_placement, batch["placement_labels"], mask=mask)
                 loss = loss + geometry_weight * cfg.placement_weight * aux
                 diagnostics["placement_loss"] = aux.detach()
@@ -286,8 +290,10 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             if placement is not None:
-                diagnostics["placement_head_grad"] = placement.predict.weight.grad.detach().norm()
-                diagnostics["placement_action_grad"] = placement.adjust.grad.detach().norm()
+                if placement.predict is not None:
+                    diagnostics["placement_head_grad"] = placement.predict.weight.grad.detach().norm()
+                if placement.adjust is not None:
+                    diagnostics["placement_action_grad"] = placement.adjust.grad.detach().norm()
                 if getattr(placement, "local", None) is not None:
                     diagnostics["spatial_head_grad"] = placement.local[-1].weight.grad.detach().norm()
             if pff:

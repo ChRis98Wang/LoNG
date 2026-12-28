@@ -619,12 +619,39 @@
       leg_event_brier: "整腿碰撞 Brier",
     };
     const hasLeg = (s) => s.leg_trial || Object.keys(legLabels).some((k) => Number.isFinite(s[k]));
+    const precisionStages = new Map([
+      ["park", "停车"], ["place", "精准落足"], ["memory", "GRU 空间记忆"], ["field", "概率场"],
+    ]);
+    const hasPrecision = (s) => precisionStages.has(s.precision_stage);
+    const shortPark = (s) => s.precision_stage === "park" && s.precision_short_goal === 1;
+    const precisionGuide = "Precision · " + [...precisionStages.values()].join(" → ");
+    const precisionLabels = {
+      precision_short_goal: "停车短距预热（1 为预热）",
+      precision_gate_passed: "Precision 验收通过（1 为通过）",
+      precision_gate_windows: "Precision 连续达标窗口数",
+      precision_gate_required: "Precision 所需连续达标窗口数",
+      precision_gate_pending: "本验收窗已结算局数",
+      precision_gate_window_size: "每个验收窗最少结算局数",
+      precision_gate_settle: "最近验收窗站稳率",
+      precision_gate_hit: "最近验收窗已选落点 2 cm 命中率",
+      precision_gate_rear: "最近验收窗后脚 2 cm 无碰命中 / 全部后脚运动落地",
+      precision_gate_coverage: "最近验收窗选点覆盖率",
+      precision_gate_selected: "最近验收窗已选落地数",
+      precision_gate_rear_steps: "最近验收窗全部后脚运动落地数",
+      precision_gate_odo_ratio: "最近验收窗 2 s 平移误差比（GRU / 解析）",
+      precision_gate_odo_n: "最近验收窗 2 s 留出片段数",
+      precision_gate_clean: "最近验收窗零碰撞成功率",
+      precision_gate_evidence: "最近验收窗后脚证据覆盖率",
+      precision_gate_positive: "最近验收窗整腿碰撞正样本数",
+      precision_gate_negative: "最近验收窗整腿碰撞负样本数",
+    };
     const legGuide = "按每条腿首次锁定计一次尝试，混合课程只统计玩具区。整腿样本数为窗口合计，碰撞率、预测概率和 Brier 按各自有记录的监督样本数加权。";
     const contactGuide = "终止标签可重叠，比例按有记录的结算回合加权。残差为总法向力减去地面法向力。玩具碰撞按局内发生过碰撞计。";
     const labels = {
       iteration: "最新轮次",
       level: "课程等级",
       toy_count: "玩具数",
+      ...precisionLabels,
       ...mixLabels,
       random_shapes: "随机组合玩具（1 开启）",
       layout_seed: "布局种子",
@@ -789,6 +816,7 @@
       "GRU 长时漂移": ["odo_base_xy_200_m", "odo_gru_xy_200_m", "odo_base_xy_300_m", "odo_gru_xy_300_m", "odo_base_xy_400_m", "odo_gru_xy_400_m"],
       "GRU 监督": ["odo_updates", "odo_gain", "odo_loss", "seconds"],
       精准落足: ["selected_hit_rate_2cm", "selected_error_mm", "selected_coverage", "selected_tracked"],
+      "Precision 验收": ["precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage"],
       候选观测: ["front_evidence_fraction", "rear_evidence_fraction", "candidate_overlap_fraction"],
       后脚落足: ["rear_selected_coverage", "rear_selected_error_mm", "rear_selected_clean_hit_rate_2cm", "rear_clean_per_moving"],
       选点锁定: ["selected_coverage", "lock_refused_rate", "lock_deferred_rate", "lock_missed_rate"],
@@ -801,7 +829,7 @@
       stop_kl_p95: "触发早停 KL P95",
       stop_kl_max: "触发早停 KL 最大值",
     };
-    const allLabels = { stage: "训练阶段", leg_trial: "整腿实验", ...labels, ...summaryLabels };
+    const allLabels = { stage: "训练阶段", precision_stage: "Precision 阶段", leg_trial: "整腿实验", ...labels, ...summaryLabels };
     const stageLabels = new Map([
       ["walk", "空场行走"],
       ["brake", "短程刹停"],
@@ -821,6 +849,7 @@
       return odoOnly(s) ? "独立 GRU 监督" : hasOdo(s) ? "PPO 与 GRU" : "PPO";
     }
     function coursePath(s, html = false) {
+      if (hasPrecision(s)) return precisionGuide + (isMix(s) ? "。 " + mixGuide : "");
       if (odoOnly(s) || s.curriculum_fixed === 1) return "固定采样 · " + course(s);
       if (!stageLabels.has(s.stage)) return "";
       if (isMix(s)) return mixGuide;
@@ -837,6 +866,14 @@
       }).join("");
     }
     function course(s) {
+      if (hasPrecision(s)) {
+        const name = "Precision · " + fmt("precision_stage", s.precision_stage);
+        if (shortPark(s)) return name + " · 空场短距预热";
+        return stageLabels.has(s.stage) ? name + " · " + scene(s) : name;
+      }
+      return scene(s);
+    }
+    function scene(s) {
       const count = Number.isFinite(s.toy_count) ? " · " + fmt("toy_count", s.toy_count) + " 个玩具" : " · 玩具数未知";
       if (stageLabels.has(s.stage) && s.stage !== "toys") return stageLabels.get(s.stage) + count;
       const level = Number.isFinite(s.level) ? "L" + fmt("level", s.level) : "";
@@ -852,6 +889,7 @@
     }
     function nextStage(s) {
       if (odoOnly(s)) return "固定采样，不参与晋级";
+      if (hasPrecision(s) && s.curriculum_fixed !== 0) return s.curriculum_fixed === 1 ? "固定采样场景" : "";
       if (s.curriculum_fixed === 1) return "固定场景，不晋级";
       if (s.curriculum_fixed !== 0) return "晋级设置未知";
       if (s.stage === "walk") return "下一阶段 · 短程刹停";
@@ -889,7 +927,7 @@
       }
       if (s.curriculum_forced_total > 0)
         conditions.push("累计 " + num(s.curriculum_forced_total, 0) + " 次到上限转场，未达到晋级门槛。");
-      if (!Number.isFinite(s.curriculum_window_size)) return ["晋级窗口未记录", ...conditions];
+      if (!Number.isFinite(s.curriculum_window_size)) return hasPrecision(s) ? conditions : ["晋级窗口未记录", ...conditions];
       const pair = (a, b) => fmt(a, s[a]) + " / " + fmt(b, s[b]);
       const [primary, qualified] = gateNames(s);
       return [
@@ -929,6 +967,71 @@
       lines.push("上轮闭环到达率差（试验 − 对照） " + f("odo_gate_delta"));
       return lines.join(html ? "<br>" : "　");
     }
+    function precisionStatus(s) {
+      if (!hasPrecision(s)) return "";
+      if (shortPark(s))
+        return "停车短距预热 · 约 1,000 轮，短距回合不计入验收";
+      return "阶段验收 · " + fmt("precision_gate_passed", s.precision_gate_passed) +
+        "　连续达标 " + num(s.precision_gate_windows, 0) + " / " + num(s.precision_gate_required ?? 2, 0) + " 窗" +
+        "　本窗已结 " + num(s.precision_gate_pending, 0) + " 局（至少 " + num(s.precision_gate_window_size ?? 512, 0) + " 局）";
+    }
+    function precisionBlockers(s) {
+      // Match isaac/precision_course.py. A missing value is not evidence of a
+      // failed measurement, and the trainer alone decides when the gate opens.
+      if (!hasPrecision(s) || s.precision_gate_passed === 1 || shortPark(s) ||
+          !Number.isFinite(s.precision_gate_settle)) return "";
+      const toy = ["memory", "field"].includes(s.precision_stage);
+      const misses = [], missing = [];
+      const check = (name, label, threshold, upper = false) => {
+        const key = "precision_gate_" + name, value = s[key];
+        if (!Number.isFinite(value)) missing.push(label);
+        else if (upper ? value > threshold : value < threshold)
+          misses.push(label + (upper ? "需 ≤ " : "需 ≥ ") + fmt(key, threshold));
+      };
+      check("settle", "站稳", toy ? .50 : .80);
+      if (s.precision_stage !== "park") {
+        check("selected", "已选落地", 512);
+        check("rear_steps", "后脚运动落地", 512);
+        check("coverage", "选点覆盖", toy ? .40 : .90);
+        check("rear", "后脚无碰命中", toy ? .20 : .60);
+      }
+      if (s.precision_stage === "place") {
+        check("hit", "已选命中", .70);
+        check("odo_n", "留出片段", 4096);
+        check("odo_ratio", "2 s 误差比", .80, true);
+      }
+      if (toy) {
+        check("clean", "零碰成功", .30);
+        check("evidence", "后脚证据", .50);
+      }
+      if (s.precision_stage === "field") {
+        check("positive", "正样本", 32);
+        check("negative", "负样本", 32);
+      }
+      return [misses.length ? "最近窗未达标 · " + misses.join("、") : "",
+              missing.length ? "缺少记录 · " + missing.join("、") : ""].filter(Boolean).join("　");
+    }
+    function precisionPanel(s) {
+      if (!hasPrecision(s)) return "";
+      const f = (k) => fmt(k, s[k]);
+      const title = "<div><strong>" + precisionStatus(s) + "</strong></div>";
+      if (shortPark(s)) return title;
+      const lines = ["最近验收窗 · 站稳 " + f("precision_gate_settle")];
+      if (s.precision_stage !== "park") {
+        lines[0] += "　选点覆盖 " + f("precision_gate_coverage") + "（已选 " + f("precision_gate_selected") + "）";
+        lines.push("已选落点 2 cm 命中 " + f("precision_gate_hit") +
+          "　后脚 2 cm 无碰命中 / 全部后脚运动落地 " + f("precision_gate_rear") +
+          "（后脚 " + f("precision_gate_rear_steps") + " 次）");
+      }
+      if (s.precision_stage === "place")
+        lines.push("2 s 平移误差比（GRU / 解析） " + f("precision_gate_odo_ratio") + "　留出片段 " + f("precision_gate_odo_n"));
+      if (["memory", "field"].includes(s.precision_stage))
+        lines.push("零碰成功 " + f("precision_gate_clean") + "　后脚证据 " + f("precision_gate_evidence") +
+          (s.precision_stage === "field" ? "　正 / 负样本 " + f("precision_gate_positive") + " / " + f("precision_gate_negative") : ""));
+      const blockers = precisionBlockers(s);
+      return title + lines.map((line) => "<div>" + line + "</div>").join("") +
+        (blockers ? '<div class="warn">' + blockers + "</div>" : "");
+    }
     function coursePanel(s) {
       const progress = gateProgress(s);
       const fill = s.curriculum_window_total / s.curriculum_window_size;
@@ -944,7 +1047,7 @@
         mixPanel(s) +
         (s.random_shapes === 1 && s.toy_count > 0 ? '<div>组合形状 · 每局抽取布局并平移</div>' : "") +
         (path ? '<div class="path">' + path + "</div>" : "") +
-        nextStage(s) + ttl + bar +
+        nextStage(s) + ttl + precisionPanel(s) + bar +
         progress.map((line) => "<div>" + line + "</div>").join("") + "</div>";
     }
     function odoPanel(s) {
@@ -973,6 +1076,8 @@
     for (const key of [
       ...Object.keys(contactLabels).filter((k) => k.endsWith("_rate")),
       "leg_accept_rate", "leg_positive_rate", "leg_predicted",
+      "precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage",
+      "precision_gate_clean", "precision_gate_evidence",
       "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
       "walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate",
       "curriculum_primary", "curriculum_qualified", "curriculum_primary_min", "curriculum_qualified_min",
@@ -987,6 +1092,8 @@
         : "—";
     function fmt(k, v) {
       if (k === "stage") return stageLabels.get(v) ?? "—";
+      if (k === "precision_stage") return precisionStages.has(v) ? precisionStages.get(v) + " (" + v + ")" : "—";
+      if (k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
       if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
       if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";
@@ -998,8 +1105,9 @@
       if (Number.isInteger(v) || Math.abs(v) >= 1000) return num(v, 0);
       return num(v, Math.abs(v) < 0.1 ? 4 : 2);
     }
-    const displayStage = (s) => isMix(s) ? "混合课程" : fmt("stage", s.stage);
+    const displayStage = (s) => shortPark(s) ? "空场短距预热" : isMix(s) ? "混合课程" : fmt("stage", s.stage);
     const visibleLabel = (k, s) => (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels))
+      && (hasPrecision(s) || !(k === "precision_stage" || k in precisionLabels))
       && (hasLeg(s) || !(k === "leg_trial" || k in legLabels));
     const date = () => new Date().toLocaleString("zh-CN", { hour12: false });
     let index = { runs: [], gpus: {} },
@@ -1016,12 +1124,14 @@
     function selection(r) {
       const s = runs.find((run) => run.id === r.id)?.summary ?? r;
       if (r.age == null) return "";
-      return " · " + (odoOnly(s) ? "GRU 采样 · " : "") + course(s.stage ? s : r);
+      return " · " + (odoOnly(s) ? "GRU 采样 · " : "") + course(s.stage || hasPrecision(s) ? s : r);
     }
     function tags() {
       const current = visible().filter(chosen).map((r) => runs.find((x) => x.id === r.id)?.summary ?? r);
-      $("courseGuide").textContent = current.some(isMix)
-        ? (current.every(isMix) ? mixGuide : "已选任务使用不同课程，晋级条件见各训练卡片。")
+      const multiple = "已选任务使用不同课程，晋级条件见各训练卡片。";
+      $("courseGuide").textContent = current.some(hasPrecision)
+        ? (current.every(hasPrecision) ? precisionGuide : multiple)
+        : current.some(isMix) ? (current.every(isMix) ? mixGuide : multiple)
         : current.some((s) => !odoOnly(s) && s.curriculum_fixed !== 1) ? stagedGuide : "";
       $("choices").innerHTML = visible()
         .map(
@@ -1508,6 +1618,10 @@
         ["训练类型", (r) => runType(r.summary)],
         ["当前课程或采样场景", (r) => course(r.summary)],
         ["课程路径", (r) => coursePath(r.summary)],
+        ...(data.some((r) => hasPrecision(r.summary)) ? [
+          ["Precision 验收进度", (r) => precisionStatus(r.summary)],
+          ["Precision 验收缺口", (r) => precisionBlockers(r.summary)],
+        ] : []),
         ...(hasMix ? [
           ["常规回合统计范围", (r) => isMix(r.summary) ? "玩具组" : "全部回合"],
           ["GRU 闭环试验进度", (r) => gateStatus(r.summary)],
@@ -1574,6 +1688,8 @@
           ...(odoOnly(s) ? [] : ["触发 KL 有记录 " + (s.stop_kl_n ?? "—") + " 轮，分段计时 " + (s.profile_env_ms_n ?? "—") + " 轮"]),
           runType(s) + "　" + course(s) + "　" + geometry(s) + "　" + nextStage(s),
           ...(coursePath(s) ? ["课程路径　" + coursePath(s)] : []),
+          ...(hasPrecision(s) ? [precisionStatus(s)] : []),
+          ...(precisionBlockers(s) ? [precisionBlockers(s)] : []),
           ...(isMix(s) ? ["环境占比取末轮，分组表现按各组结算数加权。常规回合指标仅统计玩具组。"] : []),
           ...(gateStatus(s) ? [gateStatus(s)] : []),
           ...gateProgress(s),

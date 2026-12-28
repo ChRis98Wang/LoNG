@@ -123,7 +123,11 @@ class T1ToyState(T1State):
         n = self.levels[ids].numel()
         stage = self.curriculum.stage_name
         yaw = torch.rand(n, device=self.device, generator=self.rng) * 2 - 1
-        if stage in ("walk", "brake"):
+        if getattr(self, "precision_warmup", False):
+            # Train repeated braking first. Evaluation always uses the full goal.
+            x = 0.85 + torch.rand(n, device=self.device, generator=self.rng)
+            yaw *= 0.12
+        elif stage in ("walk", "brake"):
             low, span, radius = (0.65, 0.40, 0.04) if stage == "walk" else (0.85, 1.0, 0.12)
             x = low + span * torch.rand(n, device=self.device, generator=self.rng)
             yaw *= radius

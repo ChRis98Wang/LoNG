@@ -4,6 +4,7 @@ import torch
 from isaaclab.managers import ActionTerm, ActionTermCfg
 from isaaclab.utils import configclass
 
+from ..precision_control import filter_residual, parking_control, placement_zone
 from ..task import lift_bias
 from .state import task_state
 
@@ -51,12 +52,25 @@ class T1JointPositionAction(ActionTerm):
         self._raw = actions.clone()
         state.older, state.prev, state._actions = state.prev, state._actions, actions.detach().clamp(-1, 1)
         goal = state.observation("goal")
-        state.moving = (goal[:, 2].expm1() > state.task["pos_tol_m"]) | (
-            torch.atan2(goal[:, 4], goal[:, 3]).abs() > state.task["yaw_tol_rad"]
-        )
+        if state.precision_stage:
+            # The same pre-action sensor estimate drives the actor's lock gate,
+            # the clock preview and the clock update at the end of this tick.
+            state.parked, state.clock_target = parking_control(
+                goal, state.parked, state.task["pos_tol_m"], state.task["yaw_tol_rad"]
+            )
+            state.moving = ~state.parked
+            state.step_zone = placement_zone(goal) & (state.precision_stage != "park")
+            preview = state.clock.preview(state.clock_target)
+            state._actions = filter_residual(state.prev, state._actions, preview.activity)
+        else:
+            state.moving = (goal[:, 2].expm1() > state.task["pos_tol_m"]) | (
+                torch.atan2(goal[:, 4], goal[:, 3]).abs() > state.task["yaw_tol_rad"]
+            )
         command = state.home + state._actions * self._scale
         if self.cfg.lift_bias_m:
-            command += lift_bias(state.clock.preview(state.moving).swing, self.cfg.lift_bias_m)
+            if not state.precision_stage:
+                preview = state.clock.preview(state.moving)
+            command += lift_bias(preview.swing, self.cfg.lift_bias_m)
         if state.dr is not None:
             if self._env.common_step_counter % 5 == 0:
                 state.dr.disturb(state.episode_length_buf * self._env.step_dt)

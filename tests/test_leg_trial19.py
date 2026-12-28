@@ -92,6 +92,7 @@ class TwoLanes:
             "feet": torch.zeros(2, 4, 36),
             "placement_labels": torch.zeros(2, 4, 25, 3),
         }
+        obs["goal"][:, 2] = math.log1p(1.0)
         obs["proprio"][:, 8] = -1
         obs["foothold_map"][..., 1] = 1
         obs["placement_labels"][..., 1] = 0.05
@@ -109,9 +110,12 @@ class TwoLanes:
 
 
 @pytest.mark.parametrize("known", [True, False])
-def test_executed_only_ppo(known):
+@pytest.mark.parametrize("precision", [False, True])
+def test_executed_only_ppo(known, precision):
     torch.manual_seed(71)
     cfg = settings("field")
+    if precision:
+        cfg.update(precision_stage="field", precision_schema="precision20-v1")
     m = make_model(cfg, "cpu")
     h = m.placement
     with torch.no_grad():

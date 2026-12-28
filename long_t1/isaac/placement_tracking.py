@@ -57,6 +57,8 @@ class PlacementTracker:
         )
         self._target = torch.zeros(n, 4, 2, device=device)
         self._impact_error = torch.zeros(n, 4, device=device)
+        self._clock_cost = torch.zeros_like(self._impact_error)
+        self.clock_stats = torch.zeros(n, 2, device=device)
         self._totals = torch.zeros(n, len(TRACK_KEYS), device=device)
         self.reward = torch.zeros(n, device=device)
         self._choice = torch.zeros_like(self._target)
@@ -83,6 +85,8 @@ class PlacementTracker:
             self._impact_toy,
             self._target,
             self._impact_error,
+            self._clock_cost,
+            self.clock_stats,
             self._totals,
             self.reward,
             self._choice,
@@ -104,12 +108,15 @@ class PlacementTracker:
         return self._totals
 
     @torch.no_grad()
-    def update(self, feet, force, targets, valid, load, moving, *, trace=None, ticks=None, choice=None) -> torch.Tensor:
+    def update(self, feet, force, targets, valid, load, moving, *, trace=None, ticks=None, choice=None,
+               touchdown_phase=None) -> torch.Tensor:
         """Return per-environment impulses, once per confirmed touchdown.
 
         Feet [N,4,3] and target xy [N,4,2] share the absolute lane frame.
         Force, target validity and peak toy load are [N,4]. The motion command
         [N] and validity at the first unloaded sample decide eligibility.
+        V20 instead supplies [N,4] walk-zone masks, including missed locks.
+        A real command matched outside the zone remains scoreable per leg.
         """
         low, high = force < 2.0, force > 5.0
         toy = load > 0.5
@@ -125,7 +132,8 @@ class PlacementTracker:
         # one-tick release by overwriting its snapshot on the next release.
         self._target = torch.where(first[..., None], targets, self._target)
         self._valid = torch.where(first, valid, self._valid)
-        self._moving = torch.where(first, moving[:, None], self._moving)
+        per_foot = moving.ndim == 2
+        self._moving = torch.where(first, moving if per_foot else moving[:, None], self._moving)
 
         # A one-tick impact followed by flight was part of the swing. Attribute
         # any toy hit on that tick to the swing instead of losing it to debounce.
@@ -163,6 +171,12 @@ class PlacementTracker:
                 self._consumed = self._consumed & choice.active
                 available = choice.active & ~self._consumed
             match = eligible & available
+            if per_foot:
+                # A pre-armed lock can cross the braking boundary before
+                # release. Include only the matched leg, never a consumed
+                # command. Matches precede impact, so this is latched before
+                # commanded is read on the later confirmation tick.
+                self._moving |= match
             self._waiting = eligible & ~available
             if frozen:
                 # A newer lock might already be active at confirmation. Only
@@ -182,7 +196,7 @@ class PlacementTracker:
             )
             self.lock_counts.add_((torch.stack(outcomes, -1) & commanded[..., None]).sum(1))
         if trace is not None:
-            trace.observe(ticks, first, impact, landed, moving, valid, targets, feet,
+            trace.observe(ticks, first, impact, landed, self._moving if per_foot else moving, valid, targets, feet,
                           swing_collision, impact_collision, **({} if match is None else {"match": match}))
         columns = (
             tracked,
@@ -235,4 +249,18 @@ class PlacementTracker:
                 # incurs a bounded cost. Never pay for extra steps or an unsafe point.
                 missing = tracked & ~selected
                 self.reward -= 0.02 * ((selected & ~clean_selected) | missing).sum(1)
+            if touchdown_phase is not None:
+                # Freeze the clock at first contact. The debounced load one tick
+                # later must never be used to shift an early or late landing.
+                clock_error = (touchdown_phase.phase - touchdown_phase.phase.round()).abs()
+                agreement = torch.exp(-0.5 * (clock_error / 0.08).square())
+                cost = touchdown_phase.activity[:, None] * (1.0 - agreement)
+                self._clock_cost = torch.where(impact, cost, self._clock_cost)
+                # Only a clean 2 cm touchdown earns the timing discount.
+                # The best possible net impulse is zero, so extra steps cannot
+                # farm positive reward. Never discount a missed command or hit.
+                charged = self._clock_cost * clean_selected
+                self.reward -= 0.003 * charged.sum(-1)
+                self.clock_stats[:, 0] += clean_selected.sum(-1)
+                self.clock_stats[:, 1] += charged.sum(-1)
         return self.reward

@@ -229,6 +229,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     if latest.exists() and (args.resume is None or latest.resolve() != args.resume.resolve()):
         raise FileExistsError(f"Refusing to overwrite {latest}. Choose --resume or a new --out.")
     ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    if ckpt and ckpt["config"].get("precision_stage"):
+        parser.error("V20 uses precision_train with a passed source stage")
     if args.mixed_course:
         from .mixed import migrate
         ckpt = migrate(ckpt)

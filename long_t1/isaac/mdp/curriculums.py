@@ -130,8 +130,14 @@ def episode_records(state, ids):
             samples = [state.placement.selected, state.placement.rear]
             if state.locked:
                 samples.append(state.placement.lock_counts)
+            timed = getattr(state, "precision_stage", None) in ("place", "memory", "field")
+            if timed:
+                samples.append(state.placement.clock_stats)
             packed = torch.cat([x[ids] for x in samples], -1)
             for row, (n, err, hits, *rest) in zip(rows, packed.tolist(), strict=True):
+                if timed:
+                    row.update(clock_clean_count=int(rest[-2]), clock_error_sum=rest[-1])
+                    rest = rest[:-2]
                 row.update(selected_tracked=int(n), selected_error_sum_m=err, selected_hits_2cm=int(hits))
                 row.update(zip(REAR_KEYS, rest[:len(REAR_KEYS)], strict=True))
                 if state.locked:

@@ -43,12 +43,17 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
     staged = bool(schedule.get("staged", False))
     stage = schedule.get("start_stage", "walk") if staged else "toys"
     method = "pff15" if "pff" in cfg else cfg.get("placement", {}).get("method", baseline)
+    precision = cfg.get("precision_stage")
+    if cfg.get("leg_trial"):
+        method = "leg19-" + cfg["leg_trial"]
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": EXPERIMENT_ID if staged else "legacy",
+        "experiment_id": "T1-20261228-20" if precision else (EXPERIMENT_ID if staged else "legacy"),
         "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
-        "method": ("leg19-" + cfg["leg_trial"]) if cfg.get("leg_trial") else method,
+        "method": "precision20-" + precision if precision else method,
+        "precision_stage": precision,
+        "precision_source": cfg.get("precision_source"),
         "leg_trial": cfg.get("leg_trial"),
         "gru_odom": cfg.get("gru_odom"),
         "toy_transfer": cfg.get("toy_transfer"),

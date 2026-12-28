@@ -2,6 +2,7 @@
 
 from ..foothold import trot_rate
 from ..mixed import collision_scale
+from ..precision_control import parking_rate
 from ..staged import step_rate
 from ..task import reward_rates
 from .state import task_state
@@ -39,6 +40,10 @@ def _rates(env):
         )
         if getattr(s, "staged", False):
             s.rates[:, 1] += step_rate(s)
+            if getattr(s, "precision_stage", None):
+                s.rates[:, 1] += parking_rate(
+                    s.previous_distance, s.distance, s.speed, s.angular[:, 2], s.task["pos_tol_m"]
+                )
         if s.experimental:
             penalty = s.signals.step_pen
             mixed = getattr(s, "mixed", False)

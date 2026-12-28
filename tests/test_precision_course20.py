@@ -1,0 +1,207 @@
+"""V20 gate denominators, fresh transfer and head isolation."""
+
+from copy import deepcopy
+
+import pytest
+import torch
+
+from long_t1.isaac import precision_train as cli
+from long_t1.isaac.precision_course import STAGES, WINDOW, Readiness
+from long_t1.run import make_model
+
+
+def settings(stage):
+    cfg = cli.settings(cli.parse(["--root", "unused", "--stage", stage]))
+    cfg["train"]["hidden"] = 32
+    return cfg
+
+
+def episode(toys=False, **kw):
+    return dict(
+        {
+            "scene": "toy_l0_4" if toys else "toy_empty_full",
+            "stage": "toys" if toys else "full",
+            "toy_count": 4 if toys else 0,
+            "goal_x_m": 3.27,
+            "settled": True,
+            "reason": "success",
+            "zero_collision": True,
+            "placement_moving_touchdowns": 20,
+            "selected_tracked": 18,
+            "selected_hits_2cm": 15,
+            "rear_moving_touchdowns": 10,
+            "rear_selected_clean_hits_2cm": 6,
+        },
+        **kw,
+    )
+
+
+def stats(**kw):
+    return dict(
+        {
+            "odo_n_100": 5000,
+            "odo_base_xy_100_m": 0.045,
+            "odo_gru_xy_100_m": 0.015,
+            "precision_toy_frames": 256,
+            "rear_evidence_fraction": 0.75,
+            "leg_positive": 40,
+            "leg_supervised": 80,
+        },
+        **kw,
+    )
+
+
+def test_park_uses_complete_independent_long_goal_windows():
+    gate = Readiness("park")
+    assert not gate.update([episode(goal_x_m=1.84)] * WINDOW, {})
+    assert not gate.last
+    assert not gate.update([episode()] * (WINDOW - 1), {})
+    assert not gate.streak
+    assert not gate.update([episode()], {})
+    assert gate.streak == 1
+    assert not gate.update([episode(settled=False)] * WINDOW, {})
+    assert not gate.streak
+    assert not gate.update([episode()] * WINDOW, {})
+    assert gate.update([episode()] * WINDOW, {})
+    assert not gate.update([episode()] * WINDOW, {})
+
+
+def test_place_requires_real_coverage_rear_and_holdout_evidence():
+    gate = Readiness("place")
+    for kwargs in (
+        {"selected_tracked": 16},
+        {"selected_hits_2cm": 12},
+        {"rear_selected_clean_hits_2cm": 5},
+        {"settled": False},
+    ):
+        assert not gate.update([episode(**kwargs)] * WINDOW, stats())
+        assert not gate.streak
+    assert not gate.update([episode()] * WINDOW, {})
+    assert not gate.streak
+    assert not gate.update([episode()] * WINDOW, stats(odo_gru_xy_100_m=0.05))
+    assert not gate.streak
+    gate.update([episode()] * 256, stats(odo_n_100=100))
+    log = stats()
+    assert not gate.update([episode(selected_hits_2cm=14)] * 256, log)
+    assert log["precision_gate_hit"] == pytest.approx(29 / 36)
+    assert log["precision_gate_coverage"] == 0.9
+    assert log["precision_gate_rear"] == 0.6
+    assert gate.update([episode()] * WINDOW, stats())
+
+
+def test_field_cannot_pass_on_empty_or_one_class():
+    gate = Readiness("field")
+    assert not gate.update([episode()] * WINDOW, {})
+    assert not gate.last
+    rows = [episode(toys=True)] * WINDOW
+    for kwargs in (
+        {"leg_positive": 0},
+        {"leg_supervised": 40},
+        {"rear_evidence_fraction": 0.05},
+    ):
+        assert not gate.update(rows, stats(**kwargs))
+        assert not gate.streak
+    assert not gate.update(rows, stats())
+    assert gate.update(rows, stats())
+
+
+def parent_for(stage):
+    cfg = settings(stage)
+    gate = Readiness(stage)
+    for _ in range(2):
+        gate.update([episode(stage in ("memory", "field"))] * WINDOW, stats())
+    cfg["precision_gate"] = gate.snapshot()
+    return {
+        "config": cfg,
+        "model": make_model(cfg, "cpu").state_dict(),
+        "iteration": 20,
+        "gru_odom": {"model": {"a": torch.zeros(1)}, "updates": 10},
+    }
+
+
+@pytest.mark.parametrize("stage", STAGES[1:])
+def test_strict_parent_preserves_all_existing_weights(stage):
+    cfg = settings(stage)
+    parent = parent_for(STAGES[STAGES.index(stage) - 1])
+    model = make_model(cfg, "cpu")
+    assert cli.transfer(cfg, model, parent) is parent["gru_odom"]
+    assert model.placement.precision_stage == stage
+    for name, value in parent["model"].items():
+        torch.testing.assert_close(model.state_dict()[name], value)
+    if stage == "memory":
+        assert not model.placement.path.weight.count_nonzero()
+        assert not model.placement.local[-1].weight.count_nonzero()
+    if stage == "field":
+        assert not model.placement.support.count_nonzero()
+        assert not model.placement.event.weight.count_nonzero()
+    bad = deepcopy(parent)
+    bad["model"].pop("log_std")
+    with pytest.raises(ValueError, match="state change"):
+        cli.transfer(cfg, model, bad)
+    parent["config"]["precision_gate"]["windows"] = 1
+    with pytest.raises(ValueError, match="readiness"):
+        cli.transfer(cfg, model, parent)
+
+
+def test_no_smoke_transfer_or_skipping_or_overwrite(tmp_path):
+    gate = Readiness("park", smoke=True)
+    for _ in range(3):
+        assert not gate.update([episode()] * WINDOW, {})
+    assert not gate.snapshot()["passed"]
+    cfg = settings("place")
+    m = make_model(cfg, "cpu")
+    src = parent_for("park")
+    src["config"]["precision_smoke"] = True
+    with pytest.raises(ValueError, match="compatible"):
+        cli.transfer(cfg, m, src)
+    with pytest.raises(ValueError, match="compatible"):
+        cli.transfer(cfg, m, parent_for("memory"))
+    with pytest.raises(SystemExit):
+        cli.parse(["--root", "unused", "--source", "v19.pt"])
+    (tmp_path / "park").mkdir()
+    (tmp_path / "park" / "latest.pt").touch()
+    with pytest.raises(FileExistsError):
+        cli.main(["--root", str(tmp_path)])
+
+
+def test_launcher_stops_at_first_unmet_gate(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, check: calls.append(cmd))
+    with pytest.raises(SystemExit, match="did not pass"):
+        cli.main(["--root", str(tmp_path), "--through", "field"])
+    assert len(calls) == 1
+    assert "park" in calls[0] and "--source" not in calls[0]
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_schedule(stage):
+    cfg = settings(stage)
+    spatial = stage in ("memory", "field")
+    assert cfg["gru_odom"]["gain"] == (0.25 if spatial else 0)
+    assert cfg["toy"]["scene"]["name"] == (
+        "curriculum" if spatial else "toy_empty_full"
+    )
+    assert cfg["toy"]["scene"]["random_shapes"]
+    assert cfg["train"]["num_envs"] == (544 if spatial else 608)
+    assert cfg["isaac"]["camera_name"] == "tof_main"
+    assert (cfg["camera"]["width"], cfg["camera"]["height"]) == (288, 190)
+
+
+def test_only_active_heads_are_built():
+    park, place, memory, field = [
+        make_model(settings(stage), "cpu").placement for stage in STAGES
+    ]
+    assert not list(park.parameters())
+    assert dict(place.named_parameters()).keys() == {"adjust"}
+    assert memory.event is None
+    assert field.event is not None
+
+
+def test_physical_dwell_after_brush_is_distinct_from_success():
+    gate = Readiness("memory")
+    good = [episode(toys=True)] * (WINDOW // 2)
+    disqualified = [episode(toys=True, reason="failure", zero_collision=False)] * (WINDOW // 2)
+    log = stats()
+    gate.update(good + disqualified, log)
+    assert log["precision_gate_settle"] == 1.0
+    assert log["precision_gate_clean"] == 0.5

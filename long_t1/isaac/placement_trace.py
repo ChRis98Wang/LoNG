@@ -47,7 +47,7 @@ class PlacementTrace:
         self.release = torch.zeros(n, 4, len(_RELEASE) + len(_DECISION), device=device)
         self.impact = torch.zeros(n, 4, len(_IMPACT) + len(_DECISION), device=device)
         # Match and controller-onset timestamps preceding the scored decision.
-        # Match == 0 denotes legacy scoring, -1 a swing without an attempt.
+        # Match == 0 denotes legacy scoring, -1 missed, -2 no command due.
         self.lock = torch.zeros(n, 4, 2 + len(_DECISION), device=device)
         self.onset = torch.zeros(n, 4, device=device)
         self.count = torch.zeros(n, 4, device=device, dtype=torch.long)
@@ -153,11 +153,16 @@ class PlacementTrace:
             return
         n = self.n
         tick = ticks[:n, None].expand(-1, 4)
+        scoped = moving[:n] if moving.ndim == 2 else moving[:n, None].expand(-1, 4)
         if match is not None:
             active = self.choice.active[:n]
             self.onset = torch.where(active & (self.onset == 0), tick, self.onset).masked_fill(~active, 0)
             # A fresh physical release invalidates even a one-tick false release.
             self.lock[..., 0].masked_fill_(first[:n], -1)
+            if moving.ndim == 2:
+                self.lock[..., 0].masked_fill_(first[:n] & ~scoped, -2)
+                # A late acquisition can make an initially idle leg eligible.
+                self.release[..., 1].masked_fill_(match[:n], 1)
             snapshot = torch.cat((tick[..., None], self.onset[..., None], self.commanded), -1)
             if self.freeze_world:
                 # Keep the current projection in at_release and before_impact
@@ -167,7 +172,7 @@ class PlacementTrace:
             torch.where(match[:n, :, None], snapshot, self.lock, out=self.lock)
         release = torch.cat(
             (
-                torch.stack((tick, moving[:n, None].expand(-1, 4), valid[:n]), -1),
+                torch.stack((tick, scoped, valid[:n]), -1),
                 reference[:n],
                 self.commanded,
             ),
@@ -263,7 +268,7 @@ def _decode(leg, sequence, values):
         deferred = match > release
         status = "deferred" if deferred else "at_release"
         if match < 0:
-            status = "missed"
+            status = "uncommanded" if match == -2 else "missed"
         elif locked["confidence"] <= 0:
             status = "refused"
         result.update(

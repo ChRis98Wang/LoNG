@@ -351,7 +351,10 @@ class LoNG(nn.Module):
         route = None
         if self.locked:
             placement, delta, lock, route, decision, nominal = self.placement.execute(
-                y, obs, state, done, mean, replay=replay
+                # V20 selectors read motion context but cannot change the gait
+                # through a dense label or a sparse collision gradient.
+                y.detach() if self.placement.precision_stage else y,
+                obs, state, done, mean, replay=replay
             )
             if trace is not None and getattr(self.placement, "event", None) is not None:
                 self.placement.collection_logits = placement[0, ..., 50:].detach()

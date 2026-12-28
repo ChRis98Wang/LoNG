@@ -27,6 +27,8 @@ def reset_robot(env, env_ids):
         seed = torch.randint(0, 2**31 - 1, (), device="cpu").item()
         state.rng.manual_seed(seed)
         state.camera.rng.manual_seed(seed + 1)
+        if getattr(state, "step_requests", None) is not None:
+            state.step_requests.rng.manual_seed(seed + 19001)
 
     if getattr(state, "layouts", None) is not None:
         if not state.auto_reset and len(ids) == env.num_envs:
@@ -66,6 +68,10 @@ def reset_robot(env, env_ids):
         # fresh forward kinematics for the very first foot observations.
         env.sim.forward()
     state.clock.reset(ids, phase=state.robot_cfg["initial_phase"])
+    if getattr(state, "precision_stage", None):
+        state.parked[ids] = False
+        if state.step_requests is not None:
+            state.step_requests.reset(ids)
     state.limit[ids] = state.budgets[state.levels[ids]]
     state.hold[ids] = 0
     state.stats[ids] = 0.0

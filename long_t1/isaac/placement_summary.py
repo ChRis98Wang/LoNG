@@ -39,4 +39,8 @@ def aggregate(records):
         if picked:
             totals["rear_selected_hit_rate_2cm"] = totals["rear_selected_hits_2cm"] / picked
             totals["rear_selected_error_mm"] = 1000 * totals["rear_selected_error_sum_m"] / picked
+    if records and "clock_clean_count" in records[0]:
+        count = totals["clock_clean_count"] = sum(r["clock_clean_count"] for r in records)
+        if count:
+            totals["clock_cost_per_clean_hit"] = 0.003 * sum(r["clock_error_sum"] for r in records) / count
     return totals

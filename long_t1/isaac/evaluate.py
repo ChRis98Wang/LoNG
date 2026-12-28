@@ -180,6 +180,9 @@ def evaluate(
             summary["rear_clean_min"] = cfg["toy"]["curriculum"]["rear_clean_min"]
     if "evaluation_odom_gain" in cfg["isaac"]:
         summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
+    if cfg.get("precision_stage"):
+        summary["precision_stage"] = cfg["precision_stage"]
+        summary["precision_smoke"] = cfg["precision_smoke"]
     if cfg.get("leg_trial"):
         summary["leg_trial"] = cfg["leg_trial"]
         if cfg["leg_trial"] == "field":

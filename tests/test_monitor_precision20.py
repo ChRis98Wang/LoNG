@@ -1,0 +1,239 @@
+"""Precision stages, last validation snapshots and copyable dashboard output."""
+
+import json
+import shutil
+import subprocess
+
+import pytest
+
+from scripts import monitor_long as board
+
+
+def snapshot(iteration, precision_stage="place", **overrides):
+    return {
+        "iteration": iteration,
+        "stage": "full",
+        "precision_stage": precision_stage,
+        "precision_gate_passed": 0,
+        "precision_gate_windows": 1,
+        "precision_gate_settle": 0.81,
+        "precision_gate_hit": 0.32,
+        "precision_gate_rear": 0.19,
+        "precision_gate_coverage": 0.95,
+        **overrides,
+    }
+
+
+def write(path, *rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def test_gate_is_last_snapshot_in_summary_and_downsampled_bins(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    rows = [snapshot(i, episodes=i) for i in range(1, 363)]
+    rows[-1] = snapshot(
+        362,
+        precision_gate_passed=1,
+        precision_gate_windows=2,
+        precision_gate_settle=0.91,
+        precision_gate_hit=0.43,
+        precision_gate_rear=0.26,
+        precision_gate_coverage=1,
+        precision_short_goal=False,
+        precision_gate_required=2,
+        precision_gate_window_size=512,
+        precision_gate_pending=126,
+        precision_gate_clean=0.56,
+        precision_gate_evidence=0.75,
+        precision_gate_odo_ratio=1.42,
+        precision_gate_positive=19,
+        precision_gate_negative=1105,
+        precision_gate_selected=922,
+        precision_gate_rear_steps=712,
+        precision_gate_odo_n=4536,
+    )
+    write(path, *rows)
+    report = board.Log(path).report(0, board.PRECISION_SNAPSHOTS)
+    assert report["bin"] == 2 and report["summary"]["rows"] == 362
+    for row in (report["summary"], report["points"][-1], board.latest_course(path)):
+        assert all(row[key] == rows[-1][key] for key in board.PRECISION_SNAPSHOTS)
+    assert report["summary"]["precision_stage"] == "place"
+    assert report["summary"]["stage"] == "full"
+
+
+def test_warmup_split_and_nullable_snapshot(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    write(
+        path,
+        snapshot(
+            1000, "park", precision_short_goal=True, precision_gate_odo_ratio=1.35
+        ),
+        snapshot(
+            1001,
+            "park",
+            precision_short_goal=False,
+            precision_gate_odo_ratio=None,
+            precision_gate_settle=None,
+            precision_gate_pending=0,
+        ),
+    )
+    log = board.Log(path)
+    summary = log.report(100, set())["summary"]
+    assert summary["rows"] == 1 and summary["excluded_rows"] == 1
+    assert summary["precision_short_goal"] == summary["precision_gate_pending"] == 0
+    summary = log.report(100, set(), "all")["summary"]
+    assert (
+        "precision_gate_odo_ratio" not in summary
+        and "precision_gate_settle" not in summary
+    )
+
+
+def test_stage_split_settings_nulls_and_rewind(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    cfg = snapshot(0, "park", train={}, precision_gate_passed=1)
+    (tmp_path / "settings_0000000.json").write_text(json.dumps(cfg))
+    write(path, {"iteration": 1, "stage": "full", "precision_gate_hit": None})
+    log = board.Log(path)
+    for row in (log.report(100, set())["summary"], board.latest_course(path)):
+        assert row["precision_stage"] == "park" and row["precision_gate_passed"] == 1
+        assert "precision_gate_hit" not in row
+    with path.open("a") as stream:
+        stream.write('{"iteration":2,"stage":"full","precision_stage":"place"}\n')
+    summary = log.report(100, set())["summary"]
+    assert summary["rows"] == 1 and summary["precision_stage"] == "place"
+    assert not board.PRECISION_SNAPSHOTS.intersection(summary)
+    all_rows = log.report(100, set(), "all")["summary"]
+    assert all_rows["mixed"] and all_rows["rows"] == 2
+    assert not board.PRECISION_SNAPSHOTS.intersection(all_rows)
+    with path.open("a") as stream:
+        stream.write('{"iteration":2,"stage":"full","precision_gate_passed":0}\n')
+    summary = log.report(100, set())["summary"]
+    assert summary["rows"] == 2 and summary["precision_stage"] == "park"
+    assert summary["precision_gate_passed"] == 0
+
+
+def test_unknown_stage_and_invalid_rates_are_not_exposed(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    write(path, snapshot(1, "<script>"))
+    for row in (
+        board.Log(path).report(100, set())["summary"],
+        board.latest_course(path),
+    ):
+        assert (
+            "precision_stage" not in row
+            and not board.PRECISION_SNAPSHOTS.intersection(row)
+        )
+    write(
+        path,
+        snapshot(
+            2,
+            "memory",
+            precision_gate_passed=2,
+            precision_gate_windows=-1,
+            precision_gate_rear=None,
+            precision_gate_coverage=1.1,
+            precision_gate_hit=-0.1,
+            precision_gate_settle=0,
+            precision_gate_odo_ratio=-0.1,
+            precision_gate_evidence=2.1,
+            precision_gate_positive=2.5,
+            precision_gate_negative=-1,
+            precision_short_goal=2,
+        ),
+    )
+    row = board.Log(path).report(100, set())["summary"]
+    assert board.PRECISION_SNAPSHOTS.intersection(row) == {"precision_gate_settle"}
+    assert row["precision_gate_settle"] == 0
+
+
+def test_precision_cards_text_table_and_legacy_display():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node needed to run the embedded formatting code")
+    source = board.PAGE.read_text().split("<script>")[1].split('$("pause").onclick')[0]
+    rows = [
+        snapshot(1, "park", curriculum_fixed=1, precision_gate_hit=None),
+        snapshot(
+            2,
+            "place",
+            curriculum_fixed=1,
+            precision_gate_windows=2,
+            precision_gate_passed=1,
+        ),
+        snapshot(3, "memory", stage="toys", mixed_course=1, level=0, toy_count=4),
+        snapshot(
+            4,
+            "field",
+            stage="toys",
+            mixed_course=1,
+            level=0,
+            toy_count=4,
+            precision_gate_pending=257,
+            precision_gate_evidence=0.6,
+            precision_gate_clean=0.31,
+            precision_gate_positive=12,
+            precision_gate_negative=190,
+        ),
+        snapshot(5, "park", curriculum_fixed=1, precision_short_goal=1),
+        snapshot(
+            6,
+            "place",
+            curriculum_fixed=1,
+            precision_gate_odo_ratio=1.16,
+            precision_gate_odo_n=4020,
+            precision_gate_selected=519,
+            precision_gate_rear_steps=170,
+        ),
+    ]
+    js = """
+    const elements = {};
+    const document = {getElementById: id => elements[id] ??= {}};
+    runs = DATA.map((s,i) => ({id:String(i),name:"test",live:true,age:1,summary:{rows:1,...s}}));
+    index.runs = runs;
+    tags();
+    const old = {name:"old",summary:{rows:1,leg_trial:"precision",stage:"full"}};
+    console.log(JSON.stringify({
+      cards:runs.map(card), text:summaryText(runs), tsv:tableText([...runs, old]),
+      tags:elements.choices.innerHTML, guide:elements.courseGuide.textContent, groups,
+      old:[card(old), summaryText([old]), tableText([old])]
+    }));
+    """.replace("DATA", json.dumps(rows))
+    view = json.loads(subprocess.check_output([node], input=source + js, text=True))
+    park, place, memory, field, warm, waiting = view["cards"]
+    assert "未通过" in park and "后脚证据 —" in memory
+    assert "约 1,000 轮" in warm and "未通过" not in warm
+    assert "空场短距预热" in warm and "空场全程" not in warm
+    for rendered in (warm, view["text"], view["tsv"]):
+        assert "短距回合不计入验收" in rendered
+    for rendered in (field, view["text"], view["tsv"]):
+        assert "本窗已结 257 局（至少 512 局）" in rendered
+        assert "正样本需 ≥ 32" in rendered and "负样本需 ≥ 32" not in rendered
+    assert (
+        "正 / 负样本 12 / 190" in field
+        and "零碰成功 31.0%" in field
+        and "后脚证据 60.0%" in field
+    )
+    assert "2 s 平移误差比（GRU / 解析） 1.16" in waiting
+    assert "留出片段需 ≥ 4,096" in waiting and "后脚运动落地需 ≥ 512" in waiting
+    assert "已选落地需 ≥ 512" not in waiting and "2 s 误差比需 ≤ 0.80" in waiting
+    assert "固定场景，不晋级" not in park
+    assert "混合课程 · L0 · 4 个玩具" in field and "GRU 空间记忆" in memory
+    for name in (
+        "停车 (park)",
+        "精准落足 (place)",
+        "GRU 空间记忆 (memory)",
+        "概率场 (field)",
+    ):
+        assert all(name in view[key] for key in ("tags", "text", "tsv"))
+    for rendered in (place, view["text"], view["tsv"]):
+        assert "已通过" in rendered and "连续达标 2 / 2 窗" in rendered
+        assert "全部后脚运动落地" in rendered
+    for rendered in (place, view["text"]):
+        assert all(
+            percent in rendered for percent in ("81.0%", "32.0%", "19.0%", "95.0%")
+        )
+    assert "最近验收窗已选落点 2 cm 命中率\t\t0.32\t0.32\t0.32\t" in view["tsv"]
+    assert "最近验收窗整腿碰撞正样本数\t\t\t\t12\t" in view["tsv"]
+    assert "停车 → 精准落足 → GRU 空间记忆 → 概率场" in view["guide"]
+    assert all("Precision" not in value for value in view["old"])
+    assert set(view["groups"]["Precision 验收"]) <= board.LAST

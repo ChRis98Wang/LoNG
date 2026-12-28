@@ -564,6 +564,8 @@ def main(argv=None):
             raise
         a.saved_scene = "unknown"
     a.scene = a.scene or a.saved_scene
+    if cfg.get("precision_stage") and a.backend != "isaaclab":
+        raise ValueError("Use --backend isaaclab for the Precision parking controller")
     if cfg.get("leg_trial") == "precision" and (
         a.backend != "isaaclab" or a.scene in EVAL_SCENES[: len(TOY_COUNTS)]
     ):

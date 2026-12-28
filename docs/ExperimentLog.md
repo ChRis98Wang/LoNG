@@ -280,6 +280,60 @@
 
 **验证**　已测试空闲卡检查、UUID 绑定、OOM 降档、双卡共同选档、日志时间对齐、旧目录保护和两代启动器兼容性。当前环境无训练机 GPU，显存数字为旧版实测与新目标。正式 V19 占用、吞吐与后续课程峰值待 2101 和 4004 验证。
 
+<a id="precision20"></a>
+
+## T1-20261228-20 · Precision 先停车和落足，再启用空间记忆与概率场
+
+**动机**　基于 `c8a6450` 单独开发，原训练与历史分支保持原状。此前 V17 的两组各 64 局评估中，Swing 与 Clearance 分别有 49、44 局直接确认膝部撞玩具。仅选安全落点无法排除腿部扫过玩具。V20 保留原非足触地、冲击与越界终止，先把执行问题和候选点选择问题分开。
+
+**实验链**　新入口只接受 `park → place → memory → field`，见[启动命令和全部门槛](../README.md)。新一轮从随机权重开始，使用 Manager、Newton MJWarp、本体和单路头部 ToF。训练中真实位姿、接触和障碍几何只用于评分、批评器与辅助监督。没有教师策略、BC 或 DAgger。每个阶段记录来源、迭代、已通过窗口和配置。V20 禁止通过旧训练入口把阶段间迁移当作同任务续训。
+
+| 阶段 | 实际参数和控制 | 验收时排除的误导信号 |
+|---|---|---|
+| park | LoNG 编码器、循环控制器、双价值网络。去掉候选评分层和落足修正参数，GRU 旁路监督 | 只报 3.27 m 全距离结算。前 1,000 轮新采样的短程回合即使延后结束也不计入 |
+| place | 增加每脚 3×2 个修正参数，共 24 个。使用相位预锁、编码器正运动学和受限的腿部位置修正 | 未选、漏配计入覆盖分母。参考格命中不代替指定落点命中。后轮用首次加载位置，防止滚动混入 |
+| memory | 初始增益 0.25，6 s / 5 cm 局部记忆。候选几何评分和扫掠头从中性值启动，未知区域拒选 | 后脚真实触地和地图可见性分报。共用运动特征在辅助头输入处停止梯度。空场复习不贡献玩具监督 |
+| field | 保留几何可行性筛选，增加执行结果头。新头支持计数为零时不改变原排序 | 每次锁定只匹配本脚本次摆动。未观测完整且无明确碰撞、拒选和跨重置的样本都不能标成安全 |
+
+**停车与触地**　估计位置和航向控制时钟活动度与关节残差平滑。成功仍由真实位置、航向和双速度连续 2 s 判定。碰过玩具后仍能停稳只计入实际站稳，严格成功另外统计。前两阶段 GRU 增益为零，place 的留出环境用相同轨迹比较 2 s 平移误差。通过后，后两阶段在新进程中使用 0.25 增益，不再等待玩具到达率触发试验。该增益是起始选择，仍需在未训练布局上与 0 增益配对验证。
+
+**时钟奖励**　复用现有四脚平滑支撑、对角一致性和摆腿净空。新增以实际首次加载相位为中心的时序项。在指定落点误差不超过 2 cm 且全摆动和触地无碰撞时，记相位与最近加载点的周期距离为 d，记当时的步态活动度为 a。一次确认触地的额外代价为 `0.003 × a × (1 − exp(−0.5 × (d / 0.08)²))`。0.08 周期在 1.65 Hz 匀速时约为 48 ms。该代价在准时落地或时钟归零时为零。漏配、撞击或偏离目标仍受原有惩罚。确认负载的下一拍不会改变首次触地时刻。指标记录为 `clock_clean_count` 和 `clock_cost_per_clean_hit`。该权重是待验证的起始值。
+
+### Toy K 的取舍
+
+检查时 toy 的 `experiment/toy-distill-mix-k`、`experiment/toy-distill-k-concat`、`experiment/toy-distill-k-wheel-risk`、`experiment/toy-distill-k-memory` 和 `experiment/toy-distill-k-warning` 共用 [e4b1ac0](https://github.com/ChRis98Wang/toy/commit/e4b1ac014ef2e0e506db8f0e3c1730c059eac453)。实际分组看[配置矩阵](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/distill_protocol.py#L28-L39)及训练参数。以下顺序按 T1 当前问题的匹配度排列，尚无同条件训练结果可用于排名。
+
+| 优先级 | 机制 | 本分支处理 |
+|---|---|---|
+| 1 | [教师的支撑一致性和加载时间窗](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/t1/task.py#L458-L539) | 已将时间窗用于实际干净触地，保留 LoNG 的停车约束。重复加同一项支撑奖励会放大原有权重 |
+| 2 | [map-concat 的坐标对齐、可见度和过期处理](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/map_history.py#L57-L100) | 复用 LoNG 的空间缓存处理同类问题，先测后脚证据和有效距离。5 cm 地图只提供环境上下文，2 cm 精度由连续坐标锁定和触地追踪独立验证 |
+| 3 | [Stable K 的 80–120 ms 首次重撞预警](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/lead_warning.py#L65-L88) | 后续对照候选。V20 只学锁定到落地的整腿碰撞事件。时间窗预警应先对真实执行轨迹离线检验，不给未执行候选补虚构负例 |
+| 4 | [wheel-risk 轮胎与轮轴](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/mix_i.py#L126-L150) | 先维持整腿包含膝部的碰撞口径。K 同时可能改变轮组惩罚对象，输入消融需固定奖励和接触口径 |
+
+K 学生的[本体输入](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/distill_policy.py#L34-L45)已有相位正弦余弦。[学生 PPO](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/distill_rollout.py#L24-L33)主要奖励穿越进度、过线和控制碰撞，时钟输入本身不能取代[教师落点偏移监督](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/distill_aux.py#L137-L160)。[K 正式训练入口](https://github.com/ChRis98Wang/toy/blob/e4b1ac014ef2e0e506db8f0e3c1730c059eac453/student/forget_me_not/t1/distill.py#L431-L443)仍要求教师。LoNG V20 用独立落足指令、真实触地测量和分阶段 PPO 验证能否省去蒸馏。暂退独立 Direct、Swing、PFF15、旧 Risk 和并行筛选器，保留旧分支和评估兼容代码。
+
+### 本地验证
+
+Isaac Lab 3.1.0，Newton 1.9，MJWarp 4.1，CPU。第一轮串行检查在 memory 被系统终止。将重型依赖移入阶段子进程后，重新从 park 发起以下检查，四个阶段均退出成功。
+
+```bash
+python -u -m long_t1.isaac.precision_train --root runs/cpu-check20 --stage park \
+  --through field --smoke --device cpu --num-envs 2 --iterations 2 --minibatches 1
+```
+
+| 阶段 | 实际 PPO 更新 | GRU 监督更新 | GRU 增益 | 尝试锁定 / 接受 |
+|---|---:|---:|---:|---:|
+| park | 2 | 1 | 0 | 0 / 0 |
+| place | 2 | 1 | 0 | 36 / 36 |
+| memory | 2 | 1 | 0.25 | 20 / 0 |
+| field | 2 | 1 | 0.25 | 18 / 0 |
+
+短测各阶段 2 环境 × 64 步 × 2 轮。前两阶段无完整回合，后两阶段按玩具环境统计。锁定接受仅表示指令被接收。初始几何筛选没有放行，field 真实有效标签为 0。单测另外构造四个已执行候选，其中一个发生接触，验证只更新对应脚和候选并屏蔽空场。短测未产生正式放行权重，停车、精准落足、记忆质量和避碰成功率均待正式训练。
+
+Field 短测存档导出的单文件 FP32 Actor 为 13,977,040 字节。128 拍递归反馈比对中，动作最大绝对误差 7.22e-9，该权重没有非中心锁点。另用临时合成的选择器偏置强制覆盖非中心锁点，共 89 拍非中心选择，最大动作绝对误差 2.30e-6。两项均为数值一致性检查。Actor 文件不含外部 GRU、空间缓存、滤波或关节执行器。
+
+测试覆盖本次检出的 293 个用例，按轻量环境与 Isaac Lab 环境分别执行，包含监控器、门槛、阶段传权、时钟、锁点、终止、标签和 PPO 回放。尚未在训练服务器验证 GPU 占用或长期收敛。
+
 ## 以后追加的格式
 
 每次先指定新的实验编号，同时更新 `long_t1/experiment.py` 中的版本。保留历史条目。按日期、编号、基线提交、问题、具体差异、训练配置、代码验证、实训窗口、评估结果与下一步记录。新结果追加到对应编号下，注明实际提交和配置摘要。遇到终止条件或分母变化要单列，缺数据时不记为零。

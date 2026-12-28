@@ -99,6 +99,18 @@ def make_model(cfg, device):
         placement_method=placement["method"] if placement is not None else None,
         action_scale=cfg.get("robot", {}).get("action_scale", (0.20, 0.28, 0.32)),
     )
+    if cfg.get("precision_stage"):
+        from .isaac.precision_course import SCHEMA as COURSE_SCHEMA
+        from .isaac.precision_course import TRIAL
+
+        stage = cfg["precision_stage"]
+        if cfg.get("precision_schema") != COURSE_SCHEMA or stage not in TRIAL or TRIAL[stage] != trial:
+            raise ValueError("Incompatible Precision stage and placement head")
+        model.precision_stage = model.placement.precision_stage = stage
+        if stage in ("park", "place"):
+            model.placement.predict = None
+        if stage == "park":
+            model.placement.adjust = None
     if model.risk_field is not None:
         schema = cfg.get("risk_schema")
         if schema not in (None, RISK_SCHEMA):

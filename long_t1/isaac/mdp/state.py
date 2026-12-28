@@ -17,6 +17,7 @@ from ..camera import validate_mount
 from ..env import rotate
 from ..foothold import HeightIndex, ToySignals
 from ..frames import HeadToF
+from ..precision_control import StepRequests
 from ..staged import distance_gate, nonfoot_failure, staged
 from ..task import DT, goal_features, ground_clearance, sample_goals, terrain_targets
 from ..tof import TensorToF
@@ -42,6 +43,7 @@ class T1State:
     mixed = False
     knee_trial = None
     leg_trial = None
+    precision_stage = None
 
     def courses(self, settings):
         self.scene_name = settings["task"]["scene"]
@@ -71,7 +73,13 @@ class T1State:
         cfg = env.cfg
         settings = cfg.settings
         self.leg_trial = settings.get("leg_trial")
-        if self.leg_trial == "precision":
+        self.precision_stage = settings.get("precision_stage")
+        self.step_requests = None
+        if self.precision_stage:
+            self.parked = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+            if self.precision_stage == "place":
+                self.step_requests = StepRequests(self.num_envs, self.device, cfg.seed)
+        elif self.leg_trial == "precision":
             # The command stream has its own RNG, independent of layout and DR.
             self._command_rng = torch.Generator(device=self.device).manual_seed(cfg.seed + 19001)
             self._command_grid = torch.tensor([6, 7, 8, 11, 13, 16, 17, 18], device=self.device)
@@ -235,8 +243,14 @@ class T1State:
             self._reset_ids = None
         return self._obs[key]
 
-    def _step_command(self, features, reset_ids):
+    def _step_command(self, features, reset_ids, goal=None):
         """Request one noncentral offset per swing, in the actor's local lattice."""
+        if self.precision_stage:
+            # Shape probes and reset rows have zero activity. Never consume
+            # a random draw on behalf of a different lane's reset.
+            if self.step_requests is None or goal is None:
+                return features.new_zeros((self.num_envs, 4, 2))
+            return self.step_requests.step(features, goal)
         sine, cosine = features.reshape(-1, 4, 2).unbind(-1)
         phase = (torch.atan2(sine, cosine) / math.tau).remainder(1)
         window = (phase >= 0.53) & (sine.square() + cosine.square() > 1e-8)
@@ -454,10 +468,11 @@ class T1State:
         if self.staged:
             self.previous_distance, self.prior_hold = self.distance, self.hold
         self._obs = self._observe()
-        self.phase = self.clock.step(self.moving, None if self.experimental else self.force > 5)
+        clock_target = self.clock_target if self.precision_stage else self.moving
+        self.phase = self.clock.step(clock_target, None if self.experimental else self.force > 5)
         self._obs["phase"] = self.phase.features
         if self.leg_trial == "precision":
-            self._obs["step_request"] = self._step_command(self.phase.features, None)
+            self._obs["step_request"] = self._step_command(self.phase.features, None, self._obs["goal"])
         self.near = self.distance <= self.task["pos_tol_m"]
         self.failed = (self.tilt > 0.5) | (self.height < 0.21) | self.outside
         if not self.staged:
@@ -490,9 +505,14 @@ class T1State:
             if self.placement is not None:
                 leg_load = (impact.amax(1)[:, self.leg_indices].amax(-1) if self.leg_trial
                             else impact[:, :, self.soles].amax(1))
+                # Score all four feet in the walk zone, regardless of lock
+                # success. A lock issued there can still own its final swing
+                # across the braking boundary (see PlacementTracker).
+                scope = self.step_zone[:, None].expand(-1, 4) if self.precision_stage else self.moving
                 self.placement.update(
                     self.foot_pos, self.force, self.placement_target, self.placement_valid,
-                    leg_load, self.moving,
+                    leg_load, scope,
+                    touchdown_phase=self.phase if self.precision_stage in ("place", "memory", "field") else None,
                     trace=self.placement_trace, ticks=self.episode_length_buf,
                     choice=self.placement_trace.choice if self.placement_trace is not None else None,
                 )

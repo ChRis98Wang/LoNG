@@ -157,6 +157,8 @@ def main(argv=None, *, isaac=False):
     if latest.exists() and (not a.resume or latest.resolve() != a.resume.resolve()):
         raise FileExistsError(f"{latest} exists. Use --resume {latest} or a fresh --out.")
     ckpt = torch.load(a.resume, map_location="cpu", weights_only=True) if a.resume else None
+    if ckpt and ckpt["config"].get("precision_stage"):
+        raise ValueError("V20 uses precision_train with a passed source stage")
     if ckpt and a.config:
         raise ValueError("resume reads settings from checkpoint; use CLI overrides")
     cfg = ckpt["config"] if ckpt else load_config(a.config)
@@ -214,7 +216,7 @@ def main(argv=None, *, isaac=False):
             run(env, cfg, model, optimizer, ppo, out, start, ckpt)
 
 
-def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
+def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None):
     train = cfg["train"]
     n, steps, device = train["num_envs"], train["steps"], train["device"]
     latest = out / "latest.pt"
@@ -239,6 +241,13 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             env.env.command_manager.get_term("goal").state.camera.total_steps = cfg.get("camera_ticks",start*steps)
         else:
             env.curriculum = Curriculum(**saved)
+    readiness = None
+    if cfg.get("precision_stage"):
+        from .isaac.precision_course import SHORT_GOAL_ITERS, Readiness
+
+        readiness = Readiness(cfg["precision_stage"], cfg["precision_smoke"])
+        if ckpt or start or (initial_odom is None) != (readiness.stage == "park"):
+            raise ValueError("A Precision stage begins with a fresh optimizer and its own GRU source")
     supervisor = None
     odom_saved = ckpt.get("gru_odom") if ckpt else None
     if "gru_odom" in cfg or odom_saved is not None:
@@ -246,7 +255,11 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         from .odom_supervision import OdomSupervisor
 
         task = env.env.command_manager.get_term("goal").state
-        runtime = attach_odom(task.odom, ckpt, create=ckpt is None)
+        source = ckpt if initial_odom is None else {"config": cfg, "gru_odom": initial_odom}
+        runtime = attach_odom(task.odom, source, create=source is None)
+        if readiness is not None:
+            task.camera.total_steps = cfg.get("camera_ticks", 0)
+            task.precision_warmup = readiness.stage == "park"
         if cfg["gru_odom"].get("joint"):
             supervisor = OdomSupervisor(runtime, odom_saved)
             # At gain zero the policy needs only analytic increments. Let the
@@ -262,8 +275,13 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             raise ValueError("Mixed training requires joint odometry and the mixed Manager task")
         scene_levels = task.levels
         env.curriculum.mix_iteration = start + 1
-        gate = Handover.restore(cfg)
-        gate.bind(runtime)
+        if readiness is None:
+            gate = Handover.restore(cfg)
+            gate.bind(runtime)
+        else:
+            # V20 eligibility was established in place. Do not implicitly
+            # change gain on episode boundaries via the legacy toy controller.
+            runtime.episode_gain = runtime.hidden.new_full((n,), runtime.gain)
     if "toy" in cfg:
         cfg["toy_outcome_schema"] = "settled-v1"
     out.mkdir(exist_ok=True, parents=True)
@@ -293,6 +311,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         t0 = time.perf_counter()
         if mixed:
             env.curriculum.mix_iteration = it
+        if readiness is not None and readiness.stage == "park":
+            task.precision_warmup = it <= SHORT_GOAL_ITERS
         policy_snapshot = {}
         if supervisor is not None:
             supervisor.begin()
@@ -336,7 +356,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
         all_records = records
         if mixed:
             records = mixed_metrics(metrics, all_records, scene_levels, it)
-            gate.finish(runtime, metrics, records, env.curriculum.toy_count, cfg)
+            if readiness is None:
+                gate.finish(runtime, metrics, records, env.curriculum.toy_count, cfg)
         metrics.update(iteration=it, samples=n*steps, episodes=len(records),
                        num_envs=n, steps=steps, lr=float(optimizer.param_groups[0]["lr"]),
                        level=env.curriculum.level, collect_s=round(t1-t0, 4),
@@ -361,6 +382,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
             summary = torch.cat((summary, supported_leg_ticks(
                 batch[0]["foothold_map"], batch[0].get("_toy_mask"))))
             keys += ("front_evidence_fraction", "rear_evidence_fraction")
+            if readiness is not None:
+                summary = torch.cat((summary, batch[0]["_toy_mask"].sum().reshape(1)))
+                keys += ("precision_toy_frames",)
         metrics.update(zip(keys, summary.tolist(), strict=True))
         if cfg.get("foothold_control") == "spatial":
             # The second channel includes remembered evidence in this mode.
@@ -408,14 +432,24 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt):
                 from .isaac.placement_summary import aggregate
 
                 metrics.update(aggregate(records))
+        passed = False
+        if readiness is not None:
+            metrics["precision_short_goal"] = task.precision_warmup
+            passed = readiness.update(records, metrics)
+            cfg["precision_gate"] = readiness.snapshot()
         if all_records:
             append_episodes(out / "episodes.jsonl", it, all_records)
         print(write_json(out / "metrics.jsonl", metrics, append=True), flush=True)
-        if it % train["save_every"] == 0 or it == end:
+        if passed or it % train["save_every"] == 0 or it == end:
             if "toy" in cfg:
                 cfg["camera_ticks"] = env.env.command_manager.get_term("goal").state.camera.total_steps
             save(latest, cfg, it, model, optimizer, env.curriculum,
                  gru_odom=supervisor.checkpoint() if supervisor is not None else odom_saved)
+            if passed:
+                save(out / "passed.pt", cfg, it, model, optimizer, env.curriculum,
+                     gru_odom=supervisor.checkpoint())
+                if readiness.stage != "field":
+                    break
         del batch, policy_snapshot
 
 
