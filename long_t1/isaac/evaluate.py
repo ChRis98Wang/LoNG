@@ -106,6 +106,8 @@ def evaluate(
     episode_report=None,
     knee_ab=False,
     park_ab=None,
+    park_probe=None,
+    park_goals=None,
     disable_event_ranking=False,
     expected_iteration=None,
     **overrides,
@@ -116,6 +118,12 @@ def evaluate(
         raise ValueError("expected a .json result file")
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = data["config"]
+    if park_probe is not None:
+        from .park_probe import BrakeProbe, ProbeCourse, probe_config
+
+        park_ab, odom_gain = probe_config(cfg, park_probe, dr_mode, park_ab, odom_gain, park_goals)
+    elif park_goals is not None:
+        raise ValueError("--park-goals is limited to --park-probe")
     if park_ab is not None:
         _park_ab_config(data, park_ab, scene, odom_gain)
     cfg.pop("warmup_stage", None)  # Evaluation uses its own independent layout bank.
@@ -167,12 +175,16 @@ def evaluate(
     odom_data = {"config": cfg, "gru_odom": data.get("gru_odom")}
     del data
     rows = {}
+    probe = None
     launcher = launch_toy if "toy" in cfg else launch
     with launcher(cfg, seed) as env:
         if "toy" in cfg:
             from ..odom_runtime import attach_odom
             task = env.command_manager.get_term("goal").state
-            if park_ab is not None:
+            if park_probe is not None:
+                task.park_course = ProbeCourse(task.levels, park_goals, seed, iteration)
+                probe = BrakeProbe(model.log_std, park_probe, episodes, seed)
+            elif park_ab is not None:
                 from .park_course import ParkCourse
 
                 task.park_course = ParkCourse(task.levels, brake_drill=False)
@@ -194,7 +206,12 @@ def evaluate(
         trace = getattr(env.command_manager.get_term("goal").state, "placement_trace", None)
         while len(rows) < episodes:
             action, state = model.act(obs["policy"], state, placement_trace=trace)
+            if probe is not None:
+                probe.observe(task, obs["policy"]["goal"])
+                action = probe.action(action)
             obs, _, term, trunc, extras = env.step(action)
+            if probe is not None:
+                probe.active &= ~(term | trunc)
             finished = extras["episodes"]
             for row in finished:
                 idx = row["env"]
@@ -204,6 +221,8 @@ def evaluate(
                 done = term | trunc
                 state = state.masked_fill(done[None, :, None], 0.0)
     results = [rows[i] for i in range(episodes)]
+    if probe is not None:
+        probe.finish(results)
     summary = {
         name + "_rate": sum(r["reason"] == name for r in results) / episodes
         for name in ("success", "failure", "timeout")
@@ -249,6 +268,8 @@ def evaluate(
         summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
     if park_ab is not None:
         summary.update(park_ab=park_ab, park_initial_sha256=initial_digest)
+    if probe is not None:
+        summary["park_probe"] = park_probe
     if cfg.get("precision_stage"):
         if cfg.get("actor_control"):
             for key in ("actor_control", "actor_variant", "actor_condition_width"):
@@ -291,6 +312,7 @@ def evaluate(
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--expected-iteration", type=int, help="Reject a different snapshot before simulation")
     p.add_argument("--episodes", type=int, default=8)
     p.add_argument("--seed", type=int, default=3029)
     p.add_argument("--layout-seed", type=int)
@@ -306,6 +328,8 @@ def main(argv=None):
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--scene", choices=SCENES + EVAL_SCENES, default="flat")
     p.add_argument("--output", type=Path)
+    p.add_argument("--park-probe", choices=("mean", "sample"), help="Frozen original Park policy")
+    p.add_argument("--park-goals", type=Path, help="Clean mean reference for paired goals")
     p.add_argument("--park-ab", choices=("v3", "v4"), help="Fixed short Park brake evaluation")
     p.add_argument("--disable-event-ranking", action="store_true",
                    help="Field only. Remove empirical reranking for this evaluation.")

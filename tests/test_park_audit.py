@@ -143,3 +143,21 @@ def test_separate_analytic_and_fmn_at_the_switch(capsys):
     output = capsys.readouterr().out
     assert "已锁停 0/10" in output and "已锁停 10/10" in output
     assert "已锁停 10/20" not in output
+
+
+def test_approach_describes_misses_when_no_lane_reached(capsys):
+    misses = []
+    for left, lateral in ((.2, 0), (.3, .1), (.5, 0)):
+        # Goal bearing (0.6, 0.8) deliberately differs from world X.
+        r = row(.45, 0., .1, 0.)
+        d = (left**2 + lateral**2)**.5
+        r.update(goal_x_m=.6, goal_y_m=.8, reached=False, pose_ticks=0,
+                 moving_in_pose_ticks=0, min_distance_m=d, distance_m=d+.03)
+        r["closest"].update(base_x_m=.6-.6*left-.8*lateral, base_y_m=.8-.8*left+.6*lateral)
+        misses.append(r)
+    audit.park_report(misses)
+    output = capsys.readouterr().out
+    assert "≤40 cm 2/3" in output and "≤25 cm 1/3" in output and "到达 0/3" in output
+    assert "结束比最近远 +0.030 m" in output
+    assert "沿目标方向剩余中位数 +0.300 m" in output
+    assert "绝对侧偏中位数 0.000 m" in output

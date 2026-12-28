@@ -285,6 +285,43 @@ def park_report(rows):
         _park_report_group(group)
 
 
+def _approach_report(data):
+    """Allow old Park logs to explain a low arrival rate even with no captures."""
+    distances = [r["min_distance_m"] for r in data]
+    print(f"真值最近距离 ≤40 cm {sum(d <= .40 for d in distances)}/{len(data)}"
+          f"  ≤25 cm {sum(d <= .25 for d in distances)}/{len(data)}"
+          f"  到达 {sum(r['reached'] for r in data)}/{len(data)}"
+          f"  最近距离均值 {fmean(distances):.3f} m")
+    if all(r.get("distance_m") is not None for r in data):
+        final = fmean(r["distance_m"] for r in data)
+        print(f"结束距离均值 {final:.3f} m  结束比最近远 {final - fmean(distances):+.3f} m")
+
+    if summary := miss_summary(data):
+        print(summary)
+
+
+def miss_summary(data):
+    # Describe the closest point of each miss. This is one snapshot per
+    # episode, not an estimate of where the controller first requested stop.
+    misses = [r for r in data if not r["reached"]]
+    offsets = []
+    for row in misses:
+        snap = row.get("closest") or {}
+        if (snap.get("base_x_m") is None or snap.get("base_y_m") is None
+                or row.get("goal_y_m") is None):
+            continue
+        x, y = row["goal_x_m"], row["goal_y_m"]
+        length = math.hypot(x, y)
+        if not length:
+            continue
+        dx, dy = x - snap["base_x_m"], y - snap["base_y_m"]
+        offsets.append(((dx * x + dy * y) / length, abs(dy * x - dx * y) / length))
+    if offsets:
+        return (f"未到达局最近点 {len(offsets)}/{len(misses)}  沿目标方向剩余中位数"
+              f" {median(d for d, _ in offsets):+.3f} m（负值表示越过）"
+              f"  绝对侧偏中位数 {median(d for _, d in offsets):.3f} m")
+
+
 def _park_report_group(rows):
     for phase, drill in (("brake", False), ("brake", True), ("full", False)):
         data = [r for r in rows if r.get("park_phase") == phase and bool(r.get("park_drill")) == drill]
@@ -296,6 +333,7 @@ def _park_report_group(rows):
         group = "drill（不计验收）" if drill else phase
         print(f"Park {group}  {len(data)} 局  到达 {sum(r['reached'] for r in data)}"
               f"  位姿达标 {len(pose)}  站稳 {sum(r['settled'] for r in data)}")
+        _approach_report(data)
         if phase == "brake" and not drill:
             bins = defaultdict(list)
             for r in data:

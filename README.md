@@ -92,12 +92,35 @@ python -u -m long_t1.isaac.precision_train --gpus 2,3,4,5 \
 
 切换发生在完整监督段结束、下一轮采样之前。所有卡同步重置环境、策略隐藏状态和里程计，清空 Brake 验收计数。中断的回合不计入结算。保留网络权重、优化器状态和 ToF 随机化进度。开关只改变使用估计增量的来源，不修改 FMN 的特征、损失和梯度截断。看板中 `park_fmn_windows` 记录达标次数，`park_fmn_switch` 标记切换轮，实际控制看 `odo_gain`。未达到阈值时继续解析控制。
 
+### 分开检查 Park 动作采样与环境扰动
+
+[T1-20261228-PARK-PROBE 实验记录](docs/ExperimentLog.md#park-probe)。若冻结评估连到达都很少，先用这个入口定位，再决定是否训练。无需切换里程计或重启训练。以下两条命令用同一张空闲卡串行执行，先核对单卡第 2750 轮，再复查四卡第 1620 轮。变量指向当时保存的两份权重快照。轮次与权重不符时会在仿真前退出。
+
+```bash
+CUDA_VISIBLE_DEVICES=2 python -m scripts.park_probe \
+  --checkpoint "$SINGLE_PT" --expected-iteration 2750 --seed 3029 --episodes 64 --device cuda:0
+CUDA_VISIBLE_DEVICES=2 python -m scripts.park_probe \
+  --checkpoint "$MULTI_PT" --expected-iteration 1620 --seed 3029 --episodes 64 --device cuda:0
+```
+
+每次固定一份权重、原控制器与原里程计增益。每组新开 Isaac Lab 进程，使用普通 Brake 目标（X 0.65–1.65 m，航向 ±0.08 rad，14 s），每个环境只统计首局，排除近距练习。结果在终端直接复制，临时快照和逐局中间文件在结束时删除。
+
+| 环境 | mean | sample |
+|---|---|---|
+| clean | 动作均值，先对照同权重原控制的 clean A/B | 按存档高斯策略逐拍采样 |
+| checkpoint | 动作均值，使用存档扰动进度 | 同一采样规则，使用存档扰动进度 |
+
+- 配对以首组记录的目标为准。四组按环境编号检查目标位置和航向。同一种扰动配置下还核对初始状态摘要。动作采样有独立随机数流。提前重置等情况可使后续扰动不同。冻结采样不等同于含持续更新、分阶段和不同目标分布的训练窗口。
+- 先看同一行采样动作相对均值动作新增和丢失多少到达局，再同列对比扰动设置。若只有采样动作明显改善，检查确定性步态与收步。若同列相差明显，继续分解动力学、观测和目标偏置。不能把随机动作直接作为部署方案。
+- 40 cm 用同一动作前的真值与 Actor 估计，25 cm 真值和正式到达取动作后记录。估计距离进圈未要求航向。比较最近点的纵向剩余和绝对侧偏，纵向为负表示已越过目标投影。完整超时局的末两秒净靠近等于第 12 s 距离减第 14 s 距离。圈外锁停统计动作前真值距离大于 14 cm 时的锁停请求，包含锁停后又移出圈的情况。
+- 若两种动作都很少到 40 cm，先查接近段。若多能到 25 cm 却很少到达，检查纵向停止位置、侧偏和里程计偏差。到达后才区分航向、锁停、速度、转速和保持中断。站稳成功仍须满足连续 2 s。
+
 ### 用已有日志查短距停车
 
 在新版代码目录里运行下方命令。参数中目录指向已有 `metrics.jsonl` 和 `episodes.jsonl` 的 Park 训练目录。脚本只读取已写完的连续轮次，在终端打印可复制文本。无需加载存档或重启训练。省略 `--end` 可检查最新 100 轮。
 
 ```bash
-python scripts/audit_toy.py runs/park_walk/common/park --park-window 100 --end 746
+python scripts/audit_toy.py runs/park_walk/common/park --park-window 100 --end 2750
 ```
 
 - 先看各目标距离组的到达数和最近距离，再看已进入位姿容差的回合能否停住。真值位姿达标要求位置误差 ≤14 cm、航向误差绝对值 ≤0.10 rad 且本拍未失败。
