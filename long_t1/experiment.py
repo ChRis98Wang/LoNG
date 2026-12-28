@@ -48,7 +48,7 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         method = "leg19-" + cfg["leg_trial"]
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": ("T1-20261228-WARM" if cfg.get("warmup_schema") else "T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
+        "experiment_id": ("T1-20261228-GRAD" if cfg.get("warmup_schema") else "T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
                           if precision else EXPERIMENT_ID if staged else "legacy"),
         "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),

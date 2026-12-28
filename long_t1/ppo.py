@@ -110,7 +110,7 @@ def _legacy_clip_grads(params, max_norm, norm):
 
 
 @torch.no_grad()
-def _clip_groups(groups, max_norm):
+def _clip_groups(groups, max_norm, *, supervised=None):
     """Keep independent clip coefficients with one host check per accepted batch.
 
     The trainable groups are disjoint and colocated. Skip groups with no grads
@@ -123,8 +123,20 @@ def _clip_groups(groups, max_norm):
         grads = [p.grad for p in params if p.grad is not None]
         if grads:
             norms[key] = total_norm(grads)
-    if norms and not torch.isfinite(torch.stack(tuple(norms.values()))).all().item():
+    if not norms:
+        return norms
+    finite = torch.isfinite(torch.stack(tuple(norms.values()))).all()
+    supervised = supervised or {}
+    ok, *enabled = torch.stack((finite, *supervised.values())).tolist()
+    if not ok:
         raise RuntimeError("The total gradient norm of a PPO parameter group is non-finite")
+    # Slicing concatenated logits can produce zero gradients for unrelated
+    # heads. Only grad=None also skips Adam momentum and the step counter.
+    for key, active in zip(supervised, enabled, strict=True):
+        if not active:
+            for p in groups[key]:
+                p.grad = None
+            norms.pop(key, None)
     for key, norm in norms.items():
         clip_grads(groups[key], max_norm, norm)
     return norms
@@ -157,6 +169,14 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
     for name, p in m.named_parameters():
         prefix = name.split(".", 1)[0]
         groups[prefix if prefix in groups else "actor"].append(p)
+    head_steps = {}
+    if getattr(m, "actor_variant", None) and placement.predict is not None:
+        # The direct Precision actor has no trainable motor correction in placement.
+        heads = placement.supervision_groups()
+        if set(groups.pop("placement")) != {p for params in heads.values() for p in params}:
+            raise RuntimeError("Unassigned Precision prediction parameters")
+        groups.update(heads)
+        head_steps = dict.fromkeys(heads, 0)
 
     # Keep rollout telemetry independent of each placement head's accepted-batch metrics.
     rollout = {"raw_action_saturation": (actions.detach().abs() >= 1).float().mean()}
@@ -270,6 +290,12 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             mask = geometry[:, ids] if geometry is not None else None
             if mask is not None:
                 toy_counts.append(mask.sum())
+            supervised = {}
+            if head_steps:
+                supervised["geometry"] = (
+                    kl.new_tensor(geometry_weight > 0, dtype=torch.bool)
+                    if mask is None else (toy_counts[-1] > 0) & (geometry_weight > 0)
+                )
             risk_logits = getattr(m, "_seq_risk_logits", None)
             if cfg.risk_field > 0.0 and risk_logits is not None:
                 rf_loss, rf_brier = risk_field_loss(
@@ -297,6 +323,8 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                     loss = loss + 0.5 * cfg.placement_weight * event
                     diagnostics["leg_event_loss"] = event.detach()
                     diagnostics["leg_loss_count"] = (target >= 0).sum().float()
+                    if head_steps:
+                        supervised["event"] = diagnostics["leg_loss_count"] > 0
             if pff:
                 from .isaac.pff_labels import field_loss
 
@@ -305,9 +333,13 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 loss = loss + geometry_weight * cfg.placement_weight * aux
                 diagnostics["pff_loss"] = aux.detach()
             if k_targets is not None:
-                warning = lead_loss(m._lead_logits, k_targets[:, ids])
+                labels = k_targets[:, ids]
+                warning = lead_loss(m._lead_logits, labels)
                 loss = loss + 0.01 * warning
                 diagnostics["k_lead_loss"] = warning.detach()
+                diagnostics["k_lead_loss_count"] = (labels >= 0).sum().float()
+                if head_steps:
+                    supervised["lead"] = diagnostics["k_lead_loss_count"] > 0
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             if getattr(m, "actor_variant", None):
@@ -325,7 +357,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             if pff:
                 diagnostics["pff_grad"] = m.field.weight.grad.detach().norm()
                 m._seq_pff_logits = None
-            norms = _clip_groups(groups, cfg.max_grad_norm)
+            norms = _clip_groups(groups, cfg.max_grad_norm, supervised=supervised)
+            for key in head_steps:
+                head_steps[key] += int(key in norms)
             rf_grad_norm = norms.get("risk_field")
             if rf_grad_norm is None:
                 rf_grad_norm = rec.new_zeros(())
@@ -367,9 +401,11 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                     summary[i] = (pooled[:, i] * valid).sum() / denominator
     if targets is not None:
         placement.count_executions(obs["lock_route"], targets)
-        j = len(keys) + list(diagnostics).index("leg_event_loss")
-        mass = pooled[:, j + 1]
-        summary[j] = (pooled[:, j] * mass).sum() / mass.sum().clamp_min(1)
+    for name, count_key in (("leg_event_loss", "leg_loss_count"), ("k_lead_loss", "k_lead_loss_count")):
+        if name in diagnostics:
+            j = len(keys) + list(diagnostics).index(name)
+            mass = pooled[:, len(keys) + list(diagnostics).index(count_key)]
+            summary[j] = (pooled[:, j] * mass).sum() / mass.sum().clamp_min(1)
     if toy_counts:
         # Avoid giving minibatches with few or no toy frames equal weight in telemetry.
         counts_toy = torch.stack(toy_counts).to(pooled.dtype)
@@ -381,9 +417,13 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 summary[i] = (pooled[:, i] * weights_toy).sum()
     summary = torch.cat((summary, torch.stack(tuple(rollout.values()))))
     metrics = dict(zip((*keys, *diagnostics, *rollout), summary.tolist(), strict=True))
-    if k_targets is not None and not metrics["k_lead_valid"]:
-        for key in ("k_lead_predicted", "k_lead_brier", "k_lead_loss"):
-            metrics.pop(key)
+    metrics.update({f"{key}_optimizer_steps": count for key, count in head_steps.items()})
+    if k_targets is not None:
+        if not metrics.pop("k_lead_loss_count"):
+            metrics.pop("k_lead_loss")
+        if not metrics["k_lead_valid"]:
+            for key in ("k_lead_predicted", "k_lead_brier"):
+                metrics.pop(key)
     if "leg_attempts" in metrics:
         if not metrics["leg_attempts"]:
             metrics.pop("leg_accept_rate")

@@ -44,6 +44,18 @@ class LegPlacementHead(LockedPlacementHead):
         self.field_gain = 1.0
         self.collection_logits = None
 
+    def supervision_groups(self):
+        """Disjoint predictors for Precision warm-up and online supervision."""
+        modules = {"geometry": (self.predict, self.path, self.local)}
+        if self.event is not None:
+            modules["event"] = (self.event, self.context)
+        if getattr(self, "lead", None) is not None:
+            modules["lead"] = (self.lead,)
+        return {
+            kind: [p for module in group for p in module.parameters()]
+            for kind, group in modules.items()
+        }
+
     def scores(self, y, obs):
         gap = super().scores(y, obs)
         path = self.path(y).reshape(-1, 4, N_GRID)

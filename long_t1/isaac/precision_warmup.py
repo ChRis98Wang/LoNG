@@ -15,12 +15,6 @@ from .leg_outcomes import label_outcomes
 from .precision_control import StepRequests
 from .warmup_gate import Gate, binary_stats, geometry_stats
 
-MODULES = {
-    "geometry": ("predict", "path", "local"),
-    "event": ("event", "context"),
-    "lead": ("lead",),
-}
-
 
 @torch.no_grad()
 def rollout(env, controller, obs, state, requests, steps):
@@ -116,16 +110,11 @@ class Supervision:
             ("geometry",) if cfg["warmup_stage"] == "geometry" else ("event", "lead")
         )
         self.gates = {kind: Gate(kind, cfg["precision_smoke"]) for kind in kinds}
-        self.groups = {}
-        for kind in kinds:
-            params = [
-                p
-                for name in MODULES[kind]
-                for p in getattr(self.head, name).parameters()
-            ]
+        groups = self.head.supervision_groups()
+        self.groups = {kind: groups[kind] for kind in kinds}
+        for params in self.groups.values():
             for param in params:
                 param.requires_grad_(True)
-            self.groups[kind] = params
         self.optimizer = torch.optim.Adam(
             [{"params": params} for params in self.groups.values()], lr=train["lr"]
         )
@@ -140,39 +129,45 @@ class Supervision:
         train = {k: v.index_select(1, self.train) for k, v in data.items()}
         val = {k: v.index_select(1, self.val) for k, v in data.items()}
         metrics = {"warmup_holdout_envs": self.val.numel()}
-        active = []
-        for kind, gate in self.gates.items():
-            if gate.passed:
-                continue
-            if kind != "geometry":
-                count = int((train[kind] >= 0).sum())
-                metrics[f"warmup_{kind}_train_count"] = count
-                if count == 0:
-                    continue
-            if kind == "event":
-                self.head.count_executions(train["route"], train[kind])
-            active.append(kind)
-
-        # A rollout is trained once. Split by time to avoid tiny per-lane batches.
-        losses = {kind: [] for kind in active}
+        # Read all sparse counts once. Empty minibatches must leave grad=None:
+        # even a zero gradient advances Adam's moments and moves the weights.
         t = data["y"].size(0)
-        if active:
-            order = torch.randperm(t, device=self.device)
-            for ids in order.tensor_split(min(t, self.batches)):
-                b = {k: v.index_select(0, ids) for k, v in train.items()}
-                self.optimizer.zero_grad(set_to_none=True)
-                for kind in active:
-                    loss = _loss(kind, scores(self.head, b, kind), b)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(
-                        self.groups[kind], 1.0, error_if_nonfinite=True
-                    )
-                    losses[kind].append(loss.detach())
-                self.optimizer.step()
+        order = torch.randperm(t, device=self.device)
+        chunks = order.tensor_split(min(t, self.batches))
+        pending = [k for k, g in self.gates.items() if not g.passed]
+        sparse = [k for k in pending if k != "geometry"]
+        counts = {}
+        if sparse:
+            by_tick = torch.stack([(train[k] >= 0).sum((1, 2)) for k in sparse])
+            sizes = torch.stack(
+                [by_tick.index_select(1, ids).sum(1) for ids in chunks], 1
+            )
+            counts = dict(zip(sparse, sizes.tolist(), strict=True))
+            for kind, sizes in counts.items():
+                metrics[f"warmup_{kind}_train_count"] = sum(sizes)
+            if any(counts.get("event", ())):
+                self.head.count_executions(train["route"], train["event"])
+
+        losses = {kind: [] for kind in pending}
+        for i, ids in enumerate(chunks):
+            self.optimizer.zero_grad(set_to_none=True)
+            active = [k for k in pending if k not in counts or counts[k][i]]
+            if not active:
+                continue
+            b = {k: v.index_select(0, ids) for k, v in train.items()}
+            for kind in active:
+                loss = _loss(kind, scores(self.head, b, kind), b)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    self.groups[kind], 1.0, error_if_nonfinite=True
+                )
+                losses[kind].append(loss.detach())
+            self.optimizer.step()
         with torch.no_grad():
             for kind, gate in self.gates.items():
                 prefix = f"warmup_{kind}_"
-                if kind in active:
+                metrics[prefix + "optimizer_steps"] = len(losses.get(kind, ()))
+                if losses.get(kind):
                     metrics[prefix + "loss"] = float(torch.stack(losses[kind]).mean())
                     predicted = scores(self.head, val, kind)
                     stats = (

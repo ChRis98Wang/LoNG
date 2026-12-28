@@ -106,6 +106,38 @@ def test_frozen_rollout_provenance_updates_only_training_lanes(stage):
         )
 
 
+def test_predict_adam_skips_empty_minibatches_per_unqualified_head():
+    cfg, controller, model = setup_pair("predict")
+    env = Impacts()
+    data, *_ = warm.rollout(
+        env, controller, env.observation(), controller.initial_actor_state(2), None, 8
+    )
+    fit = warm.Supervision(cfg, model)
+    fit.update(data, 1)  # Populate both heads' Adam moments before masking labels.
+    fit.batches = 8  # One tick per batch, independent of the random permutation.
+    for iteration, empty in enumerate(
+        ((), ("event",), ("lead",), ("event", "lead")), 2
+    ):
+        batch = {**data, **{k: torch.full_like(data[k], -1) for k in empty}}
+        before = clone_state(model)
+        steps = {p: int(state["step"]) for p, state in fit.optimizer.state.items()}
+        row = fit.update(batch, iteration)
+        diff = changed(model, before)
+        for kind, params in fit.groups.items():
+            valid = (batch[kind][:, fit.train] >= 0).any(dim=(1, 2))
+            assert row[f"warmup_{kind}_optimizer_steps"] == int(valid.sum())
+            assert not fit.gates[kind].passed
+            assert (f"placement.{kind}.weight" in diff) == bool(valid.any())
+            for p in params:
+                assert int(fit.optimizer.state[p]["step"]) - steps[p] == int(
+                    valid.sum()
+                )
+        if "event" in empty:
+            assert not any(
+                k.startswith(("placement.context", "placement.support")) for k in diff
+            )
+
+
 def test_predict_independent_latch_stops_updates_and_counts():
     cfg, controller, model = setup_pair("predict")
     env = Impacts()

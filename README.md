@@ -2,7 +2,7 @@
 
 **先用一张卡跑到 `predict`，等 `common/predict/passed.pt` 生成后，再开六组 Field 对照。** 训练器会提前停下达标的预热模块。用完预算仍未达标时，它会保留诊断存档并停止，不会强行切换阶段。
 
-[本次实验记录](docs/ExperimentLog.md#precision-warmup) · [训练入口](long_t1/isaac/precision_train.py) · [冻结预热](long_t1/isaac/precision_warmup.py) · [预热验收](long_t1/isaac/warmup_gate.py) · [运动验收](long_t1/isaac/precision_course.py) · [触地配对](long_t1/isaac/placement_tracking.py)
+[梯度核查](docs/ExperimentLog.md#precision-gradients) · [预热记录](docs/ExperimentLog.md#precision-warmup) · [训练入口](long_t1/isaac/precision_train.py) · [冻结预热](long_t1/isaac/precision_warmup.py) · [预热验收](long_t1/isaac/warmup_gate.py) · [运动验收](long_t1/isaac/precision_course.py) · [触地配对](long_t1/isaac/placement_tracking.py)
 
 | 顺序 | 阶段 | 谁在控制机器人 | 训练内容 |
 |---|---|---|---|
@@ -135,6 +135,12 @@ flowchart TD
 - **锁点风险**每脚提供扫掠路径风险和按样本支持量融合的事件风险。在锁定时取值，本次摆动保持不变。几何监督用于估计间隙与沿程风险，事件监督来自仿真中实际执行的动作及其整腿接触。
 - **[地图上下文](long_t1/k_map.py)** 复用已对齐的历史 ToF 高度和支持度。每脚从 5×5 候选提取中心、前、后、左、右五个方向的几何风险和支持度。完全未知为 `0.5 / 0`，新鲜且平坦为 `0 / 1`。几何分数只表达高度与可见证据，不能当作已校准的碰撞概率。
 - **[重撞预警](long_t1/k_lead.py)** 每拍为四条腿分别预测未来 80 至 120 ms 内的非地面重撞，时间窗右端不含 120 ms。标签取自玩具环境中去掉地面接触后的每腿峰值，不能确认具体碰撞对象。预警损失的梯度止于循环特征，未来接触力只用作训练标签。训练全程不依赖教师模型。
+
+### 哪些梯度能通过
+
+策略读取已锁定的落点和预测值，PPO 更新负责使用这些输入的动作头、SRU 和传感器编码器。几何、实际碰撞、重撞预警都读取截断梯度的 SRU 特征，分别用自身标签学习。一次小批次中，如果某个头没有有效标签，它的参数和 Adam 状态都保持不变。全负例仍有监督意义，但仅有负例无法通过预热验收。
+
+预热时在 `metrics.jsonl` 查 `warmup_geometry_optimizer_steps`、`warmup_event_optimizer_steps`、`warmup_lead_optimizer_steps`。正式训练按启用模块记录 `geometry_optimizer_steps`、`event_optimizer_steps`、`lead_optimizer_steps`。这些是该轮每个模块的实际小批次更新数。验收考察的有效轮数每轮最多增加一次。[查看逐项测试与限制](docs/ExperimentLog.md#precision-gradients)。
 
 ## 四个 PPO 阶段的达标条件
 
