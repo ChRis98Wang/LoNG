@@ -170,7 +170,7 @@ class LockedPlacementHead(PlacementHead):
         decision = torch.cat((route[..., :3], weight[..., None], target), -1)
         return action.flatten(1), decision
 
-    def execute(self, y, obs, state, done, base_mean, *, replay=None):
+    def plan(self, y, obs, state, done, *, replay=None):
         """Batched PPO reuses frozen routes. Inference acquires one tick at a time."""
         if self.precision_stage in ("park", "place"):
             raw = y.new_empty((done.numel(), 4, 0))
@@ -212,14 +212,19 @@ class LockedPlacementHead(PlacementHead):
                     routes.append(current)
                     previous = current.masked_fill(ended[:, None, None], 0)
                 route = torch.cat(routes)
-        delta, decision = self.feedback(route, obs, base_mean)
         last = route.reshape(*done.shape, LOCK_WIDTH)[-1].masked_fill(
             done[-1, :, None], 0
         )
         padding = state[-1, :, LOCK_WIDTH:]
         packed = torch.cat((last, torch.zeros_like(padding)), -1).unsqueeze(0)
+        return raw.reshape(*done.shape, 4, raw.shape[-1]), packed, route, nominal
+
+    def execute(self, y, obs, state, done, base_mean, *, replay=None):
+        """Legacy residual checkpoints only."""
+        raw, packed, route, nominal = self.plan(y, obs, state, done, replay=replay)
+        delta, decision = self.feedback(route, obs, base_mean)
         return (
-            raw.reshape(*done.shape, 4, raw.shape[-1]),
+            raw,
             delta.reshape(*done.shape, 12),
             packed,
             route,

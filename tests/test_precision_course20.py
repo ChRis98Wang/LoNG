@@ -127,7 +127,11 @@ def test_strict_parent_preserves_all_existing_weights(stage):
     assert cli.transfer(cfg, model, parent) is parent["gru_odom"]
     assert model.placement.precision_stage == stage
     for name, value in parent["model"].items():
-        torch.testing.assert_close(model.state_dict()[name], value)
+        actual = model.state_dict()[name]
+        if name == "policy_head.0.weight":
+            assert not actual[:, value.size(1) :].count_nonzero()
+            actual = actual[:, : value.size(1)]
+        torch.testing.assert_close(actual, value)
     if stage == "memory":
         assert not model.placement.path.weight.count_nonzero()
         assert not model.placement.local[-1].weight.count_nonzero()
@@ -192,7 +196,7 @@ def test_only_active_heads_are_built():
         make_model(settings(stage), "cpu").placement for stage in STAGES
     ]
     assert not list(park.parameters())
-    assert dict(place.named_parameters()).keys() == {"adjust"}
+    assert not list(place.parameters())
     assert memory.event is None
     assert field.event is not None
 
@@ -200,8 +204,109 @@ def test_only_active_heads_are_built():
 def test_physical_dwell_after_brush_is_distinct_from_success():
     gate = Readiness("memory")
     good = [episode(toys=True)] * (WINDOW // 2)
-    disqualified = [episode(toys=True, reason="failure", zero_collision=False)] * (WINDOW // 2)
+    disqualified = [episode(toys=True, reason="failure", zero_collision=False)] * (
+        WINDOW // 2
+    )
     log = stats()
     gate.update(good + disqualified, log)
     assert log["precision_gate_settle"] == 1.0
     assert log["precision_gate_clean"] == 0.5
+
+
+def test_legacy_park_is_neutral_and_later_residual_stages_are_rejected():
+    def legacy_parent(stage):
+        parent = parent_for(stage)
+        for key in ("actor_variant", "actor_control", "actor_condition_width"):
+            parent["config"].pop(key)
+        parent["model"] = make_model(parent["config"], "cpu").state_dict()
+        return parent
+
+    parent = legacy_parent("park")
+    cfg = settings("place")
+    model = make_model(cfg, "cpu")
+    cli.transfer(cfg, model, parent)
+    original = parent["model"]["policy_head.0.weight"]
+    weight = model.policy_head[0].weight
+    torch.testing.assert_close(weight[:, :32], original)
+    assert not weight[:, 32:].count_nonzero()
+    for stage, old in (("memory", "place"), ("field", "memory")):
+        cfg = settings(stage)
+        with pytest.raises(ValueError, match="direct target"):
+            cli.transfer(cfg, make_model(cfg, "cpu"), legacy_parent(old))
+
+
+def test_field_variants_start_from_identical_memory_outputs():
+    parent = parent_for("memory")
+    y = torch.randn(2, 32)
+    previous = make_model(parent["config"], "cpu")
+    previous.load_state_dict(parent["model"])
+    for v in cli.VARIANTS:
+        cfg = cli.settings(
+            cli.parse(["--root", "unused", "--stage", "field", "--variant", v])
+        )
+        cfg["train"]["hidden"] = 32
+        model = make_model(cfg, "cpu")
+        cli.transfer(cfg, model, parent)
+        x = torch.cat((y, torch.randn(2, cfg["actor_condition_width"])), -1)
+        torch.testing.assert_close(
+            model.policy_head(x), previous.policy_head(x[:, :52])
+        )
+        assert model.placement.adjust is None
+    with pytest.raises(SystemExit):
+        cli.parse(["--root", "unused", "--stage", "memory", "--variant", "lead"])
+
+
+def test_only_field_child_receives_variant(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, check: calls.append(cmd))
+    cli.main(
+        ["--root", str(tmp_path), "--through", "field", "--variant", "map", "--smoke"]
+    )
+    assert len(calls) == 4
+    assert all("--variant" not in cmd for cmd in calls[:3])
+    assert cli.parse(calls[-1][4:]).variant == "map"
+
+
+def test_multi_gpu_preview_and_busy_guard(tmp_path, monkeypatch, capsys):
+    from scripts import train_head
+
+    jobs = []
+    monkeypatch.setattr(train_head, "launch", jobs.extend)
+    for host in train_head.CARDS:
+        train_head.main(["--host", host, "--root", str(tmp_path)])
+    preview = capsys.readouterr().out
+    assert not list(tmp_path.iterdir()) and not jobs
+    assert preview.count("--variant ") == 6
+    with pytest.raises(SystemExit):
+        train_head.main(["--host", "2101", "--only", "full"])
+    source = tmp_path / "passed.pt"
+    torch.save(parent_for("memory"), source)
+    # The fixture is a small network. Preserve the normal transfer checks.
+    settings_fn = cli.settings
+
+    def small(a):
+        cfg = settings_fn(a)
+        cfg["train"]["hidden"] = 32
+        return cfg
+
+    monkeypatch.setattr(cli, "settings", small)
+    monkeypatch.setattr(
+        train_head,
+        "smi",
+        lambda gpu, query: {2: "GPU-2", 0: "GPU-0", "GPU-2": "", "GPU-0": "1234"}[gpu],
+    )
+    flags = [
+        "--host",
+        "4004",
+        "--root",
+        str(tmp_path),
+        "--source",
+        str(source),
+        "--launch",
+    ]
+    with pytest.raises(RuntimeError, match="busy"):
+        train_head.main(flags)
+    assert not jobs
+    train_head.main([*flags, "--only", "target"])
+    assert len(jobs) == 1 and jobs[0].gpu == "GPU-2"
+    assert jobs[0].output == tmp_path / "target" / "field"

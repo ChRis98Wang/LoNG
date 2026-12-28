@@ -40,6 +40,7 @@ class LegPlacementHead(LockedPlacementHead):
             nn.init.zeros_(self.context.weight)
             nn.init.zeros_(self.context.bias)
             self.register_buffer("support", torch.zeros(4, N_GRID, dtype=torch.long))
+        self.event_ranking = True
         self.collection_logits = None
 
     def scores(self, y, obs):
@@ -65,7 +66,7 @@ class LegPlacementHead(LockedPlacementHead):
         gap = MAX_GAP * raw[..., :N_GRID].tanh()
         path = raw[..., N_GRID : 2 * N_GRID].sigmoid()
         safe, score = _geometric_score(self.grid, gap, path)
-        if self.event is not None:
+        if self.event is not None and self.event_ranking:
             # Shrink sparse event estimates toward the geometric prior. A never
             # executed offset cannot become safe by extrapolating the event head.
             risk = raw[..., 2 * N_GRID :].sigmoid()

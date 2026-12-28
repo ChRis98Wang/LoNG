@@ -48,10 +48,15 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         method = "leg19-" + cfg["leg_trial"]
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": "T1-20261228-20" if precision else (EXPERIMENT_ID if staged else "legacy"),
+        "experiment_id": ("T1-20261228-HEAD" if cfg.get("actor_variant") else "T1-20261228-20"
+                          if precision else EXPERIMENT_ID if staged else "legacy"),
         "timestamp_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "git": _revision(Path(__file__).resolve().parents[1]),
-        "method": "precision20-" + precision if precision else method,
+        "method": (f"precision-{precision}-{cfg['actor_variant']}" if cfg.get("actor_variant")
+                   else "precision20-" + precision if precision else method),
+        "actor_control": cfg.get("actor_control"),
+        "actor_variant": cfg.get("actor_variant"),
+        "actor_condition_width": cfg.get("actor_condition_width"),
         "precision_stage": precision,
         "precision_source": cfg.get("precision_source"),
         "leg_trial": cfg.get("leg_trial"),

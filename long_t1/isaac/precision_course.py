@@ -2,6 +2,7 @@
 
 from collections import Counter
 
+VARIANTS = ("target", "risk", "map", "lead", "map-lead", "full")
 SCHEMA = "precision20-v1"
 TRIAL = {
     "park": "precision",

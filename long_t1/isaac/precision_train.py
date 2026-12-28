@@ -6,13 +6,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .precision_course import REQUIRED, SCHEMA, STAGES, TRIAL, qualifies
+from .precision_course import REQUIRED, SCHEMA, STAGES, TRIAL, VARIANTS, qualifies
 
 
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--root", type=Path, required=True, help="New outputs are ROOT/STAGE/"
+    )
+    p.add_argument(
+        "--variant",
+        choices=VARIANTS,
+        help="Field actor inputs (default full). Earlier stages share target.",
     )
     p.add_argument("--stage", choices=STAGES, default="park")
     p.add_argument(
@@ -39,6 +44,8 @@ def parse(argv=None):
     a = p.parse_args(argv)
     if a.through and STAGES.index(a.through) < STAGES.index(a.stage):
         p.error("--through precedes --stage")
+    if a.variant and (a.through or a.stage) != "field":
+        p.error("--variant selects field inputs only")
     if a.stage == "park" and a.source:
         p.error("Park must start from scratch")
     if min(a.iterations, a.epochs, a.minibatches) < 1 or not 0 < a.lr < math.inf:
@@ -49,6 +56,7 @@ def parse(argv=None):
 
 
 def settings(a):
+    from ..foot_head import CONTROL, condition_width
     from .course_progress import fresh_course
     from .toy_train import (
         build_long_cfg_from_toy_yaml,
@@ -58,6 +66,7 @@ def settings(a):
     )
 
     stage = a.stage
+    variant = (a.variant or "full") if stage == "field" else "target"
     spatial = stage in ("memory", "field")
     package = Path(__file__).resolve().parents[1]
     path = package / "configs" / "toy_isaac.yaml"
@@ -69,6 +78,9 @@ def settings(a):
     fresh_course(cfg, rear_clean_min=0.20 if spatial else None)
     cfg.update(
         actor_schema="t1-odo-z-v1",
+        actor_control=CONTROL,
+        actor_variant=variant,
+        actor_condition_width=condition_width(variant),
         leg_trial=TRIAL[stage],
         leg_schema="leg19-v1",
         precision_stage=stage,
@@ -109,15 +121,28 @@ def settings(a):
 
 
 def transfer(cfg, model, parent):
-    """Strict transfer. New selector layers cannot issue an untrained correction."""
+    """Copy an entire stage. Added actor inputs are initially neutral."""
     import torch
+
+    from ..foot_head import CONTROL, CORE, LEAD
 
     stage = cfg["precision_stage"]
     if stage == "park":
         raise ValueError("Park has no parent")
     previous = STAGES[STAGES.index(stage) - 1]
     old = parent["config"]
+
     gate = old.get("precision_gate") or {}
+    # The original Park had no residual controller. Only it can cross schemas.
+    legacy = previous == "park" and not any(
+        k in old for k in ("actor_control", "actor_variant", "actor_condition_width")
+    )
+    if not legacy and (
+        old.get("actor_control") != CONTROL
+        or old.get("actor_variant") != "target"
+        or old.get("actor_condition_width") != CORE
+    ):
+        raise ValueError(f"Expected compatible {previous} with direct target head")
     odom = parent.get("gru_odom") or {}
     if (
         old.get("precision_schema") != SCHEMA
@@ -145,7 +170,7 @@ def transfer(cfg, model, parent):
     ):
         raise ValueError(f"{previous} did not pass its readiness gate")
     expected = {
-        "place": {"placement.adjust"},
+        "place": set(),
         "memory": {
             f"placement.{name}.{key}"
             for name in ("predict", "path", "local.0", "local.2")
@@ -159,12 +184,21 @@ def transfer(cfg, model, parent):
             "placement.context.bias",
         },
     }[stage]
+    if cfg["actor_variant"] in LEAD:
+        expected.update(("placement.lead.weight", "placement.lead.bias"))
     target = model.state_dict()
-    source = parent["model"]
+    source = dict(parent["model"])
     if source.keys() - target.keys() or target.keys() - source.keys() != expected:
         raise ValueError("Unexpected actor or critic state change")
     if not all(torch.isfinite(p).all() for p in source.values()):
         raise ValueError("Nonfinite parent weights")
+    first = "policy_head.0.weight"
+    width = model.hidden + (0 if legacy else CORE)
+    if source[first].shape != (model.hidden, width):
+        raise ValueError("Wrong input width for parent actor")
+    source[first] = torch.nn.functional.pad(
+        source[first], (0, target[first].size(1) - width)
+    )
     # A neutral path logit refuses new locks until the swept head has learned.
     # In field, zero support recovers exactly the memory-stage selector.
     for key in expected:
@@ -205,6 +239,8 @@ def train_stage(a):
         initial_odom = transfer(cfg, model, parent)
         cfg["precision_source"]["path"] = str(source)
         del parent
+    # Changing input width must not advance environment/action sampling RNG.
+    torch.manual_seed(a.seed)
     optimizer = torch.optim.Adam(model.parameters(), lr=a.lr)
     out.mkdir(parents=True, exist_ok=True)
     with launch_toy(cfg, a.seed) as raw:
@@ -235,6 +271,7 @@ def main(argv=None):
         options = dict(
             vars(a),
             through=None,
+            variant=a.variant if stage == "field" else None,
             stage=stage,
             source=a.source if stage == a.stage else None,
         )

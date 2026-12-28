@@ -57,6 +57,8 @@ MIX_SNAPSHOTS = {
     "odo_control_episodes", "odo_probe_episodes",
 }
 PRECISION_STAGES = ("park", "place", "memory", "field")
+ACTOR_VARIANTS = ("target", "risk", "map", "lead", "map-lead", "full")
+ACTOR_FIELDS = {"actor_control", "actor_variant", "actor_condition_width"}
 PRECISION_COUNTS = {
     "precision_gate_windows", "precision_gate_pending", "precision_gate_window_size",
     "precision_gate_required", "precision_gate_positive", "precision_gate_negative",
@@ -94,6 +96,7 @@ LAST = {
     "spatial_ttl_s",
     "odo_only",
     "actor_iteration",
+    "actor_condition_width",
     "odo_gain",
     "odo_updates",
     "lr",
@@ -106,6 +109,7 @@ LAST = {
 }
 SUM = {
     "leg_attempts", "leg_accepted", "leg_supervised", "leg_positive",
+    "k_lead_valid", "k_lead_positive",
     "all_episodes", "walk_episodes", "stop_episodes", "toy_episodes",
     "samples", "episodes", "selected_tracked", "placement_moving_touchdowns",
     "rear_moving_touchdowns", "rear_selected_tracked", "rear_selected_hits_2cm",
@@ -119,6 +123,11 @@ WEIGHTED = {
     "leg_predicted": "leg_supervised",
     "leg_positive_rate": "leg_supervised",
     "leg_accept_rate": "leg_attempts",
+    # Each eligible leg/time pair predicts a future first impact. These
+    # denominators are independent of locked footholds and accepted PPO rows.
+    "k_lead_brier": "k_lead_valid",
+    "k_lead_predicted": "k_lead_valid",
+    "k_lead_positive_rate": "k_lead_valid",
     # The three tasks run concurrently. Their episode lengths and therefore
     # their numbers of completed episodes in one rollout differ.
     "walk_reach_rate": "walk_episodes",
@@ -161,6 +170,7 @@ MEAN = {
     "stop_exact_kl",
     "stop_kl_top_share",
     "raw_action_saturation",
+    "actor_command_grad", "actor_extra_grad",
     "policy_std_min",
     "hazard_positive_fraction",
     "single_step_rate",
@@ -198,8 +208,8 @@ MEAN = {
     "positive_nav_fraction",
 }
 COLUMNS = EPISODE | PEAK | LAST | SUM | WEIGHTED.keys() | MEAN | {"iteration", "accepted_samples"}
-# Gate values go through precision_fields, including nulls and stage checks.
-ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS
+# Gate and actor metadata are validated together with their settings defaults.
+ROW_COLUMNS = COLUMNS - PRECISION_SNAPSHOTS - ACTOR_FIELDS
 DERIVED = {"cycle_s", "samples_per_s", "collect_share", "accepted_sps", "coverage"}
 MISSING = float("nan")
 STAGES = ("walk", "brake", "full", "toys")
@@ -246,8 +256,27 @@ def precision_fields(raw, params):
     return fields
 
 
+def actor_fields(raw, params):
+    """Only copy the known head schema. Width excludes the base Actor features."""
+    control = raw.get("actor_control", params.get("actor_control"))
+    variant = raw.get("actor_variant", params.get("actor_variant"))
+    if control != "foot-head-v1" or variant not in ACTOR_VARIANTS:
+        return {}
+    fields = {"actor_control": control, "actor_variant": variant}
+    defaults = params if variant == params.get("actor_variant") else {}
+    width = raw.get("actor_condition_width", defaults.get("actor_condition_width"))
+    if type(width) is int and 0 <= width < 2**53:
+        fields["actor_condition_width"] = width
+    return fields
+
+
 def course_fields(raw, params=None):
-    return {**scene_fields(raw, params), **precision_fields(raw, params or {})}
+    params = params or {}
+    return {
+        **scene_fields(raw, params),
+        **precision_fields(raw, params),
+        **actor_fields(raw, params),
+    }
 
 
 def scene_fields(raw, params=None):
@@ -308,8 +337,12 @@ def latest_course(path):
         try:
             raw = json.loads(line)
             if isinstance(raw.get("iteration"), (int, float)) and math.isfinite(raw["iteration"]):
-                if PRECISION_SNAPSHOTS.issubset(raw) and "precision_stage" in raw and "stage" in raw and (
-                    raw["stage"] != "toys" or "mixed_course" in raw
+                if (
+                    ACTOR_FIELDS.issubset(raw)
+                    and PRECISION_SNAPSHOTS.issubset(raw)
+                    and "precision_stage" in raw
+                    and "stage" in raw
+                    and (raw["stage"] != "toys" or "mixed_course" in raw)
                 ):
                     return course_fields(raw)
                 configs = log_settings(path)
@@ -358,6 +391,7 @@ def settings(directory):
             params["spatial_ttl_s"] = config.get("spatial_ttl_s")
             params["leg_trial"] = config.get("leg_trial")
             params.update(precision_fields(config, {}))
+            params.update(actor_fields(config, {}))
             toy = config.get("toy", {})
             scene = toy.get("scene", {}).get("name")
             params["_toy_scene"] = scene
@@ -383,6 +417,7 @@ def enrich(row, params):
     for metric, count in (
         ("leg_positive_rate", "leg_positive"),
         ("leg_accept_rate", "leg_accepted"),
+        ("k_lead_positive_rate", "k_lead_positive"),
         ("rear_selected_coverage", "rear_selected_tracked"),
         ("rear_selected_hit_rate_2cm", "rear_selected_hits_2cm"),
         ("rear_selected_clean_hit_rate_2cm", "rear_selected_clean_hits_2cm"),
@@ -427,6 +462,7 @@ class Log:
         self.stages = []
         self.leg_trial = None
         self.precision_stage = None
+        self.actor = {}
 
     def read(self):
         st = self.path.stat()
@@ -471,6 +507,11 @@ class Log:
                 course = course_fields(raw, params)
                 stage = course.pop("stage", None)
                 self.precision_stage = course.pop("precision_stage", None)
+                self.actor = {
+                    key: course.pop(key)
+                    for key in ("actor_control", "actor_variant")
+                    if key in course
+                }
                 row.update(course)
                 if stage and stage != "toys":
                     row.pop("level", None)
@@ -488,6 +529,7 @@ class Log:
                 adaptive = params.get("adaptive_kl") or "next_lr" in raw
                 signature = (
                     run_start, stage, self.leg_trial, self.precision_stage,
+                    self.actor, row.get("actor_condition_width"),
                     self.precision_stage == "park" and row.get("precision_short_goal") == 1,
                     row.get("level") if row.get("curriculum_fixed") else None,
                     *(None if adaptive and k == "lr" else row.get(k) for k in CONFIG_KEYS),
@@ -595,6 +637,7 @@ class Log:
             summary["leg_trial"] = self.leg_trial
         if self.precision_stage:
             summary["precision_stage"] = self.precision_stage
+        summary.update(self.actor)
         summary.update(
             begin=int(self.iters[start]),
             rows=end - start,

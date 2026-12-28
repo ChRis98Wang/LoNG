@@ -92,7 +92,15 @@ def make_model(cfg, device):
         if (expected.get(trial) != control or not placement or placement["method"] != "clearance"
                 or cfg.get("leg_schema") != "leg19-v1"):
             raise ValueError("Invalid V19 leg experiment or incompatible checkpoint")
+    variant = cfg.get("actor_variant")
+    if any(k in cfg for k in ("actor_control", "actor_variant", "actor_condition_width")):
+        from .foot_head import CONTROL, VARIANTS, condition_width
+
+        if (not cfg.get("precision_stage") or cfg.get("actor_control") != CONTROL
+                or variant not in VARIANTS or cfg.get("actor_condition_width") != condition_width(variant)):
+            raise ValueError("Invalid Precision actor metadata")
     model = LoNG(
+        actor_variant=variant,
         leg_trial=trial,
         hidden=train["hidden"], initial_std=train["initial_std"], foothold_control=control,
         use_risk_field="toy" in cfg and placement is None,

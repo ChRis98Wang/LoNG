@@ -30,6 +30,7 @@ from .terrain import SCENES
 def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scene_levels=None):
     """One T×B rollout. Reuse subsequent predictions except at truncations or T."""
     means, routes, locks = [], [], []
+    conditions, lead_logits, leg_peaks = [], [], []
     state0 = state
     autoreset = getattr(env, "autoreset", False)
     batch = {key: v.new_empty((steps,*v.shape)) for key,v in obs.items()}
@@ -57,6 +58,10 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scen
                 routes.append(model._pff_routes)
             if getattr(model, "_lock_route", None) is not None:
                 locks.append(model._lock_route)
+            if getattr(model, "_actor_condition", None) is not None:
+                conditions.append(model._actor_condition[0])
+            if getattr(model, "_lead_logits", None) is not None:
+                lead_logits.append(model._lead_logits[0])
             sample = out.dist.sample()
             actions.append(sample)
             logps.append(out.dist.log_prob(sample))
@@ -64,6 +69,8 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scen
         with section("env"):
             next_obs, reward, term, trunc, info = env.step(sample)
         if empirical:
+            if lead_logits:
+                leg_peaks.append(trace.leg_peak_n)
             events.append(trace.leg_events)
             predictions.append(model.placement.collection_logits.gather(
                 -1, locks[-1][..., 1:2].long()).squeeze(-1))
@@ -105,6 +112,14 @@ def collect(env, model, state, obs, steps, device, *, policy_snapshot=None, scen
         batch["pff_routes"] = torch.stack(routes)
     if locks:
         batch["lock_route"] = torch.stack(locks)
+    if conditions:
+        batch["foot_condition"] = torch.stack(conditions)
+    if lead_logits:
+        from .k_lead import lead_targets
+
+        ended = torch.stack(terminal) | torch.stack(timeout)
+        batch["_k_targets"] = lead_targets(torch.stack(leg_peaks), ended, batch["_toy_mask"])
+        batch["_k_logits"] = torch.stack(lead_logits)
     if empirical:
         from .isaac.leg_outcomes import label_outcomes
         active = state0[-1, :, :20].reshape(-1, 4, 5)[..., 0] > 0
@@ -434,6 +449,9 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
                 metrics.update(aggregate(records))
         passed = False
         if readiness is not None:
+            for key in ("actor_control", "actor_variant", "actor_condition_width"):
+                if key in cfg:
+                    metrics[key] = cfg[key]
             metrics["precision_short_goal"] = task.precision_warmup
             passed = readiness.update(records, metrics)
             cfg["precision_gate"] = readiness.snapshot()

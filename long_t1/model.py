@@ -9,6 +9,7 @@ from torch.distributions import Independent, Normal
 from torch.nn import functional as F
 
 from .angles import safe_atan2
+from .foot_head import LEAD, RISK, condition, condition_width, mirror_condition
 from .lock import LockedPlacementHead, mirror_route
 from .placement import PlacementHead
 
@@ -269,14 +270,24 @@ class LoNG(nn.Module):
 
     def __init__(self, hidden: int = 512, initial_std: float = 1.0,
                  use_risk_field: bool = False, risk_residual_scale: float = 0.15,
-                 placement_method=None, action_scale=(0.20, 0.28, 0.32), foothold_control="free", leg_trial=None):
+                 placement_method=None, action_scale=(0.20, 0.28, 0.32), foothold_control="free", leg_trial=None,
+                 actor_variant=None):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
         self.hidden = hidden
         self.encoder = GridEncoder(2, hidden // 2)
         self.cell = SRUCell(hidden // 2 + 47 + 5 + 8 + 2, hidden)
-        self.policy_head = head([hidden, hidden, hidden // 2, hidden // 4, 12])
+        self.actor_variant = actor_variant
+        self._actor_condition = self._lead_logits = None
+        extra = 0 if actor_variant is None else condition_width(actor_variant)
+        if actor_variant in RISK and hidden < 28:
+            raise ValueError("Swing risk needs 28 lock columns")
+        self.policy_head = head([hidden + extra, hidden, hidden // 2, hidden // 4, 12])
+        if extra:
+            # Start with neutral command columns. Phase is learned from Park.
+            nn.init.zeros_(self.policy_head[0].weight[:, hidden:hidden + 12])
+            nn.init.zeros_(self.policy_head[0].weight[:, hidden + 20:])
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.02)
         nn.init.zeros_(self.policy_head[-1].bias)
         self.log_std = nn.Parameter(torch.full((12,), float(initial_std)).log())
@@ -303,6 +314,14 @@ class LoNG(nn.Module):
             )
         elif placement_method is not None:
             self.placement = PlacementHead(hidden, placement_method, action_scale)
+        if actor_variant:
+            if not self.locked or not self.placement.whole_leg or (actor_variant != "target" and leg_trial != "field"):
+                raise ValueError("Invalid foot-conditioned controller")
+            self.placement.adjust = None
+            if actor_variant in LEAD:
+                self.placement.lead = nn.Linear(hidden, 4)
+                nn.init.zeros_(self.placement.lead.weight)
+                nn.init.zeros_(self.placement.lead.bias)
         self._seq_placement = None
 
     def initial_state(self, num_envs: int):
@@ -342,6 +361,24 @@ class LoNG(nn.Module):
         return y.chunk(2, 1), mid.chunk(2), recurrent.chunk(2, 1), mirror
 
     def _heads(self, y, mid, recurrent, obs, state, done, *, replay=None, trace=None):
+        if self.actor_variant:
+            if "foot_condition" in obs and replay is None:
+                raise ValueError("Cached conditions are only allowed with PPO lock replay")
+            placement, lock, route, nominal = self.placement.plan(
+                y.detach(), obs, state, done, replay=replay
+            )
+            if self.actor_variant in LEAD:
+                self._lead_logits = self.placement.lead(y.detach())
+            self._actor_condition, lock, decision = condition(
+                self.actor_variant, self.placement, obs, state, done, placement, route,
+                lock, self._lead_logits,
+            )
+            mean = self.policy_head(torch.cat((y, self._actor_condition), -1))
+            if trace is not None:
+                if getattr(self.placement, "event", None) is not None:
+                    self.placement.collection_logits = placement[0, ..., 50:].detach()
+                trace.propose_lock(obs, decision, nominal)
+            return mean, torch.cat((recurrent, lock)), y, mid, None, placement, route
         mean = self.policy_head(y)
         risk_logits = None
         if self.risk_field is not None and self.risk_field.enabled:
@@ -416,7 +453,10 @@ class LoNG(nn.Module):
         )
         self._seq_placement = placement
         self._seq_risk_logits = risk_logits
-        if self.locked:
+        if self.actor_variant:
+            reflected_input = mirror_condition(self._actor_condition, self.actor_variant)
+            reflected = self.policy_head(torch.cat((other, reflected_input), -1))
+        elif self.locked:
             # The reflected branch optimizes symmetry only. Its route is
             # fixed, so the predictive MLP and local convolutions are unused.
             base = self.policy_head(other)

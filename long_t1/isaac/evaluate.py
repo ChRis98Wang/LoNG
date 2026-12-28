@@ -98,9 +98,10 @@ def evaluate(
     model.load_state_dict(data["model"])
     if disable_event_ranking:
         if cfg.get("leg_trial") != "field":
-            raise ValueError("--disable-event-ranking requires a V19 field checkpoint")
+            raise ValueError("--disable-event-ranking requires a field checkpoint")
         # In-memory counterfactual. Preserve the same geometry, policy and layout.
-        model.placement.support.zero_()
+        # Keep event support for the risk/full direct actor inputs.
+        model.placement.event_ranking = False
     iteration = data["iteration"]
     # Release training-only optimizer moments and duplicate model tensors before
     # constructing the simulator and the static geometry maps.
@@ -181,6 +182,9 @@ def evaluate(
     if "evaluation_odom_gain" in cfg["isaac"]:
         summary["odom_gain"] = cfg["isaac"]["evaluation_odom_gain"]
     if cfg.get("precision_stage"):
+        if cfg.get("actor_control"):
+            for key in ("actor_control", "actor_variant", "actor_condition_width"):
+                summary[key] = cfg[key]
         summary["precision_stage"] = cfg["precision_stage"]
         summary["precision_smoke"] = cfg["precision_smoke"]
     if cfg.get("leg_trial"):
@@ -235,7 +239,7 @@ def main(argv=None):
     p.add_argument("--scene", choices=SCENES + EVAL_SCENES, default="flat")
     p.add_argument("--output", type=Path)
     p.add_argument("--disable-event-ranking", action="store_true",
-                   help="V19 field only. Remove empirical reranking for this evaluation.")
+                   help="Field only. Remove empirical reranking for this evaluation.")
     p.add_argument("--odom-gain", type=float, help="Evaluate a fitted GRU at a different gain without changing its checkpoint.")
     add_phase_args(p)
     print(json.dumps(evaluate(**vars(p.parse_args(argv))), allow_nan=False, indent=2))

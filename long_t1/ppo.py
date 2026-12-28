@@ -148,6 +148,8 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
         raise ValueError("Placement requires its training labels and the old risk field disabled")
     if getattr(m, "locked", False) and "lock_route" not in obs:
         raise ValueError("Locked PPO requires the command actually used during collection")
+    if getattr(m, "actor_variant", None) and "foot_condition" not in obs:
+        raise ValueError("Foot-conditioned PPO requires the recorded actor input")
     adv, returns = gae(rewards, values, next_values, terminated, truncated, cfg)
     done = terminated | truncated
     n = actions.size(1)
@@ -189,6 +191,21 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
             leg_supervised=count, leg_positive=positive, leg_positive_rate=positive / denom,
             leg_predicted=(prob * valid).sum() / denom,
             leg_event_brier=((prob - targets).square() * valid).sum() / denom,
+        )
+    k_targets = None
+    if getattr(placement, "lead", None) is not None:
+        from .k_lead import lead_loss
+
+        # These labels refer to future transitions. Never feed them into sequence().
+        k_targets = obs.pop("_k_targets")
+        predicted = obs.pop("_k_logits").sigmoid()
+        valid = k_targets >= 0
+        count = valid.sum().float()
+        denom = count.clamp_min(1)
+        rollout.update(
+            k_lead_valid=count, k_lead_positive=(k_targets == 1).sum().float(),
+            k_lead_predicted=(predicted * valid).sum() / denom,
+            k_lead_brier=((predicted - k_targets).square() * valid).sum() / denom,
         )
     geometry = obs.get("_toy_mask")
     if geometry is not None:
@@ -267,7 +284,7 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                     + geometry_weight * cfg.risk_field * rf_loss)
 
             if getattr(m, "precision_stage", None):
-                # Keep headroom for the bounded FK correction. Log-probs still
+                # Discourage action saturation. Log-probs still
                 # describe the raw Gaussian action, including near the goal.
                 loss = loss + 0.02 * (out.mean.abs() - 0.85).relu().square().mean()
             if placement is not None and placement.predict is not None:
@@ -287,8 +304,17 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                                               batch["pff_valid"][..., 0])
                 loss = loss + geometry_weight * cfg.placement_weight * aux
                 diagnostics["pff_loss"] = aux.detach()
+            if k_targets is not None:
+                warning = lead_loss(m._lead_logits, k_targets[:, ids])
+                loss = loss + 0.01 * warning
+                diagnostics["k_lead_loss"] = warning.detach()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            if getattr(m, "actor_variant", None):
+                grad = m.policy_head[0].weight.grad.detach()[:, m.hidden:]
+                diagnostics["actor_command_grad"] = grad[:, :12].norm()
+                if grad.size(1) > 20:
+                    diagnostics["actor_extra_grad"] = grad[:, 20:].norm()
             if placement is not None:
                 if placement.predict is not None:
                     diagnostics["placement_head_grad"] = placement.predict.weight.grad.detach().norm()
@@ -355,6 +381,9 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 summary[i] = (pooled[:, i] * weights_toy).sum()
     summary = torch.cat((summary, torch.stack(tuple(rollout.values()))))
     metrics = dict(zip((*keys, *diagnostics, *rollout), summary.tolist(), strict=True))
+    if k_targets is not None and not metrics["k_lead_valid"]:
+        for key in ("k_lead_predicted", "k_lead_brier", "k_lead_loss"):
+            metrics.pop(key)
     if "leg_attempts" in metrics:
         if not metrics["leg_attempts"]:
             metrics.pop("leg_accept_rate")

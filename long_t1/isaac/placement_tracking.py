@@ -126,6 +126,7 @@ class PlacementTracker:
         landed = self._airborne & confirmed
         if getattr(trace, "record_outcomes", False):
             # Keep terminal forces even if the Manager resets this lane in step().
+            trace.leg_peak_n = load.clone()
             trace.leg_events = torch.stack((first, impact, landed, toy), -1)
 
         # A moving oracle must never retarget an airborne foot. Discard a

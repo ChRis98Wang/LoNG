@@ -619,6 +619,22 @@
       leg_event_brier: "整腿碰撞 Brier",
     };
     const hasLeg = (s) => s.leg_trial || Object.keys(legLabels).some((k) => Number.isFinite(s[k]));
+    const actorVariants = new Set(["target", "risk", "map", "lead", "map-lead", "full"]);
+    const hasActorHead = (s) => s.actor_control === "foot-head-v1" && actorVariants.has(s.actor_variant);
+    const actorLabels = {
+      actor_control: "Actor Head 控制器",
+      actor_variant: "Actor Head 实验",
+      actor_condition_width: "Actor 额外输入维数",
+    };
+    const leadLabels = {
+      k_lead_valid: "K 预警有效样本数",
+      k_lead_positive: "K 预警正样本数",
+      k_lead_positive_rate: "K 实测正例率",
+      k_lead_predicted: "K 预测概率均值",
+      k_lead_brier: "K 预警 Brier",
+    };
+    const hasLead = (s) => Object.keys(leadLabels).some((k) => Number.isFinite(s[k]));
+    const leadGuide = "K 预警仅统计玩具场每腿非地面冲击。正例指该腿各连杆的非地面外力残差最大值在未来 80–120 ms 首次超过 60 N，接触对象可能未确认。样本数为窗口合计，正例率、预测概率与 Brier 按各自有记录的有效样本数加权。";
     const precisionStages = new Map([
       ["park", "停车"], ["place", "精准落足"], ["memory", "GRU 空间记忆"], ["field", "概率场"],
     ]);
@@ -651,6 +667,10 @@
       iteration: "最新轮次",
       level: "课程等级",
       toy_count: "玩具数",
+      actor_condition_width: actorLabels.actor_condition_width,
+      actor_command_grad: "动作头落点输入梯度范数",
+      actor_extra_grad: "动作头附加输入梯度范数",
+      ...leadLabels,
       ...precisionLabels,
       ...mixLabels,
       random_shapes: "随机组合玩具（1 开启）",
@@ -807,6 +827,8 @@
       终止原因: ["failure_rate", "nonfoot_rate", "lane_exit_rate", "tilt_failure_rate", "low_base_rate", "toy_hit_rate"],
       非足接触: ["nonfoot_rate", "nonfoot_floor_rate", "nonfoot_base_rate", "nonfoot_hard_rate", "nonfoot_peak_n"],
       整腿碰撞: Object.keys(legLabels),
+      "Actor Head": ["actor_command_grad", "actor_extra_grad", "selected_hit_rate_2cm", "rear_clean_per_moving", "toy_zero_rate", "raw_action_saturation"],
+      "K 预警": Object.keys(leadLabels),
       玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
       混合课程: ["mix_toy", "active_toy", "active_walk", "active_stop", "toy_episodes", "collision_scale"],
       分组表现: ["walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate"],
@@ -829,7 +851,7 @@
       stop_kl_p95: "触发早停 KL P95",
       stop_kl_max: "触发早停 KL 最大值",
     };
-    const allLabels = { stage: "训练阶段", precision_stage: "Precision 阶段", leg_trial: "整腿实验", ...labels, ...summaryLabels };
+    const allLabels = { stage: "训练阶段", precision_stage: "Precision 阶段", leg_trial: "整腿实验", ...actorLabels, ...labels, ...summaryLabels };
     const stageLabels = new Map([
       ["walk", "空场行走"],
       ["brake", "短程刹停"],
@@ -1076,6 +1098,7 @@
     for (const key of [
       ...Object.keys(contactLabels).filter((k) => k.endsWith("_rate")),
       "leg_accept_rate", "leg_positive_rate", "leg_predicted",
+      "k_lead_positive_rate", "k_lead_predicted",
       "precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage",
       "precision_gate_clean", "precision_gate_evidence",
       "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
@@ -1095,8 +1118,12 @@
       if (k === "precision_stage") return precisionStages.has(v) ? precisionStages.get(v) + " (" + v + ")" : "—";
       if (k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
       if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
+      if (k === "actor_control") return v === "foot-head-v1" ? v : "—";
+      if (k === "actor_variant") return actorVariants.has(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
       if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";
+      if (k.startsWith("k_lead_") && pct.has(k) && v > 0 && v < 0.001)
+        return (v * 100).toPrecision(2) + "%";
       if (pct.has(k)) return num(v * 100, 1) + "%";
       if (v === 0) return "0";
       if (k.startsWith("odo_") && k.endsWith("_m")) return num(v, 4);
@@ -1108,6 +1135,8 @@
     const displayStage = (s) => shortPark(s) ? "空场短距预热" : isMix(s) ? "混合课程" : fmt("stage", s.stage);
     const visibleLabel = (k, s) => (isMix(s) || !(k in mixLabels)) && (hasContacts(s) || !(k in contactLabels))
       && (hasPrecision(s) || !(k === "precision_stage" || k in precisionLabels))
+      && (hasActorHead(s) || (!(k in actorLabels) && k !== "actor_command_grad" && k !== "actor_extra_grad"))
+      && (hasLead(s) || !(k in leadLabels))
       && (hasLeg(s) || !(k === "leg_trial" || k in legLabels));
     const date = () => new Date().toLocaleString("zh-CN", { hour12: false });
     let index = { runs: [], gpus: {} },
@@ -1120,7 +1149,11 @@
     let plots = groups["训练效率"].slice();
     const visible = () => index.runs.filter((r) => historyOn || r.live);
     const chosen = (r) => choice.get(r.id) ?? r.live;
-    const mark = (r) => '<i class="dot" style="--c:' + r.color + '"></i>' + esc(r.name);
+    const mark = (r) => {
+      const s = r.summary ?? r;
+      return '<i class="dot" style="--c:' + r.color + '"></i>' + esc(r.name) +
+        (hasActorHead(s) ? " · " + s.actor_variant : "");
+    };
     function selection(r) {
       const s = runs.find((run) => run.id === r.id)?.summary ?? r;
       if (r.age == null) return "";
@@ -1180,6 +1213,8 @@
       if (!empty && s.episodes > 0 && s.reached === 0 && s.toy_events === 0)
         a.push("未到达且未记录碰撞。先查最远前进距离。");
       if (!empty && s.hazard_positive_fraction === 0) a.push("风险标签没有正格，低 Brier 无法验证障碍识别。");
+      if (s.k_lead_valid > 0 && s.k_lead_positive === 0)
+        a.push("本窗 K 预警无正样本，无法验证冲击检出能力。");
       if (s.kl_stop >= 0.8 && s.optimizer_steps <= 1.1) a.push("几乎每轮仅更新一次。检查首批和触发早停的 KL。");
       if (s.kl_stop > 0 && s.stop_kl_n < Math.round(s.kl_stop * s.kl_stop_n))
         a.push("部分或全部旧日志未记录触发早停的 KL。");
@@ -1268,6 +1303,8 @@
         mini.push(["nonfoot_rate", "非足接触终止"], ["lane_exit_rate", "跑出赛道"], ["toy_hit_rate", "曾碰玩具"]);
       if (hasLeg(s))
         mini.push(["leg_trial", "整腿实验"], ...Object.entries(legLabels));
+      if (hasLead(s))
+        mini.push(...Object.entries(leadLabels));
       if (Number.isFinite(s.selected_tracked))
         mini.push(
           ["placement_moving_touchdowns", "运动中落地数"],
@@ -1323,6 +1360,7 @@
         '">' +
         segment(s) +
         "</div>" +
+        (hasActorHead(s) ? "<small>" + Object.entries(actorLabels).map(([k, label]) => label + " " + f(k)).join("　") + "</small>" : "") +
         coursePanel(s) +
         odoPanel(s) +
         '<div class="major">' +
@@ -1342,6 +1380,7 @@
         mini.map(([k, t]) => "<div><small>" + t + "</small><b>" + f(k) + "</b></div>").join("") +
         "</div>" +
         (hasLeg(s) ? "<small>" + legGuide + "</small>" : "") +
+        (hasLead(s) ? "<small>" + leadGuide + "</small>" : "") +
         (hasContacts(s) ? '<small>非足接触可重叠 · 触地 ' + f("nonfoot_floor_rate") +
           "　机身残差超限 " + f("nonfoot_base_rate") + "　非足残差超限 " + f("nonfoot_hard_rate") +
           "　触发峰值 " + f("nonfoot_peak_n") + " N</small>" : "") +
@@ -1647,6 +1686,9 @@
         ...(data.some((r) => hasLeg(r.summary)) ? [
           ["整腿统计口径", (r) => hasLeg(r.summary) ? legGuide : ""],
         ] : []),
+        ...(data.some((r) => hasLead(r.summary)) ? [
+          ["K 预警统计口径", (r) => hasLead(r.summary) ? leadGuide : ""],
+        ] : []),
         ...Object.entries(allLabels).filter(([key]) => data.some((r) =>
           visibleLabel(key, r.summary) && (!onlyOdo || key in r.summary))).map(([key, label]) => [
           label,
@@ -1665,6 +1707,7 @@
           (data.every((r) => odoOnly(r.summary)) ? "" : "落足指标按对应落地数加权，PFF Brier 仅统计有效样本，KL 触发值只统计有记录的拒绝批次。"),
         ...(data.some((r) => hasContacts(r.summary)) ? [contactGuide] : []),
         ...(data.some((r) => hasLeg(r.summary)) ? [legGuide] : []),
+        ...(data.some((r) => hasLead(r.summary)) ? [leadGuide] : []),
       ];
       for (const r of data) {
         const s = r.summary;
