@@ -92,6 +92,104 @@ def test_park_phase_segments_snapshots_and_denominators(tmp_path):
     assert "park_phase" not in board.course_fields(phase_row(5, "<script>"))
 
 
+def test_park_counts_use_raw_rows_and_include_zeros(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    write(
+        path,
+        phase_row(1, "brake", episodes=0, park_pose_ticks=0),
+        phase_row(
+            2,
+            "brake",
+            episodes=3,
+            park_pose_rate=2 / 3,
+            park_hold_s=2.4 / 3,
+            park_pose_ticks=250,
+            park_moving_pose_fraction=248 / 250,
+            settled=1 / 3,
+        ),
+        phase_row(
+            3,
+            "brake",
+            episodes=20,
+            park_pose_rate=0,
+            park_hold_s=0,
+            park_pose_ticks=0,
+            settled=0,
+        ),
+    )
+    log = board.Log(path)
+    s = log.report(100, set())["summary"]
+    assert s["park_pose_episodes"] == s["park_locked_ticks"] == 2
+    assert s["park_pose_hold_s"] == pytest.approx(1.2)
+    assert s["park_settled_episodes"] == 1 and s["episodes"] == 23
+    s = log.report(1, set())["summary"]
+    assert s["park_pose_episodes"] == s["park_settled_episodes"] == 0
+    assert "park_locked_ticks" not in s and "park_pose_hold_s" not in s
+
+
+def test_park_counts_reject_rounded_partial_and_cross_phase_data(tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    # Combined fractions would reconstruct integers but neither row is exact.
+    write(
+        path,
+        *(
+            phase_row(
+                i,
+                "brake",
+                episodes=3,
+                park_pose_rate=p,
+                settled=p,
+                park_pose_ticks=3,
+                park_moving_pose_fraction=p,
+                park_hold_s=0.1,
+            )
+            for i, p in enumerate([0.333, 0.667], 1)
+        ),
+    )
+    missing = {
+        "park_pose_episodes",
+        "park_locked_ticks",
+        "park_pose_hold_s",
+        "park_settled_episodes",
+    }
+    assert not missing.intersection(board.Log(path).report(100, set())["summary"])
+    write(
+        path,
+        phase_row(
+            1,
+            "brake",
+            episodes=1,
+            settled=0,
+            park_pose_rate=1,
+            park_pose_ticks=10,
+            park_moving_pose_fraction=1,
+            park_hold_s=0.1,
+        ),
+        phase_row(2, "brake", episodes=2, park_pose_ticks=5),
+        phase_row(
+            3, "full", episodes=1, settled=1, park_pose_ticks=130, park_pose_rate=1
+        ),
+    )
+    assert not missing.intersection(
+        board.Log(path).report(100, set(), "all")["summary"]
+    )
+    write(
+        path,
+        phase_row(1, "brake", episodes=2, park_pose_ticks=1),
+        phase_row(
+            2,
+            "brake",
+            episodes=3,
+            park_pose_ticks=1,
+            park_pose_rate=1 / 3,
+            settled=0,
+            park_hold_s=0,
+            park_moving_pose_fraction=1,
+        ),
+    )
+    assert not missing.intersection(board.Log(path).report(100, set())["summary"])
+
+
 def test_park_phase_gates_and_copy_output():
     node = shutil.which("node")
     if not node:
@@ -113,7 +211,19 @@ def test_park_phase_gates_and_copy_output():
             park_hold_s=1.1,
             park_moving_pose_fraction=0.2,
         ),
-        phase_row(3, "full"),
+        phase_row(
+            3,
+            "full",
+            episodes=5553,
+            park_pose_rate=850 / 5553,
+            park_pose_episodes=850,
+            park_pose_hold_s=0.2327,
+            park_locked_ticks=1,
+            park_pose_ticks=50675,
+            park_moving_pose_fraction=50674 / 50675,
+            park_settled_episodes=1,
+            settled=1 / 5553,
+        ),
     ]
     js = """
     const elements = {};
@@ -137,7 +247,18 @@ def test_park_phase_gates_and_copy_output():
         assert "阶段验收" not in rendered and "未通过" not in rendered
     assert "稳定前进 75.0%" in walk and "站稳 61.0%" in brake
     assert "平均净前进 -0.12" in walk
-    assert "达标帧仍给运动指令 20.0%" in brake
+    assert "真值位姿达标帧中未锁停 20.0%" in brake
+    for rendered in (full, view["text"], view["tsv"]):
+        assert (
+            "真值位姿达标 850 局" in rendered
+            and "达标局平均最长停稳 0.2327 s" in rendered
+        )
+        assert "已锁停帧 / 达标帧 1 / 50,675" in rendered
+        assert "站稳局 / 结算局 1 / 5,553" in rendered
+        assert "仍给运动指令" not in rendered
+    assert "站稳局数\t\t\t1" in view["tsv"]
+    for rendered in (full, view["text"]):
+        assert "99.998%" in rendered and "0.0180%" in rendered
     assert "空场全程验收" in full and "阶段验收" in full
     assert "Geometry" in view["guide"] and "Predict" in view["guide"]
     assert "Park 最近窗稳定前进率\t0.75" in view["tsv"]

@@ -528,6 +528,50 @@ def enrich(row, params):
             row.setdefault("accepted_samples", samples * count / parts)
 
 
+def park_counts(columns, start, end):
+    """Recover v3 counts only if every contributing row round-trips exactly."""
+    rows = range(start, end)
+
+    def recover(rate, denominator):
+        total = 0
+        for i in rows:
+            n, p = columns[denominator][i], columns[rate][i]
+            if not n.is_integer() or not 0 <= n < 2**53:
+                return None
+            if not n:
+                continue
+            if not 0 <= p <= 1:
+                return None
+            count = round(p * n)
+            if count / n != p:  # Rounded exports cannot establish an integer.
+                return None
+            total += count
+        return total
+
+    episodes = columns["episodes"]
+    if not sum(episodes[start:end]) > 0:
+        return {}
+    result = {}
+    settled = recover("settled", "episodes")
+    if settled is not None:
+        result["park_settled_episodes"] = settled
+    poses = recover("park_pose_rate", "episodes")
+    if poses is not None:
+        result["park_pose_episodes"] = poses
+        # Episodes without a qualifying pose necessarily have a zero streak.
+        holds = columns["park_hold_s"]
+        if poses and all(not episodes[i] or holds[i] >= 0 for i in rows):
+            result["park_pose_hold_s"] = sum(
+                episodes[i] * holds[i] for i in rows if episodes[i]
+            ) / poses
+    moving = recover("park_moving_pose_fraction", "park_pose_ticks")
+    if moving is not None:
+        ticks = int(sum(columns["park_pose_ticks"][start:end]))
+        if ticks:
+            result["park_locked_ticks"] = ticks - moving
+    return result
+
+
 class Log:
     """Append-only numeric columns. Replay rewinds after a restart, skip partial lines."""
 
@@ -732,6 +776,8 @@ class Log:
             summary["precision_stage"] = self.precision_stage
         if self.park_phase:
             summary["park_phase"] = self.park_phase
+            if self.park_phase != "walk" and start >= current:
+                summary.update(park_counts(self.columns, start, end))
         summary.update(self.actor)
         summary.update(self.warmup)
         summary.update(

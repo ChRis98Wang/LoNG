@@ -675,7 +675,7 @@
       park_abs_lateral_m: "终点绝对侧偏 · m",
       park_hold_s: "每局最长连续停稳时间均值 · s",
       park_pose_ticks: "位置与航向达标帧数",
-      park_moving_pose_fraction: "位置与航向达标帧中仍给运动指令的比例",
+      park_moving_pose_fraction: "真值位姿达标帧中未锁停的比例",
     };
     const precisionGuide = "Precision · " + [...precisionStages.values()].join(" → ");
     const precisionLabels = {
@@ -1150,9 +1150,18 @@
       return [misses.length ? "最近窗未达标 · " + misses.join("、") : "",
               missing.length ? "缺少记录 · " + missing.join("、") : ""].filter(Boolean).join("　");
     }
+    function parkCounts(s) {
+      if (!hasParkPhase(s) || s.park_phase === "walk" || s.mixed) return "";
+      const parts = [];
+      if (Number.isFinite(s.park_pose_episodes)) parts.push("真值位姿达标 " + num(s.park_pose_episodes, 0) + " 局");
+      if (Number.isFinite(s.park_pose_hold_s)) parts.push("达标局平均最长停稳 " + num(s.park_pose_hold_s, 4) + " s");
+      if (Number.isFinite(s.park_locked_ticks)) parts.push("已锁停帧 / 达标帧 " + num(s.park_locked_ticks, 0) + " / " + num(s.park_pose_ticks, 0));
+      if (Number.isFinite(s.park_settled_episodes)) parts.push("站稳局 / 结算局 " + num(s.park_settled_episodes, 0) + " / " + num(s.episodes, 0));
+      return parts.join("　");
+    }
     function precisionPanel(s) {
       if (!hasPrecision(s)) return "";
-      const f = (k) => fmt(k, s[k]);
+      const f = (k) => fmt(k, s[k], s);
       const title = "<div><strong>" + precisionStatus(s) + "</strong></div>" +
         (Number.isFinite(s.field_gain) ? "<div>Field 排序与附加输入增益 " + f("field_gain") + "</div>" : "");
       if (shortPark(s) && !hasParkPhase(s)) return title;
@@ -1169,7 +1178,8 @@
       } else lines.push("最近验收窗 · 站稳 " + f("precision_gate_settle"));
       if (hasParkPhase(s) && s.park_phase !== "walk" && "park_pose_rate" in s)
         lines.push("到达且航向达标 " + f("park_pose_rate") + "　每局最长停稳均值 " + f("park_hold_s") +
-          " s　达标帧仍给运动指令 " + f("park_moving_pose_fraction"));
+          " s　真值位姿达标帧中未锁停 " + f("park_moving_pose_fraction"));
+      if (parkCounts(s)) lines.push(parkCounts(s));
       if (s.precision_stage !== "park") {
         lines[0] += "　选点覆盖 " + f("precision_gate_coverage") + "（已选 " + f("precision_gate_selected") + "）";
         lines.push("已选落点 2 cm 命中 " + f("precision_gate_hit") +
@@ -1247,7 +1257,7 @@
       Number.isFinite(v)
         ? v.toLocaleString("en-US", { maximumFractionDigits: n, minimumFractionDigits: n })
         : "—";
-    function fmt(k, v) {
+    function fmt(k, v, s) {
       if (k === "stage") return stageLabels.get(v) ?? "—";
       if (k === "precision_stage") return precisionStages.has(v) ? precisionStages.get(v) + " (" + v + ")" : "—";
       if ((k.startsWith("warmup_") && k.endsWith("_passed")) || k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
@@ -1258,6 +1268,10 @@
       if (k === "odo_gate_delta") return (v > 0 ? "+" : "") + num(v * 100, 1) + " 个百分点";
       if ((k.startsWith("k_lead_") || k.startsWith("warmup_")) && pct.has(k) && v > 0 && v < 0.001)
         return (v * 100).toPrecision(2) + "%";
+      if (s && hasParkPhase(s) && !s.mixed && pct.has(k) && v > 0 && v < 1) {
+        if (v < 0.0005) return (v * 100).toPrecision(3) + "%";
+        if (v >= 0.9995) return v > 0.99999 ? ">99.999%" : num(v * 100, 3) + "%";
+      }
       if (pct.has(k)) return num(v * 100, 1) + "%";
       if (v === 0) return "0";
       if (k.startsWith("odo_") && k.endsWith("_m")) return num(v, 4);
@@ -1365,7 +1379,7 @@
     }
     function card(r) {
       const s = r.summary,
-        f = (k) => fmt(k, s[k]),
+        f = (k) => fmt(k, s[k], s),
         gpu = r.board;
       const head =
         '<div class="row"><span class="tag">' +
@@ -1736,7 +1750,7 @@
               "<tr><td>" +
               v +
               "</td>" +
-              runs.map((r) => "<td>" + (!visibleLabel(k, r.summary) ? "—" : k === "stage" ? displayStage(r.summary) : fmt(k, r.summary[k])) + "</td>").join("") +
+              runs.map((r) => "<td>" + (!visibleLabel(k, r.summary) ? "—" : k === "stage" ? displayStage(r.summary) : fmt(k, r.summary[k], r.summary)) + "</td>").join("") +
               "</tr>",
           )
           .join("") +
@@ -1834,6 +1848,13 @@
           ["Precision 验收进度", (r) => precisionStatus(r.summary)],
           ["Precision 验收缺口", (r) => precisionBlockers(r.summary)],
         ] : []),
+        ...(data.some((r) => parkCounts(r.summary)) ? [
+          ["Park 本统计段", (r) => parkCounts(r.summary)],
+          ["真值位姿达标局数", (r) => r.summary.park_pose_episodes],
+          ["达标局平均最长停稳 · s", (r) => r.summary.park_pose_hold_s],
+          ["真值位姿达标帧中已锁停帧数", (r) => r.summary.park_locked_ticks],
+          ["站稳局数", (r) => r.summary.park_settled_episodes],
+        ] : []),
         ...(hasMix ? [
           ["常规回合统计范围", (r) => isMix(r.summary) ? "玩具组" : "全部回合"],
           ["GRU 闭环试验进度", (r) => gateStatus(r.summary)],
@@ -1907,12 +1928,13 @@
           ...(coursePath(s) ? ["课程路径　" + coursePath(s)] : []),
           ...warmLines(s),
           ...(hasPrecision(s) ? [precisionStatus(s)] : []),
+          ...(parkCounts(s) ? [parkCounts(s)] : []),
           ...(precisionBlockers(s) ? [precisionBlockers(s)] : []),
           ...(isMix(s) ? ["环境占比取末轮，分组表现按各组结算数加权。常规回合指标仅统计玩具组。"] : []),
           ...(gateStatus(s) ? [gateStatus(s)] : []),
           ...gateProgress(s),
           ...keys.filter((k) => visibleLabel(k, s) && (odoOnly(s) ? k in s : hasOdo(s) || !k.startsWith("odo_")))
-            .map((k) => allLabels[k] + "　" + (k === "stage" ? displayStage(s) : fmt(k, s[k]))),
+            .map((k) => allLabels[k] + "　" + (k === "stage" ? displayStage(s) : fmt(k, s[k], s))),
           alerts(s, r),
         );
       }
