@@ -148,13 +148,22 @@ def _clip_groups(groups, max_norm, *, supervised=None, invalid_loss=None):
 
 
 def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_values,
-           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None, geometry_weight=1.0):
+           terminated, truncated, cfg=PPOConfig(), *, old_mean=None, old_std=None, geometry_weight=1.0,
+           clock_ik=None):
     """Use whole environments as minibatch units, never shuffled time steps."""
     parallel = parallel_active()
     if parallel:
         from . import ppo_parallel
     if cfg.epochs < 1 or cfg.minibatches < 1:
         raise ValueError("epochs and minibatches must be positive")
+    if clock_ik is not None:
+        from .ik_guidance import imitation_loss
+
+        ik_weight, ik_ref, ik_valid = clock_ik
+        if (not 0 < ik_weight <= 1 or getattr(m, "precision_stage", None) != "park"
+                or m.clock_gait is None or ik_ref.shape != actions.shape
+                or ik_valid.shape != (*logp.shape, 4)):
+            raise ValueError("Invalid clock IK batch for Park")
     if logp.shape != terminated.shape or actions.shape != (*logp.shape, 12):
         raise ValueError("expected logp [T,B] and raw actions [T,B,12]")
     risk = getattr(m, "risk_field", None)
@@ -358,6 +367,12 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 diagnostics["k_lead_loss_count"] = (labels >= 0).sum().float()
                 if head_steps:
                     supervised["lead"] = diagnostics["k_lead_loss_count"] > 0
+            if clock_ik is not None:
+                valid_legs = ik_valid[:, ids]
+                ik_loss = imitation_loss(out.mean, ik_ref[:, ids], valid_legs)
+                loss = loss + ik_weight * ik_loss
+                diagnostics["clock_ik_loss"] = ik_loss.detach()
+                diagnostics["clock_ik_valid_fraction"] = valid_legs.float().mean()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             invalid_loss = None

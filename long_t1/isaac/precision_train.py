@@ -60,6 +60,11 @@ def parse(argv=None):
         help="Feed a sensor-only trot stroke into the actor. Uses v5 and the original Park gates.",
     )
     p.add_argument(
+        "--clock-ik",
+        action="store_true",
+        help="Park only. Anneal clock IK supervision to zero by iteration 600 or Full, whichever comes first.",
+    )
+    p.add_argument(
         "--park-fmn",
         action="store_true",
         help="Allow a one-time FMN takeover at a Brake sequence boundary after held-out checks.",
@@ -85,6 +90,8 @@ def parse(argv=None):
         help="Short integration test. Never eligible for real training.",
     )
     a = p.parse_args(argv)
+    if a.clock_ik and (not a.clock_gait or a.stage != "park"):
+        p.error("--clock-ik requires --clock-gait and a Park start")
     if a.through and STAGES.index(a.through) < STAGES.index(a.stage):
         p.error("--through precedes --stage")
     if a.variant and (a.through or a.stage) != "field":
@@ -180,6 +187,10 @@ def settings(a):
         )
         if a.stage == "park":
             cfg["park_clearance_m"] = LIFT_M
+            if a.clock_ik:
+                from ..ik_guidance import ik_schedule
+
+                cfg["clock_ik"] = ik_schedule(smoke=a.smoke)
     if a.stage == "park":
         from .park_course import practice_settings
 
@@ -283,6 +294,8 @@ def transfer(cfg, model, parent):
         raise ValueError("Park has no parent")
     previous = STAGES[STAGES.index(stage) - 1]
     old = parent["config"]
+    if old.get("clock_ik") and old.get("clock_ik_weight") != 0.0:
+        raise ValueError("Parent checkpoint lacks proof that clock IK is off")
     base = WARMUPS.get(previous, previous)
     if any(cfg.get(k) != old.get(k) for k in ("clock_gait", "clock_gait_width")):
         raise ValueError("Parent clock gait mismatch. Use the same --clock-gait setting throughout.")
@@ -507,6 +520,7 @@ def main(argv=None):
             dry_run=False,
             brake_drill=a.brake_drill and stage == "park",
             park_fmn=a.park_fmn and stage == "park",
+            clock_ik=a.clock_ik and stage == "park",
             park_approach=a.park_approach and stage == "park",
             variant=a.variant if stage == "field" else None,
             stage=stage,

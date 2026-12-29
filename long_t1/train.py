@@ -384,7 +384,18 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
         # its sampled lanes are empty. PFF also masks rows during transitions.
         if getattr(env.curriculum, "stage_name", None) in ("walk", "brake", "full"):
             policy_snapshot["geometry_weight"] = 0.0
+        if cfg.get("clock_ik"):
+            from .ik_guidance import prepare, weight_at
+
+            weight = weight_at(cfg["clock_ik"], it, park_course.phase)
+            cfg["clock_ik_weight"] = weight
+            if weight > 0:
+                policy_snapshot["clock_ik"] = prepare(model, batch[0], weight)
         metrics = update(model, optimizer, *batch, cfg=ppo, **policy_snapshot)
+        if cfg.get("clock_ik"):
+            policy_snapshot.pop("clock_ik", None)
+            metrics.update(clock_ik_weight=weight, clock_ik_off=int(weight == 0),
+                           clock_ik_end=cfg["clock_ik"]["end"])
         if supervisor is not None:
             # Graph is disjoint: train only from sensor sequences and local SE(2) labels.
             if torch.device(device).type == "cuda":
@@ -512,6 +523,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
                     metrics[key] = cfg[key]
             metrics.setdefault("precision_short_goal", False)
             formal = [] if metrics["precision_short_goal"] else records
+            if formal and cfg.get("clock_ik_weight", 0.0) != 0.0:
+                raise RuntimeError("Formal Park evaluation requires IK to be disabled")
             passed = readiness.update(formal, metrics)
             cfg["precision_gate"] = readiness.snapshot()
         if root:

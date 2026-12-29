@@ -630,10 +630,18 @@
       actor_phase_grad: "原相位输入（8 维）权重梯度范数",
       actor_gait_grad: "时钟步态输入（16 维）权重梯度范数",
     };
+    const clockIK = {
+      clock_ik_weight: "时钟 IK 末轮权重",
+      clock_ik_loss: "时钟 IK 原始损失均值",
+      clock_ik_valid_fraction: "时钟 IK 有效监督腿比例",
+    };
     const clockLabels = {
       clock_gait: "时钟步态",
       clock_gait_width: "时钟步态输入维数",
       ...clockGradients,
+      clock_ik_off: "时钟 IK 监督（1 为关闭）",
+      clock_ik_end: "时钟 IK 归零轮次上限",
+      ...clockIK,
     };
     const leadLabels = {
       k_lead_valid: "K 预警有效样本数",
@@ -756,6 +764,7 @@
       actor_command_grad: "动作头落点输入梯度范数",
       actor_extra_grad: "动作头附加输入梯度范数",
       ...clockGradients,
+      ...clockIK,
       ...leadLabels,
       ...warmLabels,
       ...precisionLabels,
@@ -919,6 +928,7 @@
       整腿碰撞: Object.keys(legLabels),
       "Actor Head": ["field_gain", "actor_command_grad", "actor_extra_grad", ...Object.keys(clockGradients), "selected_hit_rate_2cm", "rear_clean_per_moving", "toy_zero_rate", "raw_action_saturation"],
       "K 预警": Object.keys(leadLabels),
+      "时钟 IK 退火": Object.keys(clockIK),
       玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
       混合课程: ["mix_toy", "active_toy", "active_walk", "active_stop", "toy_episodes", "collision_scale"],
       分组表现: ["walk_reach_rate", "stop_settle_rate", "toy_reach_rate", "toy_settle_rate", "toy_zero_rate", "toy_failure_rate"],
@@ -1335,6 +1345,7 @@
       "precision_gate_settle", "precision_gate_hit", "precision_gate_rear", "precision_gate_coverage",
       "park_stage_reach", "park_stage_failure", "park_stage_settle", "park_stage_forward",
       "park_pose_rate", "park_moving_pose_fraction",
+      "clock_ik_valid_fraction",
       "park_true_25_rate", "park_est_25_rate", "park_est_14_rate",
       "precision_gate_clean", "precision_gate_evidence",
       "mix_walk", "mix_stop", "mix_toy", "active_walk", "active_stop", "active_toy",
@@ -1356,6 +1367,7 @@
       if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
       if (k === "actor_control") return v === "foot-head-v1" ? v : "—";
       if (k === "clock_gait") return v === "trot-v1" ? v : "—";
+      if (k === "clock_ik_off") return v === 1 ? "已关闭" : v === 0 ? "启用中" : "—";
       if (k === "park_control") return ["brake-v4", "brake-v5"].includes(v) ? v : "—";
       if (k === "actor_variant") return actorVariants.has(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
@@ -1371,6 +1383,7 @@
       if (v === 0) return "0";
       if (k.startsWith("odo_") && k.endsWith("_m")) return num(v, 4);
       if (k === "lr" || Math.abs(v) < 0.0001) return v.toExponential(2);
+      if (k === "clock_ik_weight" || k === "clock_ik_loss") return num(v, 4);
       if (k.includes("kl") || k.includes("brier")) return num(v, 5);
       if (Number.isInteger(v) || Math.abs(v) >= 1000) return num(v, 0);
       return num(v, Math.abs(v) < 0.1 ? 4 : 2);

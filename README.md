@@ -15,22 +15,24 @@
 
 <a id="clock-run"></a>
 
-## 当前建议 · 只跑一条时钟步态 Park
+## 当前建议 · 单卡 Park 加早期 IK 监督
 
-[T1-20261229-CLOCK 实验记录与 Toy 教师对照](docs/ExperimentLog.md#clock-gait) · [时钟步态输入](long_t1/clock_gait.py) · [回归测试](tests/test_clock_gait.py)
+[T1-20261229-IK 退火和验证](docs/ExperimentLog.md#clock-ik) · [T1-20261229-CLOCK 与 Toy 教师对照](docs/ExperimentLog.md#clock-gait) · [时钟步态输入](long_t1/clock_gait.py) · [回归测试](tests/test_clock_gait.py)
 
 沿用 Walk → Brake → Full。启动一条从零开始的单卡试验，保留现有对照。先在训练机指定空闲物理卡 `GPU`，在已配置 Isaac Lab 3.1 的仓库根目录运行。
 
 ```bash
 CUDA_VISIBLE_DEVICES="${GPU:?请先指定空闲卡}" python -u -m long_t1.isaac.precision_train \
-  --root runs/clock_trot1/common --stage park --clock-gait --park-fmn \
+  --root runs/clock_ik1/common --stage park --clock-gait --clock-ik --park-fmn \
   --device cuda:0 --num-envs 608 --epochs 3 --minibatches 4 --lr 2e-5 --iterations 50000
 ```
 
-- `--clock-gait` 已启用 v5 控制。核对 `experiment_id=T1-20261229-CLOCK`、`clock_gait=trot-v1`、`clock_gait_width=16`、`actor_condition_width=20`。监控器和训练器使用同一提交。
+- `--clock-ik` 仅在 Park 训练早期给动作均值添加 IK 监督。第 1–100 轮权重 0.5，第 101–599 轮余弦衰减，第 600 轮起精确归零。提前进入 Full 时从首轮起关闭。看板的“归零轮次上限”是计划值，实际关闭看 `clock_ik_weight=0` 和 `clock_ik_off=1`。不再计算 IK 或记录 IK 损失。
+- Actor 从第 1 轮起独立出动作，16 维时钟步态输入始终保留。省略 `--clock-ik` 并另选新目录可跑原时钟对照 `T1-20261229-CLOCK`。现有训练不受影响。
+- `--clock-gait` 已启用 v5 控制。核对 `experiment_id=T1-20261229-IK`、`clock_gait=trot-v1`、`clock_gait_width=16`、`actor_condition_width=20`。监控器和训练器使用同一提交。
 - `actor_gait_grad` 对应新增步态输入，`actor_phase_grad` 对应原相位。两者都是动作头第一层对应列的权重梯度范数。Park 的 `actor_command_grad` 只看尚未使用的落点列，预期为零。
 - 保留原本的多卡入口，用 `--gpus` 指定空闲卡列表，每卡环境数由 `--num-envs` 指定。跨阶段用 `--through` 会自动传递时钟标志。分开启动下游阶段或使用 `scripts.train_head` 时，保持同样的 `--clock-gait`。不能从旧动作头加载新列。
-- 本命令仅运行 Park。建议先检查 Full 的常规真值进 25 cm、进 14 cm、站稳率和动作限幅。独立全程评估使用 `python -m long_t1.isaac.evaluate --checkpoint runs/clock_trot1/common/park/latest.pt --scene toy_empty_full --dr-mode checkpoint --episodes 64 --seed 3029 --device cuda:0`，需在另一张空闲卡上显式选择设备。短距探针只验证 Brake。
+- 本命令仅运行 Park。建议先检查 Full 的常规真值进 25 cm、进 14 cm、站稳率和动作限幅。独立全程评估使用 `python -m long_t1.isaac.evaluate --checkpoint runs/clock_ik1/common/park/latest.pt --scene toy_empty_full --dr-mode checkpoint --episodes 64 --seed 3029 --device cuda:0`，需在另一张空闲卡上显式选择设备。短距探针只验证 Brake。
 
 <a id="park-approach-run"></a>
 

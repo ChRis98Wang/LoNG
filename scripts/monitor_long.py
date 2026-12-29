@@ -99,6 +99,7 @@ WARMUP_RUN = {
     "layout_seed", "random_shapes",
 }
 LAST = {
+    "clock_ik_weight", "clock_ik_end", "clock_ik_off",
     "park_fmn_windows",
     *PARK_SNAPSHOTS,
     *WARMUP_SNAPSHOTS,
@@ -215,7 +216,9 @@ WEIGHTED = {
         for metric, unit in (("xy", "m"), ("yaw", "rad"))
     },
 }
+CLOCK_IK_MEANS = {"clock_ik_loss", "clock_ik_valid_fraction"}
 MEAN = {
+    *CLOCK_IK_MEANS,
     "odo_loss",
     "seconds",
     "collect_s",
@@ -734,6 +737,9 @@ class Log:
                     row.get("odo_gain") if "park_fmn_windows" in row else None,
                     self.warmup.get("warmup_stage"), row.get("warmup_limit"),
                     self.actor, row.get("actor_condition_width"),
+                    # The weight changes every rollout. Only an actual shutoff
+                    # or a schedule change starts a new monitoring segment.
+                    row.get("clock_ik_off"), row.get("clock_ik_end"),
                     self.precision_stage == "park" and row.get("precision_short_goal") == 1,
                     row.get("level") if row.get("curriculum_fixed") else None,
                     *(None if adaptive and k == "lr" else row.get(k) for k in CONFIG_KEYS),
@@ -758,6 +764,10 @@ class Log:
                 val = c[key][end - 1]
                 if math.isfinite(val):
                     result[key] = val
+                continue
+            # Never carry pre-shutoff IK losses into a disabled or unrecorded
+            # snapshot, including charts binned across the shutdown boundary.
+            if key in CLOCK_IK_MEANS and c["clock_ik_off"][end - 1] != 0:
                 continue
             vals = c[key][start:end]
             if key in PARK_DETAIL:
@@ -853,7 +863,7 @@ class Log:
         if start < current:
             for key in PARK_DETAIL:
                 summary.pop(key, None)
-            for key in PARK_DISTANCE | {"park_distance_episodes"}:
+            for key in PARK_DISTANCE | {"park_distance_episodes"} | CLOCK_IK_MEANS:
                 summary.pop(key, None)
         summary.update(self.actor)
         summary.update(self.warmup)
