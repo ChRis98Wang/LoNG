@@ -99,7 +99,19 @@ def make_model(cfg, device):
         if (not cfg.get("precision_stage") or cfg.get("actor_control") != CONTROL
                 or variant not in VARIANTS or cfg.get("actor_condition_width") != condition_width(variant)):
             raise ValueError("Invalid Precision actor metadata")
+    clock_gait = None
+    if "clock_gait" in cfg or "clock_gait_width" in cfg:
+        from .clock_gait import SCHEMA as GAIT_SCHEMA
+        from .clock_gait import WIDTH, ClockGait
+        from .isaac.precision_control import APPROACH_CONTROL
+
+        if (cfg.get("clock_gait") != GAIT_SCHEMA or cfg.get("clock_gait_width") != WIDTH
+                or not variant or cfg.get("park_control") != APPROACH_CONTROL
+                or not cfg["phase"]["encode_duty"] or cfg["robot"]["lift_bias_m"]):
+            raise ValueError("Incompatible clock gait configuration")
+        clock_gait = ClockGait(cfg["phase"]["frequency_hz"], cfg["task"]["pos_tol_m"], cfg["task"]["yaw_tol_rad"])
     model = LoNG(
+        clock_gait=clock_gait,
         actor_variant=variant,
         leg_trial=trial,
         hidden=train["hidden"], initial_std=train["initial_std"], foothold_control=control,

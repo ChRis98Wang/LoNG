@@ -49,7 +49,8 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
         method = "leg19-" + cfg["leg_trial"]
     canonical = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     row = {
-        "experiment_id": ("T1-20261228-APPROACH" if practice and cfg.get("park_reward") == "park-v5" else
+        "experiment_id": ("T1-20261229-CLOCK" if cfg.get("clock_gait") else
+                          "T1-20261228-APPROACH" if practice and cfg.get("park_reward") == "park-v5" else
                           "T1-20261228-BRAKE4" if practice and cfg.get("park_control") else
                           "T1-20261228-MULTI" if cfg.get("distributed") else
                           "T1-20261228-WALK" if practice else
@@ -65,6 +66,9 @@ def record_run(out, cfg, start, iterations, *, baseline="risk", curriculum=None,
                    else "precision20-" + precision if precision else method),
         "actor_control": cfg.get("actor_control"),
         "actor_variant": cfg.get("actor_variant"),
+        "clock_gait": cfg.get("clock_gait"),
+        "clock_gait_width": cfg.get("clock_gait_width"),
+        "park_clearance_m": cfg.get("park_clearance_m"),
         "actor_condition_width": cfg.get("actor_condition_width"),
         "precision_stage": precision,
         "distributed": cfg.get("distributed"),

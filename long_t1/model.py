@@ -271,7 +271,7 @@ class LoNG(nn.Module):
     def __init__(self, hidden: int = 512, initial_std: float = 1.0,
                  use_risk_field: bool = False, risk_residual_scale: float = 0.15,
                  placement_method=None, action_scale=(0.20, 0.28, 0.32), foothold_control="free", leg_trial=None,
-                 actor_variant=None):
+                 actor_variant=None, clock_gait=None):
         super().__init__()
         if hidden < 16 or initial_std <= 0:
             raise ValueError("hidden must be >=16 and initial_std must be positive")
@@ -279,15 +279,20 @@ class LoNG(nn.Module):
         self.encoder = GridEncoder(2, hidden // 2)
         self.cell = SRUCell(hidden // 2 + 47 + 5 + 8 + 2, hidden)
         self.actor_variant = actor_variant
+        self.clock_gait = clock_gait
+        if clock_gait is not None and not actor_variant:
+            raise ValueError("Clock gait requires a direct foot actor")
+        self.condition_start = hidden + (clock_gait.width if clock_gait is not None else 0)
         self._actor_condition = self._lead_logits = None
         extra = 0 if actor_variant is None else condition_width(actor_variant)
         if actor_variant in RISK and hidden < 28:
             raise ValueError("Swing risk needs 28 lock columns")
-        self.policy_head = head([hidden + extra, hidden, hidden // 2, hidden // 4, 12])
+        self.policy_head = head([self.condition_start + extra, hidden, hidden // 2, hidden // 4, 12])
         if extra:
             # Start with neutral command columns. Phase is learned from Park.
-            nn.init.zeros_(self.policy_head[0].weight[:, hidden:hidden + 12])
-            nn.init.zeros_(self.policy_head[0].weight[:, hidden + 20:])
+            start = self.condition_start
+            nn.init.zeros_(self.policy_head[0].weight[:, start:start + 12])
+            nn.init.zeros_(self.policy_head[0].weight[:, start + CORE:])
         nn.init.orthogonal_(self.policy_head[-1].weight, gain=0.02)
         nn.init.zeros_(self.policy_head[-1].bias)
         self.log_std = nn.Parameter(torch.full((12,), float(initial_std)).log())
@@ -360,11 +365,16 @@ class LoNG(nn.Module):
         y, recurrent = self.cell.sequence(seq, initial, done.repeat(1, 2))
         return y.chunk(2, 1), mid.chunk(2), recurrent.chunk(2, 1), mirror
 
-    def _foot_mean(self, y, features):
+    def _foot_mean(self, y, features, goal=None):
         # Ramp only the optional Field channels. Preserve the unscaled lock
         # and rollout snapshots so replay applies the same gain exactly once.
         if self.actor_variant != "target" and self.placement.field_gain != 1.0:
             features = torch.cat((features[..., :CORE], features[..., CORE:] * self.placement.field_gain), -1)
+        if self.clock_gait is not None:
+            # PPO reconstructs this deterministic input from the saved goal and
+            # clock. The mirrored pass supplies its own body-frame goal.
+            gait = self.clock_gait(goal, features[..., 12:CORE].flatten(0, 1))
+            return self.policy_head(torch.cat((y, gait.unflatten(0, y.shape[:2]), features), -1))
         return self.policy_head(torch.cat((y, features), -1))
 
     def _heads(self, y, mid, recurrent, obs, state, done, *, replay=None, trace=None):
@@ -380,7 +390,7 @@ class LoNG(nn.Module):
                 self.actor_variant, self.placement, obs, state, done, placement, route,
                 lock, self._lead_logits,
             )
-            mean = self._foot_mean(y, self._actor_condition)
+            mean = self._foot_mean(y, self._actor_condition, obs["goal"])
             if trace is not None:
                 if getattr(self.placement, "event", None) is not None:
                     self.placement.collection_logits = placement[0, ..., 50:].detach()
@@ -462,7 +472,7 @@ class LoNG(nn.Module):
         self._seq_risk_logits = risk_logits
         if self.actor_variant:
             reflected_input = mirror_condition(self._actor_condition, self.actor_variant)
-            reflected = self._foot_mean(other, reflected_input)
+            reflected = self._foot_mean(other, reflected_input, mirror["goal"])
         elif self.locked:
             # The reflected branch optimizes symmetry only. Its route is
             # fixed, so the predictive MLP and local convolutions are unused.

@@ -55,6 +55,11 @@ def parse(argv=None):
         help="Park v5. Keep the stepping rhythm through deceleration and reward controlled recovery.",
     )
     p.add_argument(
+        "--clock-gait",
+        action="store_true",
+        help="Feed a sensor-only trot stroke into the actor. Uses v5 and the original Park gates.",
+    )
+    p.add_argument(
         "--park-fmn",
         action="store_true",
         help="Allow a one-time FMN takeover at a Brake sequence boundary after held-out checks.",
@@ -164,10 +169,21 @@ def settings(a):
     schedule = cfg["toy"]["curriculum"]
     cfg["gru_odom"].update(schema=FMN_SCHEMA, gain=0.0)
     cfg["park_control"] = BRAKE_CONTROL
+    if a.clock_gait:
+        from ..clock_gait import LIFT_M, WIDTH
+        from ..clock_gait import SCHEMA as GAIT_SCHEMA
+
+        cfg.update(
+            clock_gait=GAIT_SCHEMA,
+            clock_gait_width=WIDTH,
+            park_control=PARK_CONTROLS["park-v5"],
+        )
+        if a.stage == "park":
+            cfg["park_clearance_m"] = LIFT_M
     if a.stage == "park":
         from .park_course import practice_settings
 
-        cfg["park_reward"] = "park-v5" if a.park_approach else "park-v4"
+        cfg["park_reward"] = "park-v5" if a.park_approach or a.clock_gait else "park-v4"
         cfg["park_control"] = PARK_CONTROLS[cfg["park_reward"]]
         if a.park_fmn:
             from .park_fmn import thresholds
@@ -268,6 +284,13 @@ def transfer(cfg, model, parent):
     previous = STAGES[STAGES.index(stage) - 1]
     old = parent["config"]
     base = WARMUPS.get(previous, previous)
+    if any(cfg.get(k) != old.get(k) for k in ("clock_gait", "clock_gait_width")):
+        raise ValueError("Parent clock gait mismatch. Use the same --clock-gait setting throughout.")
+    if cfg.get("clock_gait") and (
+        cfg["park_control"] != old.get("park_control")
+        or any(cfg["task"][k] != old["task"][k] for k in ("pos_tol_m", "yaw_tol_rad"))
+    ):
+        raise ValueError("Clock gait requires matching parking tolerances and control")
     if old.get("gru_odom", {}).get("schema") != cfg["gru_odom"]["schema"]:
         raise ValueError(
             "Incompatible odometer. Start a fresh FMN Park, not a residual checkpoint."
@@ -353,12 +376,12 @@ def transfer(cfg, model, parent):
     if not all(torch.isfinite(p).all() for p in source.values()):
         raise ValueError("Nonfinite parent weights")
     first = "policy_head.0.weight"
-    width = model.hidden + condition_width(variant)
+    width = model.condition_start + condition_width(variant)
     if source[first].shape != (model.hidden, width):
         raise ValueError("Wrong input width for parent actor")
     if stage == "field":
         # Predict used a frozen Memory actor. No trained feature columns may be lost.
-        width = model.hidden + CORE
+        width = model.condition_start + CORE
         if source[first][:, width:].count_nonzero():
             raise ValueError("Predict checkpoint modified the frozen actor")
         source[first] = source[first][:, :width]

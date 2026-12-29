@@ -372,7 +372,11 @@ def update(m, optimizer, obs, state0, actions, logp, values, rewards, next_value
                 dist.all_reduce(invalid_loss)
                 sync_gradients(m.parameters())
             if getattr(m, "actor_variant", None):
-                grad = m.policy_head[0].weight.grad.detach()[:, m.hidden:]
+                weights = m.policy_head[0].weight.grad.detach()
+                if m.clock_gait is not None:
+                    diagnostics["actor_gait_grad"] = weights[:, m.hidden:m.condition_start].norm()
+                grad = weights[:, m.condition_start:]
+                diagnostics["actor_phase_grad"] = grad[:, 12:20].norm()
                 diagnostics["actor_command_grad"] = grad[:, :12].norm()
                 if grad.size(1) > 20:
                     diagnostics["actor_extra_grad"] = grad[:, 20:].norm()

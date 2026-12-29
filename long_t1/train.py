@@ -506,7 +506,8 @@ def run(env, cfg, model, optimizer, ppo, out, start, ckpt, *, initial_odom=None)
                 metrics.update(aggregate(records))
         passed = False
         if readiness is not None and root:
-            for key in ("actor_control", "actor_variant", "actor_condition_width", "field_gain", "warmup_schema"):
+            for key in ("actor_control", "actor_variant", "actor_condition_width", "clock_gait",
+                        "clock_gait_width", "field_gain", "warmup_schema"):
                 if key in cfg:
                     metrics[key] = cfg[key]
             metrics.setdefault("precision_short_goal", False)

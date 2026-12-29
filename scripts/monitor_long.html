@@ -626,6 +626,15 @@
       actor_variant: "Actor Head 实验",
       actor_condition_width: "Actor 额外输入维数",
     };
+    const clockGradients = {
+      actor_phase_grad: "原相位输入（8 维）权重梯度范数",
+      actor_gait_grad: "时钟步态输入（16 维）权重梯度范数",
+    };
+    const clockLabels = {
+      clock_gait: "时钟步态",
+      clock_gait_width: "时钟步态输入维数",
+      ...clockGradients,
+    };
     const leadLabels = {
       k_lead_valid: "K 预警有效样本数",
       k_lead_positive: "K 预警正样本数",
@@ -746,6 +755,7 @@
       field_gain: "Field 排序与附加输入增益",
       actor_command_grad: "动作头落点输入梯度范数",
       actor_extra_grad: "动作头附加输入梯度范数",
+      ...clockGradients,
       ...leadLabels,
       ...warmLabels,
       ...precisionLabels,
@@ -907,7 +917,7 @@
       终止原因: ["failure_rate", "nonfoot_rate", "lane_exit_rate", "tilt_failure_rate", "low_base_rate", "toy_hit_rate"],
       非足接触: ["nonfoot_rate", "nonfoot_floor_rate", "nonfoot_base_rate", "nonfoot_hard_rate", "nonfoot_peak_n"],
       整腿碰撞: Object.keys(legLabels),
-      "Actor Head": ["field_gain", "actor_command_grad", "actor_extra_grad", "selected_hit_rate_2cm", "rear_clean_per_moving", "toy_zero_rate", "raw_action_saturation"],
+      "Actor Head": ["field_gain", "actor_command_grad", "actor_extra_grad", ...Object.keys(clockGradients), "selected_hit_rate_2cm", "rear_clean_per_moving", "toy_zero_rate", "raw_action_saturation"],
       "K 预警": Object.keys(leadLabels),
       玩具课程: ["toy_count", "geometry_weight", "curriculum_streak", "curriculum_window_total"],
       混合课程: ["mix_toy", "active_toy", "active_walk", "active_stop", "toy_episodes", "collision_scale"],
@@ -940,7 +950,7 @@
       stop_kl_p95: "触发早停 KL P95",
       stop_kl_max: "触发早停 KL 最大值",
     };
-    const allLabels = { stage: "训练阶段", precision_stage: "Precision 阶段", leg_trial: "整腿实验", ...actorLabels, ...labels, ...summaryLabels };
+    const allLabels = { stage: "训练阶段", precision_stage: "Precision 阶段", leg_trial: "整腿实验", ...actorLabels, ...clockLabels, ...labels, ...summaryLabels };
     const stageLabels = new Map([
       ["walk", "空场行走"],
       ["brake", "短程刹停"],
@@ -1345,6 +1355,7 @@
       if ((k.startsWith("warmup_") && k.endsWith("_passed")) || k === "precision_gate_passed") return v === 1 ? "已通过" : v === 0 ? "未通过" : "—";
       if (k === "leg_trial") return ["precision", "geometry", "field"].includes(v) ? v : "—";
       if (k === "actor_control") return v === "foot-head-v1" ? v : "—";
+      if (k === "clock_gait") return v === "trot-v1" ? v : "—";
       if (k === "park_control") return ["brake-v4", "brake-v5"].includes(v) ? v : "—";
       if (k === "actor_variant") return actorVariants.has(v) ? v : "—";
       if (!Number.isFinite(v)) return "—";
@@ -1374,6 +1385,7 @@
       && (!(k in parkLabels) || (hasParkPhase(s) && k in s))
       && !(hasParkPhase(s) && (k === "precision_short_goal" || (shortPark(s) && k in precisionLabels)))
       && (hasActorHead(s) || (!(k in actorLabels) && k !== "actor_command_grad" && k !== "actor_extra_grad"))
+      && (!(k in clockLabels) || k in s)
       && (hasLead(s) || !(k in leadLabels))
       && (hasLeg(s) || !(k === "leg_trial" || k in legLabels));
     const date = () => new Date().toLocaleString("zh-CN", { hour12: false });
@@ -1618,6 +1630,8 @@
         segment(s) +
         "</div>" +
         (hasActorHead(s) ? "<small>" + Object.entries(actorLabels).map(([k, label]) => label + " " + f(k)).join("　") + "</small>" : "") +
+        (Object.keys(clockLabels).some(k => k in s) ? "<small>" + Object.entries(clockLabels).filter(([k]) => k in s)
+          .map(([k, label]) => label + " " + f(k)).join("　") + "</small>" : "") +
         coursePanel(s) +
         odoPanel(s) +
         '<div class="major">' +

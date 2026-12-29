@@ -59,7 +59,7 @@ MIX_SNAPSHOTS = {
 }
 PRECISION_STAGES = ("park", "place", "memory", "field")
 ACTOR_VARIANTS = ("target", "risk", "map", "lead", "map-lead", "full")
-ACTOR_FIELDS = {"actor_control", "actor_variant", "actor_condition_width"}
+ACTOR_FIELDS = {"actor_control", "actor_variant", "actor_condition_width", "clock_gait", "clock_gait_width"}
 PRECISION_COUNTS = {
     "precision_gate_windows", "precision_gate_pending", "precision_gate_window_size",
     "precision_gate_required", "precision_gate_positive", "precision_gate_negative",
@@ -228,7 +228,7 @@ MEAN = {
     "stop_exact_kl",
     "stop_kl_top_share",
     "raw_action_saturation",
-    "actor_command_grad", "actor_extra_grad",
+    "actor_command_grad", "actor_extra_grad", "actor_phase_grad", "actor_gait_grad",
     "policy_std_min",
     "hazard_positive_fraction",
     "single_step_rate",
@@ -347,12 +347,17 @@ def precision_fields(raw, params):
 
 
 def actor_fields(raw, params):
-    """Only copy the known head schema. Width excludes the base Actor features."""
+    """The gait clock and the foot head have independent input widths."""
+    fields = {}
+    gait = raw.get("clock_gait", params.get("clock_gait"))
+    gait_width = raw.get("clock_gait_width", params.get("clock_gait_width"))
+    if gait == "trot-v1" and type(gait_width) is int and gait_width == 16:
+        fields.update(clock_gait=gait, clock_gait_width=gait_width)
     control = raw.get("actor_control", params.get("actor_control"))
     variant = raw.get("actor_variant", params.get("actor_variant"))
     if control != "foot-head-v1" or variant not in ACTOR_VARIANTS:
-        return {}
-    fields = {"actor_control": control, "actor_variant": variant}
+        return fields
+    fields.update(actor_control=control, actor_variant=variant)
     defaults = params if variant == params.get("actor_variant") else {}
     width = raw.get("actor_condition_width", defaults.get("actor_condition_width"))
     if type(width) is int and 0 <= width < 2**53:
@@ -703,7 +708,8 @@ class Log:
                         row.pop("park_distance_episodes")
                 self.actor = {
                     key: course.pop(key)
-                    for key in ("actor_control", "actor_variant", "warmup_schema", "park_reward", "park_control")
+                    for key in ("actor_control", "actor_variant", "clock_gait", "clock_gait_width",
+                                "warmup_schema", "park_reward", "park_control")
                     if key in course
                 }
                 row.update(course)

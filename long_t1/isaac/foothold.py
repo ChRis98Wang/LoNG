@@ -134,11 +134,21 @@ class ToySignals:
         self.paid |= self.clean
 
 
-def trot_rate(force, phase, robot):
+def trot_rate(force, phase, robot, *, clock_gait=False):
     """Reward the intended diagonal only, not four planted feet or simultaneous flight."""
     fl, fr, rl, rr = (force > 5).unbind(1)
     diag = (fl & rr & ~fr & ~rl) | (fr & rl & ~fl & ~rr)
     wrong = ((fl == fr) & (rl == rr) & (fl != rl)) | ((fl == rl) & (fr == rr) & (fl != fr))
+    if clock_gait:
+        # Pay no positive bonus for trotting in place. Score each diagonal
+        # by its less consistent partner. Ambiguous transfer ticks cost less.
+        miss = ((force > 5).float() - phase.stance).abs()
+        wrong_phase = (2 * miss - 1).clamp_min(0)
+        pair = torch.maximum(wrong_phase[:, :2], wrong_phase[:, 2:].flip(-1)).mean(-1)
+        return -phase.activity * (
+            pair * robot.get("trot_support_weight", 0.0)
+            + wrong * robot.get("anti_bound_pace_weight", 0.0)
+        )
     matched = ((force > 5) == (phase.stance > 0.5)).all(1)
     return phase.activity * (
         (diag & matched) * robot.get("trot_support_weight", 0.0)

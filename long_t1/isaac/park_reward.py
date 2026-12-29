@@ -1,12 +1,11 @@
 """Park-only navigation shaping. Lane-frame truth stays on the reward side."""
 
+from ..clock_gait import CRUISE_MPS, motion_request
 from .precision_control import APPROACH_CONTROL, BRAKE_CONTROL, brake_activity
 from .task import DT
 
-CRUISE_MPS = 0.25
 
-
-def park_rate(state, gamma_nav: float, *, walking=None, control=None):
+def park_rate(state, gamma_nav: float, *, walking=None, control=None, clock_gait=False):
     """Return [N] reward per second. The manager integrates each channel once.
 
     The shared stability critic still scores gait, body motion, clearance,
@@ -17,7 +16,7 @@ def park_rate(state, gamma_nav: float, *, walking=None, control=None):
     goal = s.goals[:, :2]
     delta = goal - s.pos[:, :2]
     # The controller sees estimates. Only this reward uses true lane errors.
-    # Walk keeps the previous objective, including on late-reset lanes.
+    # Use the active lane mask even on late resets.
     if control not in (None, BRAKE_CONTROL, APPROACH_CONTROL):
         raise ValueError(f"Unknown parking controller: {control}")
     aligned_brake = control in (BRAKE_CONTROL, APPROACH_CONTROL)
@@ -25,8 +24,15 @@ def park_rate(state, gamma_nav: float, *, walking=None, control=None):
     if aligned_brake and walking is not None:
         inner = d.new_full(d.shape, inner).masked_fill(walking, 0.70 * inner)
     remaining = (d - inner).clamp(0.0, 4.0)
-    approach = brake_activity(d, inner)
-    desired = CRUISE_MPS * approach
+    if clock_gait:
+        # Same command law as the direct actor, evaluated on truth for scoring.
+        desired, turn_target, _ = motion_request(
+            d, s.heading, s.task["pos_tol_m"], s.task["yaw_tol_rad"]
+        )
+        approach = desired / CRUISE_MPS
+    else:
+        approach = brake_activity(d, inner)
+        desired = CRUISE_MPS * approach
     target_v = delta * (desired / d.clamp_min(1e-5))[:, None]
     # The target can be off the lane center. Measure perpendicular distance
     # to the commanded line, not world Y. Heading is final yaw, not bearing.
@@ -54,16 +60,23 @@ def park_rate(state, gamma_nav: float, *, walking=None, control=None):
     forward = advance.clamp(0.0, CRUISE_MPS).masked_fill(s.failed, 0.0)
     rate = 6.0 * progress.clamp_max(0.0) + (2.0 + 4.0 * quality) * forward
     rate -= 0.25 * approach * (1.0 - forward / 0.12).clamp_min(0.0)
-    rate -= 0.35 * yaw_error.clamp_max(1.0)
+    if clock_gait:
+        # Velocity and lateral errors still matter with zero net progress.
+        rate -= 0.65 * velocity_error / (0.16**2 + velocity_error)
+        rate -= 0.35 * (lateral / 0.15).square().clamp_max(2.0) * approach
+        rate -= 0.35 * yaw_error / (1.0 + yaw_error)
+    else:
+        rate -= 0.35 * yaw_error.clamp_max(1.0)
     # Penalize only excess speed while braking. At rest the yaw-rate and
     # residual-speed costs encourage margin inside the strict hold limits.
     excess = ((s.speed - desired).clamp_min(0.0) / (0.10 if aligned_brake else 0.15)).square()
-    turning = (s.angular[:, 2] / 0.30).square()
+    yaw_rate_error = s.angular[:, 2] - turn_target if clock_gait else s.angular[:, 2]
+    turning = (yaw_rate_error / 0.30).square()
     if aligned_brake:
         # In the arrival band both sliding and turning can break a streak.
         # Prefer a margin inside the limits, but allow turning to correct yaw.
         aligned = s.heading.abs() <= s.task["yaw_tol_rad"]
-        turning = (s.angular[:, 2] / 0.20).square().where(aligned, turning)
+        turning = (yaw_rate_error / 0.20).square().where(aligned, turning)
     rate -= (1.0 - approach) * (
         1.2 * excess.clamp_max(2.0) + 0.5 * turning.clamp_max(2.0)
     )

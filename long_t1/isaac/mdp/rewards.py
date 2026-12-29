@@ -20,8 +20,12 @@ def _rates(env):
         if getattr(s, "staged", False):
             # The staged profile supplies its own approach and dwell terms.
             eligible = False
+        precision = getattr(s, "precision_stage", None)
+        gait = precision == "park" and bool(env.cfg.settings.get("clock_gait"))
         s.rates, _ = reward_rates(
-            robot=s.robot_cfg,
+            # Lower clearance applies only to empty Park. Keep Place and toy
+            # stages on their existing robot profile, including rear wheels.
+            robot=dict(s.robot_cfg, clearance_m=env.cfg.settings["park_clearance_m"]) if gait else s.robot_cfg,
             distance=s.distance,
             heading=s.heading,
             speed=s.speed,
@@ -39,7 +43,6 @@ def _rates(env):
             failed=s.failed,
             standing=s.stopped & eligible,
         )
-        precision = getattr(s, "precision_stage", None)
         walking = None
         if (
             getattr(s, "staged", False)
@@ -51,7 +54,7 @@ def _rates(env):
             walking = course.lanes == 0 if course is not None else None
             s.rates[:, 1] += park_rate(
                 s, env.cfg.settings["ppo"]["gamma"][1],
-                walking=walking, control=getattr(s, "park_control", None),
+                walking=walking, control=getattr(s, "park_control", None), clock_gait=gait,
             )
             s.park_best = s.park_best.minimum(s.previous_distance).minimum(s.distance)
         elif getattr(s, "staged", False):
@@ -68,7 +71,7 @@ def _rates(env):
                 # zero-collision finish criterion and promotion remain strict.
                 scale = collision_scale(getattr(s.curriculum, "mix_iteration", 1))
                 penalty = penalty * s.toy_rows * scale
-            s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg) - penalty / env.step_dt
+            s.rates[:, 0] += trot_rate(s.force, s.phase, s.robot_cfg, clock_gait=gait) - penalty / env.step_dt
             # Never encourage sprinting to the distant walk reference to cash a stop bonus.
             bonus = s.signals.bonus if walking is None else s.signals.bonus.masked_fill(walking, 0.0)
             s.rates[:, 1] += (bonus + s.signals.route) / env.step_dt

@@ -13,9 +13,28 @@
 | 5 | **`predict`** | 冻结的 Memory | 同时预热实际碰撞概率场和 K Lead，各自验收 |
 | 6 | `field` | 六组单动作头 | 比较哪些输入能够减少碰撞、提高后脚精度 |
 
+<a id="clock-run"></a>
+
+## 当前建议 · 只跑一条时钟步态 Park
+
+[T1-20261229-CLOCK 实验记录与 Toy 教师对照](docs/ExperimentLog.md#clock-gait) · [时钟步态输入](long_t1/clock_gait.py) · [回归测试](tests/test_clock_gait.py)
+
+沿用 Walk → Brake → Full。启动一条从零开始的单卡试验，保留现有对照。先在训练机指定空闲物理卡 `GPU`，在已配置 Isaac Lab 3.1 的仓库根目录运行。
+
+```bash
+CUDA_VISIBLE_DEVICES="${GPU:?请先指定空闲卡}" python -u -m long_t1.isaac.precision_train \
+  --root runs/clock_trot1/common --stage park --clock-gait --park-fmn \
+  --device cuda:0 --num-envs 608 --epochs 3 --minibatches 4 --lr 2e-5 --iterations 50000
+```
+
+- `--clock-gait` 已启用 v5 控制。核对 `experiment_id=T1-20261229-CLOCK`、`clock_gait=trot-v1`、`clock_gait_width=16`、`actor_condition_width=20`。监控器和训练器使用同一提交。
+- `actor_gait_grad` 对应新增步态输入，`actor_phase_grad` 对应原相位。两者都是动作头第一层对应列的权重梯度范数。Park 的 `actor_command_grad` 只看尚未使用的落点列，预期为零。
+- 保留原本的多卡入口，用 `--gpus` 指定空闲卡列表，每卡环境数由 `--num-envs` 指定。跨阶段用 `--through` 会自动传递时钟标志。分开启动下游阶段或使用 `scripts.train_head` 时，保持同样的 `--clock-gait`。不能从旧动作头加载新列。
+- 本命令仅运行 Park。建议先检查 Full 的常规真值进 25 cm、进 14 cm、站稳率和动作限幅。独立全程评估使用 `python -m long_t1.isaac.evaluate --checkpoint runs/clock_trot1/common/park/latest.pt --scene toy_empty_full --dr-mode checkpoint --episodes 64 --seed 3029 --device cuda:0`，需在另一张空闲卡上显式选择设备。短距探针只验证 Brake。
+
 <a id="park-approach-run"></a>
 
-## 当前建议 · 单卡验证最后一步
+## 历史对照 · 单卡验证最后一步
 
 [T1-20261228-APPROACH 记录](docs/ExperimentLog.md#park-approach)。保留原单卡对照和已暂停的四卡存档。选一张空闲卡，在新的输出目录从头启动一次 Park，暂不自动进入 Place。下例假定物理卡 1 空闲。
 
@@ -26,7 +45,7 @@ CUDA_VISIBLE_DEVICES=1 python -u -m long_t1.isaac.precision_train \
   --lr 2e-5 --iterations 50000
 ```
 
-- 看到 `park_reward=park-v5`、`park_control=brake-v5`、`park_phase=walk`、`odo_gain=0` 才是本次起点。省略 `--park-approach` 仍走 v4。不要用旧目录或 `--source`。本次不混入近距练习。
+- 看到 `park_reward=park-v5`、`park_control=brake-v5`、`park_phase=walk`、`odo_gain=0` 才是本次起点。同时省略 `--park-approach` 和 `--clock-gait` 时走 v4。不要用旧目录或 `--source`。本次不混入近距练习。
 - `--park-approach` 将剩余步频与目标平移速度分开。只要估计位置或航向仍需修正，时钟请求至少 0.60。目标平移速度继续随距离降低。估计进入 14 cm 且航向误差 ≤0.10 rad 时，时钟请求归零，保留原有 0.12 s 变化限制。奖励允许受扰回退后重新获得受控接近的进度奖励。
 - `--park-fmn` 沿用现有的两窗留出验收，通过才在 Brake 序列边界重置并接管。按实际增益分开统计。未接管时继续解析控制。实验同时测试末段控制、接近奖励和有条件的 FMN 接管，不用单次结果估算三者各自的贡献。
 - 看板使用同版本 `scripts/monitor_long.py` 与 `scripts/monitor_long.html`。先看常规局的真值与估计进 25 cm、估计进 14 cm、真实到达、锁停和连续站稳。最近点的距离偏差为同拍估计减真值，纵向里程偏差为正表示向目标方向多估。指令偏置单列。旧日志没有的指标保持空白。
@@ -81,7 +100,7 @@ python -u -m torch.distributed.run --nnodes=2 --nproc-per-node=2 \
 
 直行看结束位置。沿目标方向净前进 ≥0.65 m、绝对侧偏 ≤0.15 m、绝对航向误差 ≤0.20 rad 且未失败才合格。正常走完 5 s 会记为 `timeout`，无需走到 1.80 m 或停住。提前停车成功仍需满足位置、航向和前进门槛。逐局看 `episodes.jsonl` 的 `park_forward_ok`。看板显示当前统计段的平均净前进、绝对侧偏，以及最近完成窗口的稳定前进率。稳定前进率为零时，负的净前进值表示机器人平均向后退。
 
-未加 `--park-approach` 时，在 `metrics.jsonl` 核对 `park_control=brake-v4`、`park_reward=park-v4`、`park_phase=walk`。晋级轮的 `park_next_phase` 表示下轮开始采用的课程，旧环境完成本局再换场。跨阶段旧回合保留在原始日志，按 `park_excluded_episodes` 排除出新阶段统计。停车阶段还显示到达且航向达标率、每局最长连续停稳时间的均值、真值位姿达标帧中未锁停的比例。详见[实验记录](docs/ExperimentLog.md#park-brake4)和[奖励说明](docs/FMNAudit.md#park-首阶段)。
+同时省略 `--park-approach` 和 `--clock-gait` 时，在 `metrics.jsonl` 核对 `park_control=brake-v4`、`park_reward=park-v4`、`park_phase=walk`。晋级轮的 `park_next_phase` 表示下轮开始采用的课程，旧环境完成本局再换场。跨阶段旧回合保留在原始日志，按 `park_excluded_episodes` 排除出新阶段统计。停车阶段还显示到达且航向达标率、每局最长连续停稳时间的均值、真值位姿达标帧中未锁停的比例。详见[实验记录](docs/ExperimentLog.md#park-brake4)和[奖励说明](docs/FMNAudit.md#park-首阶段)。
 
 ### 先用同一份 Park 存档分清控制器和里程计的影响
 

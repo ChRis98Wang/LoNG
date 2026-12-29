@@ -29,6 +29,8 @@ def _park_ab_config(data, version, scene, gain):
     from .precision_control import PARK_CONTROLS
 
     cfg = data["config"]
+    if cfg.get("clock_gait") and version != "v5":
+        raise ValueError("Clock gait requires brake-v5. Use the saved controller for evaluation.")
     if (
         f"park-{version}" not in PARK_CONTROLS
         or scene != "toy_empty_full"
@@ -272,6 +274,8 @@ def evaluate(
         summary["park_probe"] = park_probe
     if cfg.get("precision_stage"):
         if cfg.get("actor_control"):
+            if cfg.get("clock_gait"):
+                summary.update(clock_gait=cfg["clock_gait"], clock_gait_width=cfg["clock_gait_width"])
             for key in ("actor_control", "actor_variant", "actor_condition_width"):
                 summary[key] = cfg[key]
         summary["precision_stage"] = cfg["precision_stage"]

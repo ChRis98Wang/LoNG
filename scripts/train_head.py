@@ -29,6 +29,7 @@ def main(argv=None):
         "--source", type=Path, help="Default ROOT/common/predict/passed.pt"
     )
     parser.add_argument("--only", choices=precision_train.VARIANTS, nargs="+")
+    parser.add_argument("--clock-gait", action="store_true", help="Use a clock-gait Predict source")
     parser.add_argument("--num-envs", type=int, default=544)
     parser.add_argument("--iterations", type=int, default=50000)
     parser.add_argument(
@@ -72,6 +73,8 @@ def main(argv=None):
             "--num-envs",
             str(args.num_envs),
         ]
+        if args.clock_gait:
+            flags.append("--clock-gait")
         options = precision_train.parse(flags)
         cmd = [sys.executable, "-u", "-m", "long_t1.isaac.precision_train", *flags]
         print(f"GPU {gpu} / {variant}    {shlex.join(cmd)}")

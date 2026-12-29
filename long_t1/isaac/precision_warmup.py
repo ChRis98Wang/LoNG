@@ -331,6 +331,8 @@ def warmup(env, cfg, model, controller, out, initial_odom):
                     actor_variant=cfg["actor_variant"],
                     actor_condition_width=cfg["actor_condition_width"],
                 )
+                if cfg.get("clock_gait"):
+                    metrics.update(clock_gait=cfg["clock_gait"], clock_gait_width=cfg["clock_gait_width"])
                 if world > 1:
                     metrics.update(
                         global_num_envs=n * world, world_size=world, num_envs_per_rank=n
